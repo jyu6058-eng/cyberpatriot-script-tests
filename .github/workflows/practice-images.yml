@@ -13,6 +13,10 @@ on:
         description: 'Comma-separated image keys to run (blank = all)'
         required: false
         default: ''
+      pull:
+        description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -108,6 +112,7 @@ jobs:
           ARCHIVE_PW: ${{ matrix.archive_pw }}
           VM_MINUTES: ${{ matrix.vm_minutes }}
           ONLY: ${{ inputs.only }}
+          PULL_PATHS: ${{ inputs.pull }}
         run: bash images/run-image.sh
 
       - name: Upload results

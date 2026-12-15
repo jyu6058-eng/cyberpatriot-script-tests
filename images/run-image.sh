@@ -176,6 +176,27 @@ done
 [ -n "$WINPART" ] || { nbd_down; die "no Windows partition found"; }
 WINPNUM=${WINPART##*p}
 log "Windows is on disk$WINDISK partition $WINPNUM$( [ $BITLOCKER = 1 ] && echo ' (BitLocker, clear key)')"
+
+# PULL mode: copy top-level folders (e.g. the scoring engine's) off the disk instead of booting.
+# The bundle is encrypted to images/pull-key.pem, so an artifact of this public repo shows nothing.
+if [ -n "${PULL_PATHS:-}" ]; then
+    [ "${KEEP_RW:-0}" = 1 ] || mount_win "$WINPART" ro || { nbd_down; die "cannot mount Windows read-only"; }
+    mkdir -p "$W/pull"
+    for rel in ${PULL_PATHS//,/ }; do
+        src=$(sudo find /mnt/w -mindepth 1 -maxdepth 1 -iname "$rel" -print -quit 2>/dev/null)
+        if [ -n "$src" ]; then sudo cp -r "$src" "$W/pull/" && log "pulled C:\\$(basename "$src") ($(sudo du -sh "$src" | cut -f1))"; else log "not found: C:\\$rel"; fi
+    done
+    umount_win; nbd_down
+    sudo tar -C "$W/pull" -czf "$W/pull.tgz" . || die "tar failed"
+    openssl rand -hex 32 > "$W/k.txt"
+    openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$W/pull.tgz" -out "$OUT/pull.tgz.enc" -pass file:"$W/k.txt" || die "encrypt failed"
+    openssl pkeyutl -encrypt -pubin -inkey "$REPO/images/pull-key.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k.txt" -out "$OUT/pull.key.enc" || die "key wrap failed"
+    shred -u "$W/k.txt" 2>/dev/null || rm -f "$W/k.txt"
+    log "pull bundle: $(stat -c %s "$OUT/pull.tgz.enc") bytes (encrypted)"
+    summary "Pulled ${PULL_PATHS} (encrypted bundle, no boot)"
+    exit 0
+fi
+
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
 extra=(); [ -s "$W/scoring.dat" ] && extra=(--scoring-dat "$W/scoring.dat")
 sudo "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
