@@ -70,7 +70,8 @@ if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = Join-Path $env:PUB
 $backup      = Join-Path $desktop "CP-Backup-$stamp"
 $log         = New-Object System.Collections.Generic.List[string]
 
-function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c; $log.Add($t) }
+$script:logFile = $null   # set once the backup folder exists; every line is appended at once, so an interrupted run still leaves a log
+function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c; $log.Add($t); if ($script:logFile) { try { Add-Content -LiteralPath $script:logFile -Value $t -Encoding UTF8 } catch {} } }
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 
 $script:Desired = @{}     # HKLM values Harden wants; Group Policy files that set them differently are fixed too
@@ -171,6 +172,8 @@ if ($productType -ne 1 -and [int]$osInfo.BuildNumber -ne 20348) { Say '  Tuned f
 Step 'Backup current settings'
 if (-not $DryRun) {
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
+    $script:logFile = Join-Path $backup 'harden-log.txt'
+    $log | ForEach-Object { Add-Content -LiteralPath $script:logFile -Value $_ -Encoding UTF8 }
     secedit /export /cfg "$backup\secpol-before.inf" /quiet | Out-Null
     auditpol /backup /file:"$backup\auditpol-before.csv" | Out-Null
     netsh advfirewall export "$backup\firewall-before.wfw" | Out-Null
@@ -462,7 +465,7 @@ Set-Reg 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'AlwaysInstallElev
 # ------------------------------------------------------------------ 4b. sign-in screen backdoors
 # Sticky keys & co. run as SYSTEM from the logon screen. A Debugger value (IFEO) or a copied cmd.exe turns them
 # into a SYSTEM shell without a password (Beyond Journey's End: sethc.exe -> cmd.exe). Answer forensics first.
-Step 'Sign-in screen backdoors (sticky keys, IFEO debuggers)'
+Step 'Sign-in screen backdoors (sticky keys, IFEO debuggers) and netsh helper DLLs'
 $accTools = 'sethc.exe', 'utilman.exe', 'osk.exe', 'Magnify.exe', 'Narrator.exe', 'DisplaySwitch.exe', 'AtBroker.exe', 'EaseOfAccessDialog.exe'
 # Tools nothing legitimate ever redirects (Process Explorer's "replace Task Manager" uses a Debugger on taskmgr.exe, so that one is checked)
 $noDebugger = $accTools + @('cmd.exe', 'powershell.exe', 'powershell_ise.exe', 'pwsh.exe', 'regedit.exe', 'mmc.exe', 'msconfig.exe', 'eventvwr.exe', 'explorer.exe',
@@ -475,6 +478,22 @@ foreach ($k in Get-ChildItem $ifeoRoot -ErrorAction SilentlyContinue) {
     if ($name -ieq 'taskmgr.exe' -and $dbg -match '(?i)procexp(64)?\.exe') { Say "  taskmgr.exe opens Process Explorer ($dbg) - left alone" 'DarkGray'; continue }
     if ($noDebugger -contains $name) { Remove-RegValue "$ifeoRoot\$name" 'Debugger' }
     else { Say "  IFEO debugger on $name -> $dbg (left alone: Notepad++ and debuggers use this too. Remove it if you do not trust it)" 'Yellow' }
+}
+# Netsh helper DLLs load into netsh.exe, which admins (and Harden) run elevated. Beyond Journey's End (mshcfp.dll) and
+# King Arthur's Castle (flshpnt.dll) both registered an unsigned one. Unregister it; the DLL stays for forensics.
+foreach ($nk in 'HKLM:\SOFTWARE\Microsoft\NetSh', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\NetSh') {
+    $k = Get-Item -LiteralPath $nk -ErrorAction SilentlyContinue
+    if (-not $k) { continue }
+    foreach ($n in $k.GetValueNames()) {
+        $v = [Environment]::ExpandEnvironmentVariables([string]$k.GetValue($n)).Trim('"')
+        $plain = $v -notmatch '\\'
+        $f = if ($plain) { Join-Path $env:SystemRoot "System32\$v" } else { $v }
+        $inSys = $f -match '^(?i)C:\\Windows\\(System32|SysWOW64)\\[^\\]+$'
+        if ($plain -and -not (Test-Path -LiteralPath $f)) { continue }   # a Windows helper this server lacks (wlancfg.dll...)
+        if ($inSys -and (Test-Path -LiteralPath $f) -and (Get-AuthenticodeSignature -LiteralPath $f).Status -eq 'Valid') { continue }
+        Remove-RegValue $nk $n
+        if (-not $DryRun) { Say "    netsh helper '$n' unregistered; its DLL is still at $f (read it for forensics, then delete it)" 'Yellow' }
+    }
 }
 $refHash = @{}
 foreach ($r in 'System32\cmd.exe', 'SysWOW64\cmd.exe', 'System32\WindowsPowerShell\v1.0\powershell.exe', 'explorer.exe', 'System32\taskmgr.exe', 'System32\conhost.exe') {
@@ -917,9 +936,12 @@ if (-not $isDC) {
 
 if ($isDC) {
     Step 'Active Directory: domain-wide settings'
-    try {
-        Import-Module ActiveDirectory -ErrorAction Stop
-        $domObj = Get-ADDomain -ErrorAction Stop
+    # Each part has its own error handler, so one refusal (e.g. Access denied) does not skip the rest.
+    $part = { param([string]$name, [scriptblock]$sb) try { & $sb } catch { Say "  FAILED ($name): $($_.Exception.Message)" 'Red' } }
+    Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+    $domObj = Get-ADDomain -ErrorAction SilentlyContinue
+    if ($domObj) {
+    & $part 'dsHeuristics' {
         # dsHeuristics character 7 = 2 lets anonymous users run LDAP operations (Beyond Journey's End planted '0000002')
         $dsPath = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
         $dsh = (Get-ADObject $dsPath -Properties dsHeuristics -ErrorAction Stop).dsHeuristics
@@ -929,31 +951,42 @@ if ($isDC) {
                 if ($newDsh -match '^0+$') { Set-ADObject $dsPath -Clear dsHeuristics -ErrorAction Stop } else { Set-ADObject $dsPath -Replace @{ dsHeuristics = $newDsh } -ErrorAction Stop }
             }
         }
+    }
+    & $part 'machine account quota' {
         # Any user can add 10 computers to the domain by default (the first step of the noPac / RBCD attacks)
         $maq = (Get-ADObject $domObj.DistinguishedName -Properties 'ms-DS-MachineAccountQuota').'ms-DS-MachineAccountQuota'
         if ($maq -gt 0) { Run "ms-DS-MachineAccountQuota $maq -> 0 (only admins join computers)" { Set-ADDomain -Identity $domObj -Replace @{ 'ms-DS-MachineAccountQuota' = 0 } -ErrorAction Stop } }
+    }
+    & $part 'Pre-Windows 2000 Compatible Access' {
         # Everyone / Anonymous in Pre-Windows 2000 Compatible Access = anonymous read of every user and group (Server 2022 default: Authenticated Users only)
         $pw2k = Get-ADGroup -Identity 'S-1-5-32-554' -Properties member -ErrorAction Stop
         foreach ($m in @($pw2k.member | Where-Object { $_ -match '^CN=(S-1-1-0|S-1-5-7),' })) {
             $m2 = $m
             Run "remove $(($m2 -split ',')[0] -replace '^CN=') (Everyone/Anonymous) from Pre-Windows 2000 Compatible Access" { Set-ADGroup -Identity $pw2k -Remove @{ member = $m2 } -ErrorAction Stop }
         }
+    }
+    & $part 'AD Recycle Bin' {
         # AD Recycle Bin: deleted users come back with their groups. It cannot be turned off again, and it hurts nothing.
         $rbin = Get-ADOptionalFeature -Filter "Name -eq 'Recycle Bin Feature'" -ErrorAction SilentlyContinue
         if ($rbin -and -not @($rbin.EnabledScopes).Count) { Run 'turn on the AD Recycle Bin' { Enable-ADOptionalFeature -Identity $rbin -Scope ForestOrConfigurationSet -Target (Get-ADForest).Name -Confirm:$false -ErrorAction Stop } }
-        # The domain password/lockout policy only applies if the Default Domain Policy is enabled and linked (and the DC policy likewise)
-        Import-Module GroupPolicy -ErrorAction Stop
-        $dcOu = "OU=Domain Controllers,$($domObj.DistinguishedName)"
-        foreach ($pair in @(@('31B2F340-016D-11D2-945F-00C04FB984F9', $domObj.DistinguishedName), @('6AC1786C-016F-11D2-945F-00C04FB984F9', $dcOu))) {
+    }
+    # The domain password/lockout policy only applies if the Default Domain Policy is enabled and linked (and the DC policy likewise)
+    Import-Module GroupPolicy -ErrorAction SilentlyContinue
+    $dcOu = "OU=Domain Controllers,$($domObj.DistinguishedName)"
+    foreach ($pair in @(@('31B2F340-016D-11D2-945F-00C04FB984F9', $domObj.DistinguishedName), @('6AC1786C-016F-11D2-945F-00C04FB984F9', $dcOu))) {
+      & $part "default GPO {$($pair[0])} status and link" {
             $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue
-            if (-not $gpo) { Say "  GPO {$($pair[0])} is missing - rebuild it with: dcgpofix /target:both (then re-run Harden.ps1)" 'Red'; continue }
+            if (-not $gpo) { Say "  GPO {$($pair[0])} is missing - rebuild it with: dcgpofix /target:both (then re-run Harden.ps1)" 'Red'; return }
             if ([string]$gpo.GpoStatus -ne 'AllSettingsEnabled') { $g2 = $gpo; Run "GPO '$($gpo.DisplayName)': status $($gpo.GpoStatus) -> AllSettingsEnabled" { $g2.GpoStatus = 'AllSettingsEnabled' } }
             $tgt = $pair[1]
             $lk = @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks | Where-Object { $_.GpoId -eq $gpo.Id })
             if (-not $lk.Count) { $g2 = $gpo; Run "link GPO '$($gpo.DisplayName)' to $tgt again" { New-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
             elseif (-not $lk[0].Enabled) { $g2 = $gpo; Run "enable the link of GPO '$($gpo.DisplayName)' on $tgt" { Set-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+      }
+      & $part "default GPO {$($pair[0])} filters, path, extensions" {
             # Other ways a default GPO silently stops applying: a WMI filter, its files moved elsewhere, the security
             # extension missing from its extension list, or Apply permission taken away / denied.
+            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
             $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
             $gObj = Get-ADObject -Identity $gDN -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames -ErrorAction Stop
             $gn = $gpo.DisplayName
@@ -967,6 +1000,11 @@ if ($isDC) {
                 $newExt = $pairs -join ''
                 Run "GPO '$gn': security settings extension missing from gPCMachineExtensionNames - added (without it the GPO's password policy and user rights are skipped)" { Set-ADObject -Identity $gDN -Replace @{ gPCMachineExtensionNames = $newExt } -ErrorAction Stop }
             }
+      }
+      & $part "default GPO {$($pair[0])} permissions" {
+            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
+            $gn = $gpo.DisplayName
+            $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
             $perm = Get-GPPermission -Guid $gpo.Id -TargetName 'Authenticated Users' -TargetType Group -ErrorAction SilentlyContinue
             if (-not $perm -or [string]$perm.Permission -notmatch 'GpoApply|GpoEdit') { $g2 = $gpo; Run "GPO '$gn': give Authenticated Users Read + Apply again (security filtering removed it)" { Set-GPPermission -Guid $g2.Id -TargetName 'Authenticated Users' -TargetType Group -PermissionLevel GpoApply -ErrorAction Stop | Out-Null } }
             $applyGuid = 'edacfd8f-ffb3-11d1-b41d-00a0c968f939'
@@ -976,7 +1014,10 @@ if ($isDC) {
                 $who = ($denies | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique) -join ', '
                 Run "GPO '$gn': remove Deny entries for $who (they stop the GPO from applying)" { foreach ($d in $denies) { [void]$gAcl.RemoveAccessRuleSpecific($d) }; Set-Acl -Path "AD:$gDN" -AclObject $gAcl -ErrorAction Stop }
             }
-        }
+      }
+    }
+    }
+    & $part 'SYSVOL and NETLOGON share permissions' {
         # SYSVOL and NETLOGON: Windows shares them as Everyone Read (the files' own permissions do the rest)
         foreach ($shn in 'SYSVOL', 'NETLOGON') {
             foreach ($a in @(Get-SmbShareAccess -Name $shn -ErrorAction SilentlyContinue | Where-Object { $_.AccountName -match '^Everyone$' -and "$($_.AccessControlType)" -eq 'Allow' -and "$($_.AccessRight)" -in 'Full', 'Change' })) {
@@ -984,7 +1025,8 @@ if ($isDC) {
                 Run "share $sh2 : Everyone $($a.AccessRight) -> Read" { Revoke-SmbShareAccess -Name $sh2 -AccountName Everyone -Force -ErrorAction Stop | Out-Null; Grant-SmbShareAccess -Name $sh2 -AccountName Everyone -AccessRight Read -Force -ErrorAction Stop | Out-Null }
             }
         }
-    } catch { Say "  FAILED part of the domain-wide step: $($_.Exception.Message)" 'Red' }
+    }
+
     Say '  Still manual (read Audit.ps1): GPP passwords in SYSVOL, AdminSDHolder/DCSync permissions, SID history, RBCD, certificate templates.' 'Yellow'
 }
 
@@ -1100,7 +1142,6 @@ if (-not $DryRun) {
             Say '  Look in gpmc.msc at Default Domain Policy: Scope (links, security filtering, WMI filter) and Details (GPO status). Event Viewer > Application, source SceCli, shows security policy errors.' 'Yellow'
         }
     }
-    $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
     Say "Log and backups: $backup" 'Cyan'
 }
 Say 'Next steps (manual, README-driven): services, users (Users.ps1), unwanted software, prohibited files, app updates, persistence found by Audit.ps1.' 'Cyan'

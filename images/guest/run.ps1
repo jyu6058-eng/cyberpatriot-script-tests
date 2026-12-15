@@ -157,6 +157,11 @@ function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$mi
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     }
     Log ('{0} finished in {1:n1} min, exit code {2}' -f $tag, ((Get-Date) - $t0).TotalMinutes, $p.ExitCode)
+    if ($p.ExitCode -ne 0) {
+        # A script that stops with no error text was probably killed. Defender is the usual suspect once Harden turns it on.
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1116, 1117, 1121; StartTime = $t0 } -MaxEvents 6 -ErrorAction SilentlyContinue |
+            ForEach-Object { Log ("  Defender event {0} at {1:T}: {2}" -f $_.Id, $_.TimeCreated, (($_.Message -split "`r?`n" | Where-Object { $_ -match 'Name:|Path:|Process Name:|Action:' }) -join ' ' -replace '\s+', ' ')) }
+    }
     # Child PowerShell writes its streams to stderr as CLIXML; keep only the real errors.
     $raw = Get-Content "$out\$tag.err.txt" -Raw -ErrorAction SilentlyContinue
     if ($raw -and $raw.StartsWith('#< CLIXML')) {

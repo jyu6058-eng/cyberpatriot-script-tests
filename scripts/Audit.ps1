@@ -781,6 +781,15 @@ if ($mp) {
     if ($mp.RealTimeProtectionEnabled) { Good 'Defender real-time protection on' } else { Flag 'Defender real-time protection is OFF' }
     Info "Tamper protection: $($mp.IsTamperProtected)   Signatures: $($mp.AntivirusSignatureLastUpdated)"
 } else { Flag 'Could not query Defender (service stopped or removed?)' }
+# What Defender already caught (and whether it was allowed to act): a detection names the malware file for you.
+$det = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort-Object InitialDetectionTime -Descending | Select-Object -First 10)
+if ($det.Count) {
+    $names = @{}; foreach ($t in @(Get-MpThreat -ErrorAction SilentlyContinue)) { $names[[string]$t.ThreatID] = $t.ThreatName }
+    foreach ($d in $det) { Check ("Defender detected {0} at {1:g}: {2} (action: {3})" -f $names[[string]$d.ThreatID], $d.InitialDetectionTime, (@($d.Resources) -join '; '), $d.ThreatStatusID) }
+}
+foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1121, 1122 } -MaxEvents 5 -ErrorAction SilentlyContinue)) {
+    Info ("    ASR {0} at {1:g}: {2}" -f $(if ($e.Id -eq 1121) { 'blocked' } else { 'audited' }), $e.TimeCreated, (($e.Message -split "`r?`n" | Where-Object { $_ -match 'Path:|Process Name:' }) -join ' ').Trim())
+}
 # On Windows Server, Defender is a feature that can be uninstalled outright (then WinDefend and every Mp* cmdlet are gone).
 $wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
 if ($wdFeat -and -not $wdFeat.Installed) { Flag "The Microsoft Defender FEATURE is uninstalled (state: $($wdFeat.InstallState)). Fix: Install-WindowsFeature Windows-Defender, then reboot (Harden.ps1 does this)" }

@@ -44,6 +44,25 @@ Plant 'safety-block-inbound' {
 }
 $activeIsDomain = @(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'DomainAuthenticated' }).Count -gt 0
 
+# First, before the other plants: its gpupdate must not make Windows act on values planted later (Defender off by policy).
+Plant 'lgpo-planted' {
+    # A setting made in gpedit.msc: it lives in the local Registry.pol and is re-applied at every refresh (King Arthur's Castle)
+    $gp = "$env:windir\System32\GroupPolicy"; $pol = "$gp\Machine\Registry.pol"
+    New-Item -ItemType Directory -Force "$gp\Machine" | Out-Null
+    $e = if (Test-Path $pol) { Read-PolEntries $pol } else { New-Object System.Collections.Generic.List[object] }
+    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows NT\Printers'; Name = 'DisableHTTPPrinting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
+    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
+    Write-PolEntries $pol $e
+    $ini = "$gp\gpt.ini"; $cse = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
+    $t = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { "[General]`r`nVersion=0`r`n" }
+    if ($t -notmatch '35378EAC-683F-11D2-A89A-00C04FBBCFA2') { if ($t -match '(?im)^gPCMachineExtensionNames=(.*)$') { $t = [regex]::Replace($t, '(?im)^gPCMachineExtensionNames=(.*)$', { param($m) 'gPCMachineExtensionNames=' + (@([regex]::Matches($m.Groups[1].Value, '\[[^\]]+\]') | ForEach-Object Value) + $cse | Sort-Object -Unique) -join '' }) } else { $t = $t.TrimEnd() + "`r`ngPCMachineExtensionNames=$cse`r`n" } }
+    $v = if ($t -match '(?im)^\s*Version\s*=\s*(\d+)') { [int64]$Matches[1] } else { 0 }
+    $t = [regex]::Replace($t, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$($v + 1)")
+    [IO.File]::WriteAllText($ini, $t, [Text.Encoding]::ASCII)
+    gpupdate /target:computer /force | Out-Null
+    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' -ErrorAction SilentlyContinue).DisableHTTPPrinting -ne 0) { throw 'local Group Policy was not applied' }
+}
+
 # ---------- users
 $pw = ConvertTo-SecureString 'Plant!Passw0rd#2026' -AsPlainText -Force
 Plant 'user-hacker-admin'   { New-LocalUser -Name hacker -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member hacker }
@@ -382,23 +401,6 @@ Plant 'iis-debug-config' {
     $x.Save($wc)
     # handlers is locked at site level, so write it as a location tag in applicationHost.config
     Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'Default Web Site' -Filter system.webServer/handlers -Name accessPolicy -Value 'Read,Write,Script' -ErrorAction Stop
-}
-Plant 'lgpo-planted' {
-    # A setting made in gpedit.msc: it lives in the local Registry.pol and is re-applied at every refresh (King Arthur's Castle)
-    $gp = "$env:windir\System32\GroupPolicy"; $pol = "$gp\Machine\Registry.pol"
-    New-Item -ItemType Directory -Force "$gp\Machine" | Out-Null
-    $e = if (Test-Path $pol) { Read-PolEntries $pol } else { New-Object System.Collections.Generic.List[object] }
-    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows NT\Printers'; Name = 'DisableHTTPPrinting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
-    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
-    Write-PolEntries $pol $e
-    $ini = "$gp\gpt.ini"; $cse = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
-    $t = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { "[General]`r`nVersion=0`r`n" }
-    if ($t -notmatch '35378EAC-683F-11D2-A89A-00C04FBBCFA2') { if ($t -match '(?im)^gPCMachineExtensionNames=(.*)$') { $t = [regex]::Replace($t, '(?im)^gPCMachineExtensionNames=(.*)$', { param($m) 'gPCMachineExtensionNames=' + (@([regex]::Matches($m.Groups[1].Value, '\[[^\]]+\]') | ForEach-Object Value) + $cse | Sort-Object -Unique) -join '' }) } else { $t = $t.TrimEnd() + "`r`ngPCMachineExtensionNames=$cse`r`n" } }
-    $v = if ($t -match '(?im)^\s*Version\s*=\s*(\d+)') { [int64]$Matches[1] } else { 0 }
-    $t = [regex]::Replace($t, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$($v + 1)")
-    [IO.File]::WriteAllText($ini, $t, [Text.Encoding]::ASCII)
-    gpupdate /target:computer /force | Out-Null
-    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' -ErrorAction SilentlyContinue).DisableHTTPPrinting -ne 0) { throw 'local Group Policy was not applied' }
 }
 Plant 'ftp-anyone-write' {
     Import-Module WebAdministration

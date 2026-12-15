@@ -12,7 +12,7 @@ foreach ($k in 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa','HKLM\SOFTWARE\Polici
     $L.Add("== $k"); Get-Content "$env:TEMP\snap.reg" | ForEach-Object { $L.Add($_) }
 }
 $L.Add('== firewall'); Get-NetFirewallProfile | ForEach-Object { $L.Add("$($_.Name) $($_.Enabled) $($_.DefaultInboundAction)") }
-$p = Get-MpPreference
+$p = $null; try { $p = Get-MpPreference -ErrorAction Stop } catch { $L.Add("== defender unavailable: $($_.Exception.Message)") }
 $L.Add("== defender ASR=$($p.AttackSurfaceReductionRules_Ids -join ',') ACT=$($p.AttackSurfaceReductionRules_Actions -join ',') MAPS=$($p.MAPSReporting) PUA=$($p.PUAProtection) EXCL=$($p.ExclusionPath -join ',')")
 $s = Get-SmbServerConfiguration; $L.Add("== smb SMB1=$($s.EnableSMB1Protocol) SIGN=$($s.RequireSecuritySignature) ENC=$($s.EncryptData)")
 $L.Add('== services'); Get-Service LanmanWorkstation, WinDefend, wuauserv, EventLog, MpsSvc | ForEach-Object { $L.Add("$($_.Name) $($_.StartType)") }

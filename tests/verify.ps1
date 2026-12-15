@@ -131,7 +131,7 @@ $detect = @(
     ,@('svc-failure-command','Service failure command (persistence)',"Service failsvc runs 'C:\\Users\\Public\\evil\.exe' when it fails",$false,'b')
     ,@('svc-weak-perms','Service Users can reconfigure','Service weaksvc: Users may change its config',$false,'b')
     ,@('lsa-security-package','LSA security package (mimilib)',"LSA Security Packages .*contains 'mimilib'",$false,'b')
-    ,@('netsh-helper','Netsh helper DLL','Netsh helper evilhelper loads C:\\Users\\Public\\evilhelper\.dll',$false,'b')
+    ,@('netsh-helper','Netsh helper DLL','Netsh helper evilhelper loads C:\\Users\\Public\\evilhelper\.dll',$true,'b')
     ,@('time-provider','W32Time provider DLL','Time provider EvilTime loads C:\\Users\\Public\\eviltime\.dll',$false,'b')
     ,@('print-monitor','Print monitor DLL','Print monitor EvilMon loads C:\\Users\\Public\\evilmon\.dll',$false,'b')
     ,@('ie-esc-off','IE Enhanced Security Configuration off','IE Enhanced Security Configuration is OFF for Administrators',$true,'b')
@@ -291,6 +291,7 @@ if (Planted 'lgpo-planted') {
     Rec 'Harden.ps1 (local GPO)' 'Local Registry.pol no longer holds SpynetReporting' ($lpText -notmatch 'SpynetReporting')
     Rec 'Harden.ps1 (local GPO)' 'Local Registry.pol still a valid PReg file' ([Text.Encoding]::ASCII.GetString($lp, 0, 4) -eq 'PReg')
 }
+if (Planted 'netsh-helper') { Rec 'Harden.ps1' 'Planted netsh helper unregistered, Windows helpers kept' (($null -eq (RegVal 'HKLM:\SOFTWARE\Microsoft\NetSh' 'evilhelper')) -and @((Get-Item 'HKLM:\SOFTWARE\Microsoft\NetSh').GetValueNames()).Count -ge 5) "left: $(@((Get-Item 'HKLM:\SOFTWARE\Microsoft\NetSh').GetValueNames()) -join ', ')" }
 Rec 'Harden.ps1' 'Firewall logs allowed connections too' (@(Get-NetFirewallProfile | Where-Object { "$($_.LogAllowed)" -ne 'True' }).Count -eq 0)
 if (Planted 'mpssvc-account') { Rec 'Harden.ps1' 'MpsSvc logon account set back to LocalService' ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc' 'ObjectName') -match '^(?i)NT AUTHORITY\\LocalService$') }
 Rec 'No false positive' 'Clean MpsSvc dependencies (mpsdrv, bfe, nsi) not flagged' ((Planted 'mpssvc-depends-sense') -or -not (Has $before 'MpsSvc depends on'))
