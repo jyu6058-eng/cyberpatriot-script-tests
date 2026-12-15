@@ -247,7 +247,6 @@ $regChecks = @(
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Print','RpcAuthnLevelPrivacyEnabled',1)
     ,@('HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch','DriverLoadPolicy',3)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers','DisableWebPnPDownload',1)
-    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters','NodeType',2)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','DontDisplayNetworkSelectionUI',1)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service','DisableRunAs',1)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security','MaxSize',196608)

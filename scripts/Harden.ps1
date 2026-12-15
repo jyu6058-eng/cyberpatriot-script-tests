@@ -414,7 +414,8 @@ Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'DisableIPSou
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisableIPSourceRouting' 2
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'EnableICMPRedirect' 0
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NoNameReleaseOnDemand' 1
-Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType' 2   # P-node: no NetBIOS broadcasts to poison (CIS / MS security guide)
+# Not set on purpose: NetBT NodeType = 2 (P-node, a CIS item). With no WINS server it also stops the NetBIOS fallback that
+# finds the PDC when DNS cannot, and then a DC silently stops applying the Default Domain Policy (both DC practice images).
 # CIS Windows Server 2022 Level 1 values that never get in a README's way
 $SYSP = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
 Set-Reg $SYSP 'DontDisplayNetworkSelectionUI' 1

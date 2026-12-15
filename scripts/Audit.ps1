@@ -441,6 +441,12 @@ else {
     if ((Get-RegValue $nlp 'FullSecureChannelProtection') -eq 0) { Flag 'Netlogon FullSecureChannelProtection = 0 (Zerologon enforcement off)' }
     $cb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding'
     if ($cb -ne 2) { Check "LDAP channel binding (LdapEnforceChannelBinding) = $(if ($null -eq $cb) {'not set'} else {$cb}) (2 = always)" }
+    # A DC must find its own domain in DNS (SRV records). If its DNS client points elsewhere, lookups fall back to NetBIOS or fail,
+    # and the Default Domain Policy, replication and logons can quietly break.
+    $myIps = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+    $dnsSrv = @(Get-DnsClientServerAddress -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses } | ForEach-Object { $_.ServerAddresses } | Select-Object -Unique)
+    if ($dnsSrv.Count -and -not @($dnsSrv | Where-Object { $_ -match '^(127\.|::1$)' -or $myIps -contains $_ }).Count) { Check "This DC's DNS client uses $($dnsSrv -join ', '), not itself (127.0.0.1 or its own address): AD lookups may fail. Unless the README says otherwise, put its own address first." }
+    if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType') -eq 2) { Check 'NetBIOS P-node (NetBT NodeType = 2): with no WINS server, a DC that cannot find itself in DNS cannot find itself at all' }
     $dsrm = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'DsrmAdminLogonBehavior'
     if ($dsrm -in 1, 2) { Flag "DsrmAdminLogonBehavior = ${dsrm}: the DSRM (directory restore) administrator can log on $(if ($dsrm -eq 2) {'over the network at any time'} else {'while AD is stopped'}) - a known DC backdoor. Delete the value (Harden.ps1 does)" }
     if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SubmitControl') -eq 1) { Flag 'Domain controller: Allow server operators to schedule tasks = Enabled (Lsa\SubmitControl = 1; want 0)' }
