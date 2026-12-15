@@ -1017,21 +1017,33 @@ foreach ($s in Get-Service) {
     if ($sd -match '\(D;') { Check "$($s.Name): $sd" }
     foreach ($m in [regex]::Matches($sd, '\(A;[^;]*;([A-Z]+);;;([A-Z]{2}|S-1-[\d-]+)\)')) {
         $who = $m.Groups[2].Value
-        $isUserSid = $who -match '^S-1-5-21-[\d-]+-(\d+)$' -and [int64]$Matches[1] -ge 1000
-        if (-not $svcBroad.ContainsKey($who) -and -not $isUserSid) { continue }
+        $created = $who -match '^S-1-5-21-[\d-]+-(\d+)$' -and [int64]$Matches[1] -ge 1000   # an account or group someone created
+        if (-not $svcBroad.ContainsKey($who) -and -not $created) { continue }
         $rights = @([regex]::Matches($m.Groups[1].Value, '..') | ForEach-Object { $_.Value })   # two-letter codes; never search the joined string
         $bad = @($rights | Where-Object { $_ -in 'DC', 'WD', 'WO', 'GA', 'GW', 'SD' })
-        if ($bad.Count) {
-            $whoName = if ($svcBroad.ContainsKey($who)) { $svcBroad[$who] } else { try { ([Security.Principal.SecurityIdentifier]$who).Translate([Security.Principal.NTAccount]).Value } catch { $who } }
-            Flag "Service $($s.Name): $whoName may $(($bad | ForEach-Object { @{DC='change its config (binary path)';WD='change its permissions';WO='take ownership';GA='do anything';GW='write it';SD='delete it'}[$_] }) -join ', '). Fix: sc.exe sdset $($s.Name) with the default SDDL (sc.exe sdshow on a clean machine)"
-        }
+        if (-not $bad.Count) { continue }
+        $whoName = if ($svcBroad.ContainsKey($who)) { $svcBroad[$who] } else { try { ([Security.Principal.SecurityIdentifier]$who).Translate([Security.Principal.NTAccount]).Value } catch { $who } }
+        $what = ($bad | ForEach-Object { @{DC='change its config (binary path)';WD='change its permissions';WO='take ownership';GA='do anything';GW='write it';SD='delete it'}[$_] } | Select-Object -Unique) -join ', '
+        # A created GROUP is often an app's own admin group (Service Fabric's ServiceFabricAdministrators); a single USER or a broad group is the plant.
+        $isUser = $svcBroad.ContainsKey($who)
+        if (-not $isUser) { if (Get-LocalUser -SID $who -ErrorAction SilentlyContinue) { $isUser = $true } elseif ($isDC -and (Get-ADUser -Filter "objectSid -eq '$who'" -ErrorAction SilentlyContinue)) { $isUser = $true } }
+        $line = "Service $($s.Name): $whoName may $what. Fix: sc.exe sdset $($s.Name) with the default SDDL (sc.exe sdshow on a clean machine)"
+        if ($isUser) { Flag $line } else { Check "$line   (a group: is it that program's own admin group?)" }
     }
 }
 Info 'Services that run a command when they fail (sc qfailure; a quiet persistence trick):'
 $failFound = $false
 foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue) {
     $fc = $k.GetValue('FailureCommand', $null)
-    if ($fc -and -not (Is-Engine $fc)) { Flag "Service $($k.PSChildName) runs '$fc' when it fails (sc.exe failure $($k.PSChildName) command= `"`" removes it)"; $failFound = $true }
+    if (-not $fc -or (Is-Engine $fc)) { continue }
+    # The command only runs if a failure action is "Run a program" (SC_ACTION_RUN_COMMAND = 3). Windows itself ships
+    # placeholder commands with no such action (KPSSVC and WEPHOSTSVC: 'not used'; MSiSCSI: 'customScript.cmd').
+    $fa = $k.GetValue('FailureActions', $null); $runs = $false
+    if ($fa -is [byte[]] -and $fa.Length -ge 20) {
+        $cnt = [BitConverter]::ToInt32($fa, 12); $off = [BitConverter]::ToInt32($fa, 16); if ($off -lt 20 -or $off -ge $fa.Length) { $off = 20 }
+        for ($i = 0; $i -lt $cnt -and $off + 8 * $i + 4 -le $fa.Length; $i++) { if ([BitConverter]::ToInt32($fa, $off + 8 * $i) -eq 3) { $runs = $true } }
+    }
+    if ($runs) { Flag "Service $($k.PSChildName) runs '$fc' when it fails (sc.exe failure $($k.PSChildName) actions= restart/60000 command= `"`" removes it)"; $failFound = $true }
 }
 if (-not $failFound) { Info '    none' }
 

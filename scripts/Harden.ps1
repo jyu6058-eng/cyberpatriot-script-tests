@@ -424,11 +424,27 @@ foreach ($b in $accTools) {
     $sig = (Get-AuthenticodeSignature -LiteralPath $bp).Status
     if (($h -and $refHash.ContainsKey($h)) -or $sig -ne 'Valid') {
         $why = if ($h -and $refHash.ContainsKey($h)) { "it is a copy of $($refHash[$h])" } else { "signature $sig" }
-        $bp2 = $bp
-        Run "restore $b ($why) with sfc /scanfile" {
+        $bp2 = $bp; $b2 = $b
+        Run "restore $b ($why)" {
             & $sfcExe "/scanfile=$bp2" | Out-Null
             $h2 = $null; try { $h2 = (Get-FileHash -LiteralPath $bp2 -ErrorAction Stop).Hash } catch {}
-            if (-not $h2 -or $refHash.ContainsKey($h2)) { throw 'sfc did not replace it; run DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scanfile again' }
+            if ($h2 -and -not $refHash.ContainsKey($h2) -and (Get-AuthenticodeSignature -LiteralPath $bp2).Status -eq 'Valid') { Say "    sfc restored $b2" 'Green'; return }
+            # System32 files are hard links into WinSxS, so "copy cmd.exe sethc.exe" also overwrote the store copy and sfc
+            # has nothing clean to restore from. Use a clean signed copy instead: another WinSxS version, else the SysWOW64 one.
+            $stem = [IO.Path]::GetFileNameWithoutExtension($b2)
+            $cands = @(Get-ChildItem "$env:SystemRoot\WinSxS\amd64_microsoft-windows-*$stem*\$b2" -ErrorAction SilentlyContinue) + @(Get-Item -LiteralPath "$env:SystemRoot\SysWOW64\$b2" -ErrorAction SilentlyContinue)
+            $clean = $null
+            foreach ($c in $cands) {
+                $hc = $null; try { $hc = (Get-FileHash -LiteralPath $c.FullName -ErrorAction Stop).Hash } catch {}
+                if ($hc -and -not $refHash.ContainsKey($hc) -and (Get-AuthenticodeSignature -LiteralPath $c.FullName).Status -eq 'Valid') { $clean = $c.FullName; break }
+            }
+            if (-not $clean) { throw 'sfc could not restore it and no clean copy was found. Run DISM /Online /Cleanup-Image /RestoreHealth (needs internet), then sfc /scanfile again' }
+            takeown /f $bp2 | Out-Null
+            icacls $bp2 /grant '*S-1-5-32-544:F' | Out-Null
+            # Move the backdoor out (keeps it as evidence and breaks the hard link), then put the clean copy in its place
+            Move-Item -LiteralPath $bp2 -Destination (Join-Path $backup "$b2.backdoor") -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $clean -Destination $bp2 -ErrorAction Stop
+            Say "    sfc had no clean copy (the WinSxS copy was overwritten too); used $clean. The backdoor is saved as $backup\$b2.backdoor. For an exact original: DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scanfile=$bp2" 'Yellow'
         }
     }
 }

@@ -1,14 +1,27 @@
 # CyberPatriot script tests
 
-Runs `scripts/Audit.ps1`, `scripts/Harden.ps1` and `scripts/Users.ps1` on a throwaway
-GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
+Tests the **Windows Server 2022** versions of `scripts/Audit.ps1`, `scripts/Harden.ps1` and
+`scripts/Users.ps1`. The scripts stop on Windows 10/11 unless run with `-Force`; the earlier
+general Windows versions are in this repo's history at commit `68899c8`.
 
-1. `tests/plant.ps1` plants about 40 CyberPatriot-style vulnerabilities. It blocks inbound
-   test ports first, so nothing planted is reachable from the internet.
+## Windows script test (every push to `scripts/` or `tests/`)
+
+Runs on a throwaway GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1) with IIS,
+FTP, DNS and the Telnet client installed so those code paths run.
+
+1. `tests/plant.ps1` plants CyberPatriot-style vulnerabilities (the count is printed at the end
+   of the step). It blocks inbound test ports first, so nothing planted is reachable from the internet.
 2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing;
    then Users `-Apply` and Harden run; then Harden runs again with `-ExploitProtection`.
-3. `tests/verify.ps1` checks what Audit detected and the real Windows state afterwards,
-   and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
+3. `tests/verify.ps1` checks what Audit detected, that it raised no false positives on stock
+   Windows items, and the real Windows state afterwards. It writes a pass/fail table to the job
+   summary. Reports are uploaded as the `test-reports` artifact.
 
-Not covered: the domain-controller paths (the VM cannot be promoted and rebooted). Harden's DNS
-block is extracted and run on a standalone DNS server instead.
+Not covered here: the domain-controller paths, because the VM cannot be promoted and rebooted.
+Those run on real practice-image domain controllers instead (below).
+
+## Practice image test (`images/`)
+
+Boots community practice images (VMware) under QEMU/KVM on a Linux runner, runs
+Audit, Users (dry run), Harden, a reboot and Audit again inside each one, and saves the image's
+own scoring report at every stage. `images/only.txt` (or the `only` input) picks the images.
