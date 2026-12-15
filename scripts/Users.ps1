@@ -26,16 +26,19 @@
   Optional: -ResetPasswords  gives every authorized user except you a new random
   password and saves the list to a file on your Desktop (so nobody is locked out).
 
-  Works on workstations/member servers (local accounts) and on domain
-  controllers (AD accounts; admin = Administrators / Domain Admins /
-  Enterprise Admins / Schema Admins). Never touches you, krbtgt, the built-in
-  Administrator, Guest, DefaultAccount or WDAGUtilityAccount.
+  Windows Server 2022 version. Works on member/standalone servers (local
+  accounts) and on domain controllers (AD accounts; admin = Administrators /
+  Domain Admins / Enterprise Admins / Schema Admins, including members hidden
+  through their primary group). Never touches you, krbtgt, the built-in
+  Administrator, Guest, DefaultAccount or WDAGUtilityAccount. Stops on
+  Windows 10/11 unless you add -Force.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ListFile,
     [switch]$Apply,
-    [switch]$ResetPasswords
+    [switch]$ResetPasswords,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Continue'
@@ -43,7 +46,12 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell.' -ForegroundColor Red; exit 1 }
 if (-not (Test-Path $ListFile)) { Write-Host "List file not found: $ListFile" -ForegroundColor Red; exit 1 }
 
-$isDC  = ([int](Get-CimInstance Win32_OperatingSystem).ProductType -eq 2)
+$osInfo = Get-CimInstance Win32_OperatingSystem
+$isDC  = ([int]$osInfo.ProductType -eq 2)
+if ([int]$osInfo.ProductType -eq 1 -and -not $Force) {
+    Write-Host "This Users.ps1 is the Windows Server 2022 version. This computer is $($osInfo.Caption), a workstation. Use the general version, or add -Force." -ForegroundColor Red
+    exit 1
+}
 $me    = $env:USERNAME
 $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
@@ -250,7 +258,19 @@ else {
             if ($m.SID.Value -match '-500$' -or $m.SID.Value -eq $meSid -or $m.SamAccountName -ieq $me -or $deleted.Contains($m.SID.Value)) { continue }
             if (-not (In-List $m.SamAccountName $admins)) {
                 Write-Host "[!] $($m.SamAccountName) is in $gName but is not a README admin" -ForegroundColor Red
-                if (Ask "    Remove '$($m.SamAccountName)' from ${gName}?") { Remove-ADGroupMember -Identity $gName -Members $m -Confirm:$false; Write-Host '    removed' -ForegroundColor Green; $changes++ }
+                $grpObj = Get-ADGroup -Identity $gName
+                $pgid = [int](Get-ADUser -Identity $m -Properties PrimaryGroupID).PrimaryGroupID
+                $hidden = $pgid -eq [int]($grpObj.SID.Value -split '-')[-1]
+                if ($hidden) { Write-Host "    (hidden member: $gName is its PRIMARY group, so it is not in the Members list)" -ForegroundColor Yellow }
+                if (Ask "    Remove '$($m.SamAccountName)' from ${gName}?") {
+                    if ($hidden) {
+                        # A group cannot drop its primary-group members: move the primary group back to Domain Users first.
+                        $du = Get-ADGroup -Identity "$((Get-ADDomain).DomainSID.Value)-513"
+                        if (@((Get-ADGroup -Identity $du -Properties member).member) -notcontains $m.distinguishedName) { Add-ADGroupMember -Identity $du -Members $m }
+                        Set-ADUser -Identity $m -Replace @{ primaryGroupID = 513 }
+                    }
+                    Remove-ADGroupMember -Identity $gName -Members $m -Confirm:$false; Write-Host '    removed' -ForegroundColor Green; $changes++
+                }
             }
         }
     }

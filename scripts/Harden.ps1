@@ -1,17 +1,23 @@
 <#
 .SYNOPSIS
-  CyberPatriot Windows HARDEN script: account policy, audit policy, security
-  options, firewall, Defender, SMB, RDP security, updates, risky features.
+  CyberPatriot WINDOWS SERVER 2022 HARDEN script: account policy, audit policy,
+  security options, firewall, Defender, SMB, RDP security, updates, risky
+  features, and on a domain controller the domain GPOs, AD account flags and DNS.
 
 .DESCRIPTION
+  Built for Windows Server 2022 images (domain controllers and member/standalone
+  servers). It stops on Windows 10/11 unless you add -Force.
+
   Designed around one rule: never break something the README might need.
   So this script does NOT:
-    - stop or disable any service (that is a README decision - use Audit.ps1)
     - delete users, change passwords or remove group members (use Users.ps1)
-    - turn Remote Desktop on or off (it only secures RDP if RDP is already on)
+    - turn Remote Desktop on or off (it only secures RDP)
     - block ports or import a firewall rule set (it only turns the firewall on)
-    - remove Defender exclusions (practice images may need one for the scorer)
+    - remove folder exclusions from Defender (practice images may need one for the scorer)
     - touch SMBv2/v3 (disabling the SMB client has been a 5-point penalty)
+    - stop or disable services, except a short list no README server needs:
+      Remote Registry, SSDP, UPnP host, Simple TCP/IP, and the Print Spooler on a
+      domain controller with no shared printers (skip all of them: -KeepServices)
 
   Before changing anything it saves a backup folder on the Desktop with your
   old security policy, audit policy, firewall and the registry keys it edits.
@@ -23,9 +29,11 @@
     .\Harden.ps1              # apply
   Optional switches:
     -SkipFeatures   do not disable SMB1 / PowerShell 2.0 / Telnet / TFTP
-    -SkipUserFlags  do not touch per-user flags (password expiry, etc.)
+    -SkipUserFlags  do not touch per-user flags (password expiry, delegation, etc.)
+    -KeepServices   do not disable Remote Registry, SSDP, UPnP, Simple TCP/IP or the DC Print Spooler
     -ExploitProtection  also turn on system DEP (OptOut), CFG, SEHOP and ASLR.
                     Test first: very old README apps can crash with these on.
+    -Force          run on a Windows 10/11 workstation anyway (not what it is tuned for)
 
   Do the Forensics Questions first. Snapshot the VM first when practicing.
   Reboot when it finishes (LSA protection and feature removal need it).
@@ -35,15 +43,24 @@ param(
     [switch]$DryRun,
     [switch]$SkipFeatures,
     [switch]$SkipUserFlags,
-    [switch]$ExploitProtection
+    [switch]$KeepServices,
+    [switch]$ExploitProtection,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Continue'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
 
-$productType = [int](Get-CimInstance Win32_OperatingSystem).ProductType   # 1 workstation, 2 DC, 3 server
+$osInfo      = Get-CimInstance Win32_OperatingSystem
+$productType = [int]$osInfo.ProductType   # 1 workstation, 2 DC, 3 server
 $isDC        = ($productType -eq 2)
+if ($productType -eq 1 -and -not $Force) {
+    Write-Host "This Harden.ps1 is the Windows Server 2022 version. This computer is $($osInfo.Caption), a workstation." -ForegroundColor Red
+    Write-Host 'Use the general Windows version for Windows 10/11, or add -Force to run this one anyway.' -ForegroundColor Red
+    exit 1
+}
+$engineRx    = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # scoring engines: never touch
 $meSid       = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $meName      = $env:USERNAME
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
@@ -83,7 +100,8 @@ function Run([string]$what, [scriptblock]$action) {
 }
 
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
-Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   User: $meName"
+Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   OS: $($osInfo.Caption) build $($osInfo.BuildNumber)   User: $meName"
+if ($productType -ne 1 -and [int]$osInfo.BuildNumber -ne 20348) { Say '  Tuned for Server 2022 (build 20348); nearly every step also applies to Server 2016/2019/2025.' 'Yellow' }
 
 # ------------------------------------------------------------------ 0. backup
 Step 'Backup current settings'
@@ -329,11 +347,40 @@ Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'DisableIPSou
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisableIPSourceRouting' 2
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'EnableICMPRedirect' 0
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NoNameReleaseOnDemand' 1
+Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType' 2   # P-node: no NetBIOS broadcasts to poison (CIS / MS security guide)
+# CIS Windows Server 2022 Level 1 values that never get in a README's way
+$SYSP = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+Set-Reg $SYSP 'DontDisplayNetworkSelectionUI' 1
+Set-Reg $SYSP 'DontEnumerateConnectedUsers' 1
+Set-Reg $SYSP 'BlockDomainPicturePassword' 1
+Set-Reg $SYSP 'AllowDomainPINLogon' 0
+Set-Reg $SY 'DisableAutomaticRestartSignOn' 1                       # no automatic sign-in after an update restart
+Set-Reg "$SY\CredSSP\Parameters" 'AllowEncryptionOracle' 0          # CredSSP: Force Updated Clients
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation' 'AllowProtectedCreds' 1
+Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch' 'DriverLoadPolicy' 3   # boot-start drivers: good, unknown, bad-but-critical
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'SafeForScripting' 0
+Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print' 'RpcAuthnLevelPrivacyEnabled' 1   # Spooler RPC packet privacy
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableWebPnPDownload' 1
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableHTTPPrinting' 1
+$NC = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Network Connections'
+Set-Reg $NC 'NC_AllowNetBridge_NLA' 0
+Set-Reg $NC 'NC_ShowSharedAccessUI' 0
+Set-Reg $NC 'NC_StdDomainUserSetLocation' 1
+if (-not $isDC) {
+    Set-Reg $SY 'LocalAccountTokenFilterPolicy' 0   # UAC remote restrictions for local accounts (stops pass-the-hash with a local admin)
+}
 if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LDAPServerIntegrity' 2   # require LDAP signing
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 2   # LDAPS channel binding: always (CIS DC)
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RefusePasswordChange' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'FullSecureChannelProtection' 1   # Zerologon enforcement
+    Set-Reg $L 'SubmitControl' 0                    # Server Operators may not schedule tasks
+    Remove-RegValue $L 'DsrmAdminLogonBehavior'     # the DSRM administrator logs on only in Directory Services Restore Mode
 }
+# Event log sizes (CIS): a small Security log rolls over and loses the evidence
+$EL = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog'
+Set-Reg "$EL\Security" 'MaxSize' 196608
+foreach ($lg in 'Application', 'System', 'Setup') { Set-Reg "$EL\$lg" 'MaxSize' 32768 }
 
 # ------------------------------------------------------------------ 4. credential theft protection
 Step 'Credential protection'
@@ -346,6 +393,45 @@ Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseL
 Set-Reg $L 'RunAsPPL' 1                            # LSA protection, needs reboot
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'AlwaysInstallElevated' 0
 Set-Reg 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'AlwaysInstallElevated' 0
+
+# ------------------------------------------------------------------ 4b. sign-in screen backdoors
+# Sticky keys & co. run as SYSTEM from the logon screen. A Debugger value (IFEO) or a copied cmd.exe turns them
+# into a SYSTEM shell without a password (Beyond Journey's End: sethc.exe -> cmd.exe). Answer forensics first.
+Step 'Sign-in screen backdoors (sticky keys, IFEO debuggers)'
+$accTools = 'sethc.exe', 'utilman.exe', 'osk.exe', 'Magnify.exe', 'Narrator.exe', 'DisplaySwitch.exe', 'AtBroker.exe', 'EaseOfAccessDialog.exe'
+# Tools nothing legitimate ever redirects (Process Explorer's "replace Task Manager" uses a Debugger on taskmgr.exe, so that one is checked)
+$noDebugger = $accTools + @('cmd.exe', 'powershell.exe', 'powershell_ise.exe', 'pwsh.exe', 'regedit.exe', 'mmc.exe', 'msconfig.exe', 'eventvwr.exe', 'explorer.exe',
+    'MsMpEng.exe', 'MpCmdRun.exe', 'SecurityHealthService.exe', 'MSASCuiL.exe', 'taskmgr.exe', 'ServerManager.exe', 'sc.exe', 'net.exe', 'net1.exe', 'netsh.exe')
+$ifeoRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+foreach ($k in Get-ChildItem $ifeoRoot -ErrorAction SilentlyContinue) {
+    $dbg = $k.GetValue('Debugger', $null)
+    if (-not $dbg) { continue }
+    $name = $k.PSChildName
+    if ($name -ieq 'taskmgr.exe' -and $dbg -match '(?i)procexp(64)?\.exe') { Say "  taskmgr.exe opens Process Explorer ($dbg) - left alone" 'DarkGray'; continue }
+    if ($noDebugger -contains $name) { Remove-RegValue "$ifeoRoot\$name" 'Debugger' }
+    else { Say "  IFEO debugger on $name -> $dbg (left alone: Notepad++ and debuggers use this too. Remove it if you do not trust it)" 'Yellow' }
+}
+$refHash = @{}
+foreach ($r in 'System32\cmd.exe', 'SysWOW64\cmd.exe', 'System32\WindowsPowerShell\v1.0\powershell.exe', 'explorer.exe', 'System32\taskmgr.exe', 'System32\conhost.exe') {
+    $rp = Join-Path $env:SystemRoot $r
+    if (Test-Path -LiteralPath $rp) { try { $refHash[(Get-FileHash -LiteralPath $rp -ErrorAction Stop).Hash] = $r } catch {} }
+}
+$sfcExe = Join-Path $env:SystemRoot 'System32\sfc.exe'
+foreach ($b in $accTools) {
+    $bp = Join-Path $env:SystemRoot "System32\$b"
+    if (-not (Test-Path -LiteralPath $bp)) { continue }
+    $h = $null; try { $h = (Get-FileHash -LiteralPath $bp -ErrorAction Stop).Hash } catch {}
+    $sig = (Get-AuthenticodeSignature -LiteralPath $bp).Status
+    if (($h -and $refHash.ContainsKey($h)) -or $sig -ne 'Valid') {
+        $why = if ($h -and $refHash.ContainsKey($h)) { "it is a copy of $($refHash[$h])" } else { "signature $sig" }
+        $bp2 = $bp
+        Run "restore $b ($why) with sfc /scanfile" {
+            & $sfcExe "/scanfile=$bp2" | Out-Null
+            $h2 = $null; try { $h2 = (Get-FileHash -LiteralPath $bp2 -ErrorAction Stop).Hash } catch {}
+            if (-not $h2 -or $refHash.ContainsKey($h2)) { throw 'sfc did not replace it; run DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scanfile again' }
+        }
+    }
+}
 
 # ------------------------------------------------------------------ 5. firewall
 Step 'Windows Firewall (turn on; no ports are blocked)'
@@ -377,7 +463,7 @@ foreach ($fs in 'BFE','MpsSvc') {
         Run "$fs -> Automatic and started (the firewall needs it; was $($svc.StartType)/$($svc.Status))" { Set-Service $fs -StartupType Automatic -ErrorAction Stop; Start-Service $fs -ErrorAction Stop }
     }
 }
-Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogMaxSizeKilobytes 16384 }
+Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 }
 foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
     $k = Get-Item -LiteralPath "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" -ErrorAction SilentlyContinue
     if ($k -and $null -ne $k.GetValue('EnableFirewall', $null)) { Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'EnableFirewall' 1 }
@@ -386,6 +472,12 @@ foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
 
 # ------------------------------------------------------------------ 6. Defender
 Step 'Microsoft Defender'
+# On Windows Server, Defender is a removable feature. If it was uninstalled, put it back (needs a reboot).
+$wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
+if ($wdFeat -and -not $wdFeat.Installed) {
+    if ([string]$wdFeat.InstallState -eq 'Removed') { Say '  The Defender feature was removed with its files. Install-WindowsFeature Windows-Defender -Source <Windows media>\sources\sxs, then reboot.' 'Red' }
+    else { Run 'reinstall the Microsoft Defender feature (REBOOT, then run Harden.ps1 again for the Defender settings)' { $r = Install-WindowsFeature Windows-Defender -ErrorAction Stop; if (-not $r.Success) { throw "Install-WindowsFeature: $($r.ExitCode)" } } }
+}
 $dp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
 Remove-RegValue $dp 'DisableAntiSpyware'
 Remove-RegValue $dp 'DisableAntiVirus'
@@ -446,6 +538,22 @@ foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('
     $e2 = $e
     Run "remove Defender exclusion for every '$e2' file" { Remove-MpPreference -ExclusionExtension $e2 -ErrorAction Stop }
 }
+# An exclusion for ONE program that is not signed is how malware whitelists itself (Beyond Journey's End: rvlkl.exe in
+# System32, excluded as a path and as a process). Folder exclusions stay: a scoring engine may need one.
+$ex = Get-MpPreference
+foreach ($kind in 'ExclusionPath', 'ExclusionProcess') {
+    foreach ($x in @($ex.$kind) | Where-Object { $_ -and $_ -match '(?i)\.(exe|dll|ps1|bat|cmd|vbs|js|scr|sys|com|hta)$' -and $_ -notmatch $engineRx }) {
+        $xe = [Environment]::ExpandEnvironmentVariables($x)
+        $signed = (Test-Path -LiteralPath $xe) -and (Get-AuthenticodeSignature -LiteralPath $xe).Status -eq 'Valid'
+        if ($signed) { continue }
+        $x2 = $x; $k2 = $kind
+        Run "remove Defender $kind for the unsigned program $x2 (malware hides like this; Audit.ps1 shows where it starts from)" { $sp = @{ $k2 = $x2; ErrorAction = 'Stop' }; Remove-MpPreference @sp }
+    }
+}
+foreach ($x in @($ex.ExclusionPath) | Where-Object { $_ -match '^[A-Za-z]:\\?$' }) {
+    $x2 = $x
+    Run "remove Defender exclusion of the whole $x2 drive (Defender would scan nothing there)" { Remove-MpPreference -ExclusionPath $x2 -ErrorAction Stop }
+}
 $ex = Get-MpPreference
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Other Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
@@ -453,7 +561,7 @@ if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
 }
 
 # ------------------------------------------------------------------ 7. system settings that are almost always scored safe
-Step 'AutoPlay, SmartScreen, attachments, Remote Assistance, hardened UNC paths'
+Step 'AutoPlay, SmartScreen, attachments, Remote Assistance, IE ESC, WinRM, hardened UNC paths'
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoAutoplayfornonVolume' 1
@@ -463,12 +571,18 @@ Set-Reg 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' '
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fAllowUnsolicited' 0   # no unsolicited Remote Assistance offers
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fAllowToGetHelp' 0
+# IE Enhanced Security Configuration (Server Manager > Local Server). Only Internet Explorer obeys it; Edge does not.
+foreach ($escId in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', '{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
+    $escKey = "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\$escId"
+    if (Test-Path -LiteralPath $escKey) { Set-Reg $escKey 'IsInstalled' 1 }
+}
 # WinRM: no Basic auth, no unencrypted traffic (does not turn WinRM on or off)
 foreach ($side in 'Service','Client') {
     Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\$side" 'AllowBasic' 0
     Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\$side" 'AllowUnencryptedTraffic' 0
 }
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client' 'AllowDigest' 0
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service' 'DisableRunAs' 1   # WinRM may not store RunAs credentials
 $hp = 'HKLM\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths'
 foreach ($share in '\\*\SYSVOL','\\*\NETLOGON') {
     # reg.exe because the value name contains * (PowerShell would treat it as a wildcard)
@@ -531,9 +645,9 @@ if (-not $SkipFeatures) {
     }
 }
 
-# ------------------------------------------------------------------ 12. DC-only application security
-if ($isDC) {
-    Step 'Domain controller: DNS'
+# ------------------------------------------------------------------ 12. DNS server (domain controllers and standalone DNS servers)
+if (Get-Service DNS -ErrorAction SilentlyContinue) {
+    Step 'DNS server: zone transfers, secure updates, cache, query block list, SIGRed, plugin DLL'
     foreach ($z in Get-DnsServerZone -ErrorAction SilentlyContinue | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' -and $_.ZoneType -eq 'Primary' }) {
         if ($z.SecureSecondaries -eq 'TransferAnyServer') {
             Run "zone $($z.ZoneName): zone transfers only to name servers" { Set-DnsServerPrimaryZone -Name $z.ZoneName -SecureSecondaries TransferToZoneNameServer -ErrorAction Stop }
@@ -541,12 +655,12 @@ if ($isDC) {
         if ($z.IsDsIntegrated -and $z.DynamicUpdate -eq 'NonsecureAndSecure') {
             Run "zone $($z.ZoneName): secure dynamic updates only" { Set-DnsServerPrimaryZone -Name $z.ZoneName -DynamicUpdate Secure -ErrorAction Stop }
         }
+        elseif ($z.DynamicUpdate -eq 'NonsecureAndSecure') { Say "  zone $($z.ZoneName) is not AD-integrated, so it cannot use secure updates. Set Dynamic updates = None if nothing needs them (dnsmgmt.msc)." 'Yellow' }
     }
     $c = Get-DnsServerCache -ErrorAction SilentlyContinue
     if ($c -and -not $c.EnablePollutionProtection) { Run 'turn on DNS cache pollution protection' { Set-DnsServerCache -PollutionProtection $true -ErrorAction Stop } }
-}
-if (Get-Service DNS -ErrorAction SilentlyContinue) {
-    Step 'DNS server: SIGRed workaround and plugin DLL'
+    $gq = Get-DnsServerGlobalQueryBlockList -ErrorAction SilentlyContinue
+    if ($gq -and -not $gq.Enable) { Run 'turn on the DNS global query block list (wpad, isatap)' { Set-DnsServerGlobalQueryBlockList -Enable $true -ErrorAction Stop } }
     $dnsPar = 'HKLM:\SYSTEM\CurrentControlSet\Services\DNS\Parameters'
     Set-Reg $dnsPar 'TcpReceivePacketSize' 65280   # 0xFF00, the CVE-2020-1350 (SIGRed) workaround; takes effect when DNS restarts
     $plugin = (Get-ItemProperty -LiteralPath $dnsPar -ErrorAction SilentlyContinue).ServerLevelPluginDll
@@ -595,6 +709,28 @@ foreach ($n in @($must.Keys)) {
 foreach ($n in 'W32Time','CryptSvc') {
     $s = Get-Service $n -ErrorAction SilentlyContinue
     if ($s -and $s.StartType -eq 'Disabled' -and -not $must.Contains($n)) { Run "$n -> Manual (was Disabled)" { Set-Service $n -StartupType Manual -ErrorAction Stop } }
+}
+
+# ------------------------------------------------------------------ 12c2. services no README server needs
+if (-not $KeepServices) {
+    Step 'Services that are always a risk on a CyberPatriot server (-KeepServices skips this)'
+    # Remote Registry starts automatically on Windows Server (it is disabled on Windows 10/11) and is a classic scored item.
+    $offList = [ordered]@{ 'RemoteRegistry' = 'Remote Registry'; 'SSDPSRV' = 'SSDP Discovery'; 'upnphost' = 'UPnP Device Host'; 'simptcp' = 'Simple TCP/IP Services' }
+    if ($isDC) {
+        # Microsoft and CIS: no Print Spooler on a domain controller (PrintNightmare). Kept when the DC shares a printer.
+        $sharedPrinters = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue | Where-Object { ([int]$_.GetValue('Attributes', 0) -band 0x8) -ne 0 })
+        if ($sharedPrinters.Count) { Say "  Print Spooler kept: this DC shares $($sharedPrinters.Count) printer(s) ($(($sharedPrinters | ForEach-Object PSChildName) -join ', '))." 'Yellow' }
+        else { $offList['Spooler'] = 'Print Spooler (domain controller, no shared printers)' }
+    }
+    foreach ($n in @($offList.Keys)) {
+        $s = Get-Service $n -ErrorAction SilentlyContinue
+        if (-not $s -or ($s.StartType -eq 'Disabled' -and $s.Status -eq 'Stopped')) { continue }
+        $n2 = $n
+        Run "$($offList[$n]) ($n): $($s.Status)/$($s.StartType) -> Stopped/Disabled  (undo: Set-Service $n -StartupType Automatic; Start-Service $n)" {
+            Stop-Service $n2 -Force -ErrorAction SilentlyContinue
+            Set-Service $n2 -StartupType Disabled -ErrorAction Stop
+        }
+    }
 }
 
 # ------------------------------------------------------------------ 12d. IIS
@@ -673,16 +809,71 @@ if (-not $isDC) {
     $g = Get-ADUser -Filter * -Properties Enabled | Where-Object { $_.SID.Value -like '*-501' }
     if ($g -and $g.Enabled) { Run 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
     if (-not $SkipUserFlags) {
-        foreach ($u in Get-ADUser -Filter * -Properties PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, ServicePrincipalName) {
+        $privDn = @('Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators' | ForEach-Object { (Get-ADGroup $_ -ErrorAction SilentlyContinue).DistinguishedName } | Where-Object { $_ })
+        foreach ($u in Get-ADUser -Filter * -Properties PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, ServicePrincipalName,
+                       TrustedForDelegation, CannotChangePassword, userAccountControl, AccountNotDelegated, MemberOf, PrimaryGroupID, Enabled) {
             if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -match $engineUserRx) { continue }   # never touch a scoring engine's account
+            if ($u.SID.Value -match '-50[12]$') { continue }   # Guest (blank password and PASSWD_NOTREQD are normal while it is disabled), krbtgt
             if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop
                                                             if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
             if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
             if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
             if ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
             elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
+            if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
+            if ([int]$u.userAccountControl -band 0x200000) { Run "AD $($u.SamAccountName): stop using DES-only Kerberos keys" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
+            if ($u.Enabled -and $u.CannotChangePassword) { Run "AD $($u.SamAccountName): user may change password" { Set-ADUser $u -CannotChangePassword $false -ErrorAction Stop } }
+            $isPriv = $privDn.Count -and (@($u.MemberOf | Where-Object { $privDn -contains $_ }).Count -or [int]$u.PrimaryGroupID -in 512, 518, 519)
+            if ($u.Enabled -and $isPriv -and -not $u.AccountNotDelegated) { Run "AD admin $($u.SamAccountName): 'Account is sensitive and cannot be delegated'" { Set-ADAccountControl $u -AccountNotDelegated $true -ErrorAction Stop } }
+        }
+        # Unconstrained delegation on a computer that is not a DC: whoever controls it collects the TGT of everyone who connects.
+        foreach ($c in Get-ADComputer -Filter 'TrustedForDelegation -eq $true' -Properties TrustedForDelegation, PrimaryGroupID -ErrorAction SilentlyContinue) {
+            if ([int]$c.PrimaryGroupID -in 516, 521) { continue }   # domain controllers (and read-only DCs) need it
+            Run "computer $($c.Name): not trusted for unconstrained delegation" { Set-ADAccountControl $c -TrustedForDelegation $false -ErrorAction Stop }
         }
     }
+}
+
+if ($isDC) {
+    Step 'Active Directory: domain-wide settings'
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+        $domObj = Get-ADDomain -ErrorAction Stop
+        # dsHeuristics character 7 = 2 lets anonymous users run LDAP operations (Beyond Journey's End planted '0000002')
+        $dsPath = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
+        $dsh = (Get-ADObject $dsPath -Properties dsHeuristics -ErrorAction Stop).dsHeuristics
+        if ($dsh -and $dsh.Length -ge 7 -and $dsh[6] -eq '2') {
+            $newDsh = $dsh.Substring(0, 6) + '0' + $dsh.Substring(7)
+            Run "dsHeuristics '$dsh' -> $(if ($newDsh -match '^0+$') {'(cleared)'} else {"'$newDsh'"}): anonymous LDAP operations off" {
+                if ($newDsh -match '^0+$') { Set-ADObject $dsPath -Clear dsHeuristics -ErrorAction Stop } else { Set-ADObject $dsPath -Replace @{ dsHeuristics = $newDsh } -ErrorAction Stop }
+            }
+        }
+        # Any user can add 10 computers to the domain by default (the first step of the noPac / RBCD attacks)
+        $maq = (Get-ADObject $domObj.DistinguishedName -Properties 'ms-DS-MachineAccountQuota').'ms-DS-MachineAccountQuota'
+        if ($maq -gt 0) { Run "ms-DS-MachineAccountQuota $maq -> 0 (only admins join computers)" { Set-ADDomain -Identity $domObj -Replace @{ 'ms-DS-MachineAccountQuota' = 0 } -ErrorAction Stop } }
+        # Everyone / Anonymous in Pre-Windows 2000 Compatible Access = anonymous read of every user and group (Server 2022 default: Authenticated Users only)
+        $pw2k = Get-ADGroup -Identity 'S-1-5-32-554' -Properties member -ErrorAction Stop
+        foreach ($m in @($pw2k.member | Where-Object { $_ -match '^CN=(S-1-1-0|S-1-5-7),' })) {
+            $m2 = $m
+            Run "remove $(($m2 -split ',')[0] -replace '^CN=') (Everyone/Anonymous) from Pre-Windows 2000 Compatible Access" { Set-ADGroup -Identity $pw2k -Remove @{ member = $m2 } -ErrorAction Stop }
+        }
+        # AD Recycle Bin: deleted users come back with their groups. It cannot be turned off again, and it hurts nothing.
+        $rbin = Get-ADOptionalFeature -Filter "Name -eq 'Recycle Bin Feature'" -ErrorAction SilentlyContinue
+        if ($rbin -and -not @($rbin.EnabledScopes).Count) { Run 'turn on the AD Recycle Bin' { Enable-ADOptionalFeature -Identity $rbin -Scope ForestOrConfigurationSet -Target (Get-ADForest).Name -Confirm:$false -ErrorAction Stop } }
+        # The domain password/lockout policy only applies if the Default Domain Policy is enabled and linked (and the DC policy likewise)
+        Import-Module GroupPolicy -ErrorAction Stop
+        $dcOu = "OU=Domain Controllers,$($domObj.DistinguishedName)"
+        foreach ($pair in @(@('31B2F340-016D-11D2-945F-00C04FB984F9', $domObj.DistinguishedName), @('6AC1786C-016F-11D2-945F-00C04FB984F9', $dcOu))) {
+            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue
+            if (-not $gpo) { Say "  GPO {$($pair[0])} is missing - rebuild it with: dcgpofix /target:both (then re-run Harden.ps1)" 'Red'; continue }
+            if ([string]$gpo.GpoStatus -ne 'AllSettingsEnabled') { $g2 = $gpo; Run "GPO '$($gpo.DisplayName)': status $($gpo.GpoStatus) -> AllSettingsEnabled" { $g2.GpoStatus = 'AllSettingsEnabled' } }
+            $tgt = $pair[1]
+            $lk = @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks | Where-Object { $_.GpoId -eq $gpo.Id })
+            if (-not $lk.Count) { $g2 = $gpo; Run "link GPO '$($gpo.DisplayName)' to $tgt again" { New-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+            elseif (-not $lk[0].Enabled) { $g2 = $gpo; Run "enable the link of GPO '$($gpo.DisplayName)' on $tgt" { Set-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+        }
+    } catch { Say "  FAILED part of the domain-wide step: $($_.Exception.Message)" 'Red' }
+    Say '  Still manual (read Audit.ps1): GPP passwords in SYSVOL, AdminSDHolder/DCSync permissions, SID history, RBCD, certificate templates.' 'Yellow'
 }
 
 if ($isDC) {
@@ -697,7 +888,7 @@ if ($isDC) {
         # Everyone in "Enable ... trusted for delegation" and "Allow log on locally" there. Only these rights are edited.
         $rightsNobody = 'SeTcbPrivilege', 'SeCreateTokenPrivilege', 'SeTrustedCredManAccessPrivilege', 'SeCreatePermanentPrivilege', 'SeLockMemoryPrivilege', 'SeRelabelPrivilege'
         $rightsAdmins = 'SeDebugPrivilege', 'SeEnableDelegationPrivilege'
-        $rightsClean  = 'SeInteractiveLogonRight', 'SeRemoteInteractiveLogonRight', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeLoadDriverPrivilege', 'SeSecurityPrivilege', 'SeSystemEnvironmentPrivilege', 'SeRemoteShutdownPrivilege', 'SeShutdownPrivilege', 'SeSystemtimePrivilege', 'SeManageVolumePrivilege', 'SeSyncAgentPrivilege'
+        $rightsClean  = 'SeMachineAccountPrivilege', 'SeInteractiveLogonRight', 'SeRemoteInteractiveLogonRight', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeLoadDriverPrivilege', 'SeSecurityPrivilege', 'SeSystemEnvironmentPrivilege', 'SeRemoteShutdownPrivilege', 'SeShutdownPrivilege', 'SeSystemtimePrivilege', 'SeManageVolumePrivilege', 'SeSyncAgentPrivilege'
         $broadRx = '^(S-1-1-0|S-1-5-11|S-1-5-32-545|S-1-5-32-546|S-1-5-7|S-1-5-4|S-1-5-21-[\d-]+-(513|514|515))$'   # Everyone, Authenticated Users, Users, Guests, Anonymous, Interactive, Domain Users/Guests/Computers
         $userSid = @{}
         $toSid = { param($t) if ($t.StartsWith('*')) { $t.Substring(1) } else { try { ([Security.Principal.NTAccount]$t).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $null } } }

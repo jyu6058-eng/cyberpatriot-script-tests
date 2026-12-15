@@ -303,6 +303,66 @@ Plant 'dns-weak' {
 }
 # Registry only: the running DNS service is not restarted, so it never tries to load this (missing) DLL.
 Plant 'dns-plugin-dll' { if (-not (Get-Service DNS -ErrorAction SilentlyContinue)) { throw 'no DNS service' }; SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\DNS\Parameters' 'ServerLevelPluginDll' 'C:\Windows\System32\mkxproxyloader.dll' 'String' }
+Plant 'dns-gqbl-off' { Set-DnsServerGlobalQueryBlockList -Enable $false -ErrorAction Stop }
+
+# ---------- Windows Server 2022 focus (CIS Server 2022, AD/server attack techniques, Beyond Journey's End)
+Plant 'latfp-on'               { SetReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'LocalAccountTokenFilterPolicy' 1 }
+Plant 'credssp-vulnerable'     { SetReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\CredSSP\Parameters' 'AllowEncryptionOracle' 2 }
+Plant 'spooler-rpc-privacy-off' { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print' 'RpcAuthnLevelPrivacyEnabled' 0 }
+Plant 'early-launch-all'       { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch' 'DriverLoadPolicy' 7 }
+Plant 'kerberos-des'           { SetReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Kerberos\Parameters' 'SupportedEncryptionTypes' 31 }
+Plant 'malware-exclusion' {
+    # Beyond Journey's End: rvlkl.exe in System32, excluded from Defender as a path and as a process
+    [IO.File]::WriteAllBytes("$sys32\rvlkl.exe", [byte[]](0x4D, 0x5A))
+    Add-MpPreference -ExclusionPath "$sys32\rvlkl.exe" -ErrorAction Stop
+    Add-MpPreference -ExclusionProcess "$sys32\rvlkl.exe" -ErrorAction Stop
+}
+Plant 'svc-failure-command' {
+    sc.exe create failsvc binPath= "$sys32\svchost.exe -k cpfake" start= demand | Out-Null
+    sc.exe failure failsvc reset= 0 actions= run/60000 command= 'C:\Users\Public\evil.exe' | Out-Null
+    if (-not (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\failsvc').FailureCommand) { throw 'FailureCommand not set' }
+}
+Plant 'svc-weak-perms' {
+    sc.exe create weaksvc binPath= "$sys32\svchost.exe -k cpfake2" start= demand | Out-Null
+    sc.exe sdset weaksvc 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCDCLCSWRPWPDTLOCRRC;;;BU)' | Out-Null
+    if (((sc.exe sdshow weaksvc) -join '') -notmatch 'CCDCLCSWRPWPDTLOCRRC;;;BU') { throw 'sdset did not stick' }
+}
+Plant 'lsa-security-package' {
+    # Takes effect only at boot, and this runner never reboots
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    $cur = @((Get-ItemProperty $k).'Security Packages') | Where-Object { $_ }
+    SetReg $k 'Security Packages' ([string[]](@($cur) + 'mimilib')) 'MultiString'
+}
+Plant 'netsh-helper'   { SetReg 'HKLM:\SOFTWARE\Microsoft\NetSh' 'evilhelper' 'C:\Users\Public\evilhelper.dll' 'String' }
+Plant 'time-provider'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'DllName' 'C:\Users\Public\eviltime.dll' 'String'; SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'Enabled' 0 }
+Plant 'print-monitor'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\EvilMon' 'Driver' 'C:\Users\Public\evilmon.dll' 'String' }
+Plant 'remote-registry-on' { Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry -ErrorAction Stop }
+Plant 'ie-esc-off' {
+    foreach ($id in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', '{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
+        $k = "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\$id"
+        if (-not (Test-Path $k)) { throw "no IE ESC key $id on this runner" }
+        SetReg $k 'IsInstalled' 0
+    }
+}
+Plant 'dep-optin' { bcdedit /set '{current}' nx OptIn | Out-Null; if ($LASTEXITCODE -ne 0) { throw "bcdedit exit $LASTEXITCODE" } }
+Plant 'credential-dump-file' { Set-Content 'C:\Users\Public\ntds.dit' 'not really an AD database' }
+Plant 'iis-debug-config' {
+    Import-Module WebAdministration
+    # iis-weak already wrote this site's web.config (directoryBrowse etc.): add to it, never overwrite it
+    $wc = 'C:\inetpub\wwwroot\web.config'
+    [xml]$x = if (Test-Path $wc) { Get-Content $wc -Raw } else { '<?xml version="1.0" encoding="UTF-8"?><configuration></configuration>' }
+    $sw = $x.CreateElement('system.web')
+    $co = $x.CreateElement('compilation'); $co.SetAttribute('debug', 'true'); [void]$sw.AppendChild($co)
+    $ce = $x.CreateElement('customErrors'); $ce.SetAttribute('mode', 'Off'); [void]$sw.AppendChild($ce)
+    [void]$x.DocumentElement.AppendChild($sw)
+    $x.Save($wc)
+    # handlers is locked at site level, so write it as a location tag in applicationHost.config
+    Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'Default Web Site' -Filter system.webServer/handlers -Name accessPolicy -Value 'Read,Write,Script' -ErrorAction Stop
+}
+Plant 'ftp-anyone-write' {
+    Import-Module WebAdministration
+    Add-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization' -Value @{ accessType = 'Allow'; users = '*'; permissions = 'Read,Write' } -ErrorAction Stop
+}
 
 $planted | ConvertTo-Json | Set-Content out\planted.json
 $ok = @($planted.Values | Where-Object { $_ }).Count

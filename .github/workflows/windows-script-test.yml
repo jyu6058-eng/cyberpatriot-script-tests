@@ -85,12 +85,6 @@ jobs:
           & .\scripts\Harden.ps1 -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
           $global:LASTEXITCODE = 0
 
-      - name: Harden.ps1 domain-controller DNS block, run on this DNS server
-        run: |
-          Set-ExecutionPolicy -Scope Process Bypass -Force
-          .\tests\dns-block.ps1 6>&1 | Tee-Object -FilePath out\dns-block.txt
-          $global:LASTEXITCODE = 0
-
       - name: Audit.ps1 after (-Quick)
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force

@@ -44,8 +44,8 @@ $detect = @(
     ,@('fw-domain-off','Firewall profile off','Firewall Domain profile is OFF',$true,'b')
     ,@('fw-domain-off','Firewall off by Group Policy','turns the firewall OFF for DomainProfile',$true,'b')
     ,@('telnet-client','Telnet client feature on','Optional feature TelnetClient is enabled',$true,'b')
-    ,@('ifeo-utilman','IFEO debugger on utilman','IFEO debugger: utilman\.exe',$false,'b')
-    ,@('sethc-replaced','Sticky keys replaced by cmd.exe','sethc\.exe is really System32\\cmd\.exe',$false,'b')
+    ,@('ifeo-utilman','IFEO debugger on utilman','IFEO debugger: utilman\.exe',$true,'b')
+    ,@('sethc-replaced','Sticky keys replaced by cmd.exe','sethc\.exe is really System32\\cmd\.exe',$true,'b')
     ,@('winlogon-shell','Winlogon Shell changed','Winlogon Shell =',$false,'b')
     ,@('lsa-notification','Password-filter backdoor',"Notification Packages contains 'evilpw'",$false,'b')
     ,@('run-key','Run key','Updater = C:\\Users\\Public\\up\.exe',$false,'b')
@@ -95,7 +95,7 @@ $detect = @(
     ,@('share-users-change','Share writable by Users','Share Data2 gives BUILTIN\\Users CHANGE',$false,'b')
     ,@('rdp-nla-policy-off','RDP NLA turned off by policy','Group Policy turns OFF RDP Network Level Authentication',$true,'b')
     ,@('asr-one-disabled','Single disabled ASR rule shown by full ID','ASR rule 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2 is set to Disabled',$true,'b')
-    ,@('exclusion-whole-drive','Whole-drive Defender exclusion','Defender excludes the whole C:\\ drive',$false,'b')
+    ,@('exclusion-whole-drive','Whole-drive Defender exclusion','Defender excludes the whole C:\\ drive',$true,'b')
     ,@('task-ms-powershell','Task hidden under \Microsoft\ running PowerShell','\\Microsoft\\Windows\\Maintenance\\SysCheck .*powershell',$false,'b')
     ,@('task-wininit','Task that starts wininit.exe','MicrosoftEdgeUpdateTaskUserUA .*never start a core Windows process',$false,'b')
     ,@('mpssvc-depends-sense','Firewall service given a dependency that never starts','MpsSvc depends on .*Sense',$true,'b')
@@ -120,8 +120,35 @@ $detect = @(
     ,@('tool-nc','Hacking tool by file name','^\[!\] C:\\Users\\Public\\nc\.exe',$false,'f')
     ,@('media-mp3','Media file','song\.mp3',$false,'f')
     ,@('ads','Alternate data stream','ADS .*notes\.txt:hidden',$false,'f')
+    # Windows Server 2022 focus
+    ,@('dns-gqbl-off','DNS global query block list off','DNS global query block list is OFF',$true,'b')
+    ,@('latfp-on','UAC remote restrictions off for local accounts','UAC remote restrictions OFF for local accounts',$true,'b')
+    ,@('credssp-vulnerable','CredSSP encryption oracle Vulnerable','CredSSP Encryption Oracle Remediation .*= 2',$true,'b')
+    ,@('spooler-rpc-privacy-off','Spooler RPC privacy off','Print Spooler RPC packet privacy',$true,'b')
+    ,@('early-launch-all','Boot-start driver policy loads all drivers','Boot-start driver policy loads ALL drivers',$true,'b')
+    ,@('kerberos-des','Kerberos allows DES','Kerberos allows DES',$false,'b')
+    ,@('malware-exclusion','Defender exclusion for an unsigned program in System32','Defender excludes one specific program: C:\\Windows\\system32\\rvlkl\.exe',$true,'b')
+    ,@('svc-failure-command','Service failure command (persistence)',"Service failsvc runs 'C:\\Users\\Public\\evil\.exe' when it fails",$false,'b')
+    ,@('svc-weak-perms','Service Users can reconfigure','Service weaksvc: Users may change its config',$false,'b')
+    ,@('lsa-security-package','LSA security package (mimilib)',"LSA Security Packages .*contains 'mimilib'",$false,'b')
+    ,@('netsh-helper','Netsh helper DLL','Netsh helper evilhelper loads C:\\Users\\Public\\evilhelper\.dll',$false,'b')
+    ,@('time-provider','W32Time provider DLL','Time provider EvilTime loads C:\\Users\\Public\\eviltime\.dll',$false,'b')
+    ,@('print-monitor','Print monitor DLL','Print monitor EvilMon loads C:\\Users\\Public\\evilmon\.dll',$false,'b')
+    ,@('ie-esc-off','IE Enhanced Security Configuration off','IE Enhanced Security Configuration is OFF for Administrators',$true,'b')
+    ,@('dep-optin','DEP OptIn on a server','DEP is OptIn \(Windows Server default is OptOut',$true,'b')
+    ,@('iis-debug-config','ASP.NET debug=true',"Site 'Default Web Site': ASP\.NET debug=true",$false,'b')
+    ,@('iis-debug-config','ASP.NET customErrors Off',"Site 'Default Web Site': customErrors mode=Off",$false,'b')
+    ,@('iis-debug-config','Handlers allow Write + Script',"Site 'Default Web Site': handler permissions are",$false,'b')
+    ,@('ftp-anyone-write','FTP lets everyone write',"FTP site 'CI FTP' lets '\*' WRITE",$false,'b')
+    ,@('credential-dump-file','AD database copy in a user folder','Credential dump or AD/registry database copy .*C:\\Users\\Public\\ntds\.dit',$false,'f')
 )
 Rec 'No false positive' 'lsass-hosted services (EFS, KeyIso, VaultSvc) not flagged as swapped' (-not (Has $before 'Service (EFS|KeyIso|VaultSvc) has a ServiceDll'))
+Rec 'No false positive' 'Only the planted service has weak permissions' (-not (Has $before '^\[!\] Service (?!weaksvc:)\S+: .* may (change its config|change its permissions|take ownership|do anything|write it|delete it)'))
+Rec 'No false positive' 'Only the planted service has a failure command' (-not (Has $before '^\[!\] Service (?!failsvc )\S+ runs .* when it fails'))
+Rec 'No false positive' 'Windows netsh helpers, time providers and print monitors not flagged' (-not (Has $before '^\[!\] (Netsh helper (?!evilhelper)|Time provider (?!EvilTime)|Print monitor (?!EvilMon))'))
+Rec 'No false positive' 'Windows LSA packages not flagged' (-not (Has $before "^\[!\] LSA (Security|Authentication) Packages .*contains '(?!mimilib')"))
+Rec 'No false positive' 'IIS native modules from inetsrv not flagged' (-not (Has $before '^\[!\] IIS global module'))
+Rec 'No false positive' 'Server 2022 gate lets a server run Audit.ps1' (Has $before 'DONE: \d+ \[!\] findings')
 if (Planted 'engine-magistrate') { Rec 'No false positive' 'Magistrate scoring engine never gets [!]' (-not (Has $before '^\[!\].*Magistrate')) }
 if (Planted 'engine-aeacus') {
     Rec 'No false positive' 'Scoring engine service reported as leave-alone' (Has $before 'CSSClient .*scoring engine: leave it alone')
@@ -213,6 +240,16 @@ $regChecks = @(
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters','NullSessionShares','')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters','DisableIPSourceRouting',2)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services','fAllowUnsolicited',0)
+    ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','LocalAccountTokenFilterPolicy',0)
+    ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\CredSSP\Parameters','AllowEncryptionOracle',0)
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Print','RpcAuthnLevelPrivacyEnabled',1)
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch','DriverLoadPolicy',3)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers','DisableWebPnPDownload',1)
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters','NodeType',2)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','DontDisplayNetworkSelectionUI',1)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service','DisableRunAs',1)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security','MaxSize',196608)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\System','MaxSize',32768)
 )
 foreach ($r in $regChecks) {
     $v = RegVal $r[0] $r[1]
@@ -231,6 +268,18 @@ if (Planted 'defender-ignore-severe') {
 if (Planted 'mpssvc-depends-sense') { Rec 'Harden.ps1' 'Planted MpsSvc dependency removed, Windows ones kept' ((@((Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc').GetValue('DependOnService')) -notcontains 'Sense') -and (@((Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc').GetValue('DependOnService')) -contains 'mpsdrv')) }
 Rec 'No false positive' 'Normal service logon accounts not flagged' (-not (Has $before 'Service (BFE|EventLog|WinDefend|Dnscache|wuauserv) logs on as'))
 if (Planted 'tool-missing-taskmgr') { Rec 'Harden.ps1' 'Missing taskmgr.exe restored with sfc' (Test-Path "$env:windir\System32\taskmgr.exe") }
+$ifeoK = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+if (Planted 'ifeo-utilman') { Rec 'Harden.ps1' 'IFEO debugger on utilman.exe removed' ($null -eq (RegVal "$ifeoK\utilman.exe" 'Debugger')) }
+if (Planted 'sethc-replaced') { Rec 'Harden.ps1' 'sethc.exe restored by sfc (no longer a copy of cmd.exe)' ((Get-FileHash "$env:windir\System32\sethc.exe").Hash -ne (Get-FileHash "$env:windir\System32\cmd.exe").Hash) }
+if (Planted 'malware-exclusion') {
+    $mpNow = Get-MpPreference
+    Rec 'Harden.ps1' 'Defender exclusions for unsigned rvlkl.exe removed (path and process)' ((@($mpNow.ExclusionPath) -notcontains "$env:windir\System32\rvlkl.exe") -and (@($mpNow.ExclusionProcess) -notcontains "$env:windir\System32\rvlkl.exe")) "path: $($mpNow.ExclusionPath -join '; ') process: $($mpNow.ExclusionProcess -join '; ')"
+}
+if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defender exclusion removed' (@((Get-MpPreference).ExclusionPath) -notcontains 'C:\') }
+if (Planted 'remote-registry-on') { $rr = Get-Service RemoteRegistry; Rec 'Harden.ps1' 'Remote Registry stopped and disabled' ($rr.StartType -eq 'Disabled' -and $rr.Status -eq 'Stopped') "$($rr.StartType)/$($rr.Status)" }
+if (Planted 'ie-esc-off') { Rec 'Harden.ps1' 'IE ESC on for admins and users' (((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1)) }
+if (Planted 'dns-gqbl-off') { Rec 'Harden.ps1 (DNS block)' 'Global query block list back on' ([bool](Get-DnsServerGlobalQueryBlockList).Enable) }
+Rec 'Harden.ps1' 'Firewall logs allowed connections too' (@(Get-NetFirewallProfile | Where-Object { "$($_.LogAllowed)" -ne 'True' }).Count -eq 0)
 if (Planted 'mpssvc-account') { Rec 'Harden.ps1' 'MpsSvc logon account set back to LocalService' ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc' 'ObjectName') -match '^(?i)NT AUTHORITY\\LocalService$') }
 Rec 'No false positive' 'Clean MpsSvc dependencies (mpsdrv, bfe, nsi) not flagged' ((Planted 'mpssvc-depends-sense') -or -not (Has $before 'MpsSvc depends on'))
 Rec 'Harden.ps1' 'SMB compression off (SMBGhost)' ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' 'DisableCompression') -eq 1)
