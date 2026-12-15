@@ -370,6 +370,28 @@ else {
         $lk = @($pair[2] | Where-Object { $_.GpoId -eq $g.Id })
         if (-not $lk.Count) { Flag "$($pair[1]) is not linked to $($pair[3]) (Harden.ps1 re-links it)" }
         elseif (-not $lk[0].Enabled) { Flag "$($pair[1]) link on $($pair[3]) is DISABLED (Harden.ps1 enables it)" }
+        $gObj = Get-ADObject "CN={$($pair[0])},CN=Policies,CN=System,$((Get-ADDomain).DistinguishedName)" -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames
+        if ($gObj.gPCWQLFilter) { Flag "$($pair[1]) has a WMI filter ($($gObj.gPCWQLFilter)): if it is false, the GPO never applies (Harden.ps1 removes it)" }
+        $std = "\\$((Get-ADDomain).DNSRoot)\SysVol\$((Get-ADDomain).DNSRoot)\Policies\{$($pair[0])}"
+        if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $std) { Flag "$($pair[1]) reads its files from $($gObj.gPCFileSysPath), not $std (Harden.ps1 puts it back)" }
+        if ([string]$gObj.gPCMachineExtensionNames -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') { Flag "$($pair[1]) does not list the Security Settings extension, so its password policy and user rights are skipped (Harden.ps1 adds it)" }
+    }
+    # gpresult names every GPO that did not apply to this DC and why (security filtering, WMI filter, disabled, empty)
+    $gpr = @(gpresult /scope:computer /r 2>$null)
+    $fi = [array]::FindIndex([string[]]$gpr, [Predicate[string]]{ param($x) $x -match 'were not applied because they were filtered out' })
+    if ($fi -ge 0) {
+        $cur = $null
+        foreach ($l in $gpr[($fi + 1)..($gpr.Count - 1)]) {
+            if ($l -match 'is a part of the following security groups') { break }
+            if ($l -match '^\s*-{4,}\s*$' -or -not $l.Trim()) { continue }
+            if ($l -match 'Filtering:\s*(.+)$') {
+                if ($cur -and $cur -ne 'Local Group Policy') { $why = $Matches[1].Trim(); $msg = "GPO '$cur' does NOT apply to this DC: $why"; if ($cur -match '^Default Domain (Controllers )?Policy$' -or $why -match 'Security|WMI') { Flag $msg } else { Check $msg } }
+                $cur = $null
+            } else { $cur = $l.Trim() }
+        }
+    }
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SceCli'; Level = 2, 3 } -MaxEvents 3 -ErrorAction SilentlyContinue)) {
+        Check ("Security policy could not be applied ({0:g}, SceCli {1}): {2}" -f $e.TimeCreated, $e.Id, (($e.Message -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 2) -join ' ')
     }
     if ((Get-GPInheritance -Target $dcOu -ErrorAction SilentlyContinue).GpoInheritanceBlocked) { Check 'The Domain Controllers OU blocks Group Policy inheritance' }
     foreach ($l in @($ddpLinks) + @($ddcpLinks) | Where-Object { $_.Enforced }) { Info "    GPO '$($l.DisplayName)' is linked Enforced on $($l.Target)" }

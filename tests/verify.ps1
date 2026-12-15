@@ -140,6 +140,8 @@ $detect = @(
     ,@('iis-debug-config','ASP.NET customErrors Off',"Site 'Default Web Site': customErrors mode=Off",$false,'b')
     ,@('iis-debug-config','Handlers allow Write + Script',"Site 'Default Web Site': handler permissions are",$false,'b')
     ,@('ftp-anyone-write','FTP lets everyone write',"FTP site 'CI FTP' lets '\*' WRITE",$false,'b')
+    ,@('lgpo-planted','Local Group Policy allows printing over HTTP','Printing over HTTP allowed\s+= 0',$true,'b')
+    ,@('lgpo-planted','Local Group Policy turns off cloud protection','Policy turns off cloud-delivered protection',$true,'b')
     ,@('credential-dump-file','AD database copy in a user folder','Credential dump or AD/registry database copy .*C:\\Users\\Public\\ntds\.dit',$false,'f')
 )
 Rec 'No false positive' 'lsass-hosted services (EFS, KeyIso, VaultSvc) not flagged as swapped' (-not (Has $before 'Service (EFS|KeyIso|VaultSvc) has a ServiceDll'))
@@ -250,6 +252,7 @@ $regChecks = @(
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service','DisableRunAs',1)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security','MaxSize',196608)
     ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\System','MaxSize',32768)
+    ,@('HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers','DisableHTTPPrinting',1)
 )
 foreach ($r in $regChecks) {
     $v = RegVal $r[0] $r[1]
@@ -279,6 +282,15 @@ if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defende
 if (Planted 'remote-registry-on') { $rr = Get-Service RemoteRegistry; Rec 'Harden.ps1' 'Remote Registry stopped and disabled' ($rr.StartType -eq 'Disabled' -and $rr.Status -eq 'Stopped') "$($rr.StartType)/$($rr.Status)" }
 if (Planted 'ie-esc-off') { Rec 'Harden.ps1' 'IE ESC on for admins and users' (((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1)) }
 if (Planted 'dns-gqbl-off') { Rec 'Harden.ps1 (DNS block)' 'Global query block list back on' ([bool](Get-DnsServerGlobalQueryBlockList).Enable) }
+if (Planted 'lgpo-planted') {
+    # Harden ends with gpupdate /force, so these only hold if Harden also fixed the local Registry.pol
+    Rec 'Harden.ps1 (local GPO)' 'Printing over HTTP still off after Harden''s own gpupdate' ((RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableHTTPPrinting') -eq 1) "is $(RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableHTTPPrinting')"
+    Rec 'Harden.ps1 (local GPO)' 'Cloud protection policy stays removed after gpupdate' ($null -eq (RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet' 'SpynetReporting'))
+    $lp = [IO.File]::ReadAllBytes("$env:windir\System32\GroupPolicy\Machine\Registry.pol")
+    $lpText = [Text.Encoding]::Unicode.GetString($lp, 8, $lp.Length - 8)
+    Rec 'Harden.ps1 (local GPO)' 'Local Registry.pol no longer holds SpynetReporting' ($lpText -notmatch 'SpynetReporting')
+    Rec 'Harden.ps1 (local GPO)' 'Local Registry.pol still a valid PReg file' ([Text.Encoding]::ASCII.GetString($lp, 0, 4) -eq 'PReg')
+}
 Rec 'Harden.ps1' 'Firewall logs allowed connections too' (@(Get-NetFirewallProfile | Where-Object { "$($_.LogAllowed)" -ne 'True' }).Count -eq 0)
 if (Planted 'mpssvc-account') { Rec 'Harden.ps1' 'MpsSvc logon account set back to LocalService' ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc' 'ObjectName') -match '^(?i)NT AUTHORITY\\LocalService$') }
 Rec 'No false positive' 'Clean MpsSvc dependencies (mpsdrv, bfe, nsi) not flagged' ((Planted 'mpssvc-depends-sense') -or -not (Has $before 'MpsSvc depends on'))

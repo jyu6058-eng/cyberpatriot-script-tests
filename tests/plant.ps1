@@ -11,6 +11,30 @@ function SetReg([string]$path, [string]$name, $value, [string]$type = 'DWord') {
     New-ItemProperty -LiteralPath $path -Name $name -Value $value -PropertyType $type -Force | Out-Null
 }
 New-Item -ItemType Directory -Force -Path out, ([Environment]::GetFolderPath('Desktop')) | Out-Null
+# Registry.pol helpers (same format Harden.ps1 reads and writes): 'PReg' + version 1, then [key;name;type;size;data] in UTF-16LE
+function Read-PolEntries([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt 8 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'PReg') { return ,(New-Object System.Collections.Generic.List[object]) }
+    $u = [Text.Encoding]::Unicode
+    $readStr = { param([ref]$pos) $s0 = $pos.Value; while ($pos.Value + 1 -lt $b.Length -and ($b[$pos.Value] -ne 0 -or $b[$pos.Value + 1] -ne 0)) { $pos.Value += 2 }; $t = $u.GetString($b, $s0, $pos.Value - $s0); $pos.Value += 2; $t }
+    $p = 8; $out = New-Object System.Collections.Generic.List[object]
+    while ($p + 2 -le $b.Length -and $b[$p] -eq 0x5B) {
+        $p += 2; $key = & $readStr ([ref]$p); $p += 2; $name = & $readStr ([ref]$p); $p += 2
+        $type = [BitConverter]::ToUInt32($b, $p); $p += 6; $size = [BitConverter]::ToUInt32($b, $p); $p += 6
+        $data = New-Object byte[] $size; if ($size -gt 0) { [Array]::Copy($b, $p, $data, 0, $size) }; $p += $size + 2
+        $out.Add([pscustomobject]@{ Key = $key; Name = $name; Type = $type; Data = $data })
+    }
+    return ,$out
+}
+function Write-PolEntries([string]$path, $entries) {
+    $u = [Text.Encoding]::Unicode; $ms = New-Object IO.MemoryStream; $w = { param([byte[]]$x) $ms.Write($x, 0, $x.Length) }
+    & $w ([Text.Encoding]::ASCII.GetBytes('PReg')); & $w ([BitConverter]::GetBytes([uint32]1))
+    foreach ($e in $entries) {
+        & $w $u.GetBytes('['); & $w $u.GetBytes($e.Key + [char]0); & $w $u.GetBytes(';'); & $w $u.GetBytes($e.Name + [char]0); & $w $u.GetBytes(';')
+        & $w ([BitConverter]::GetBytes([uint32]$e.Type)); & $w $u.GetBytes(';'); & $w ([BitConverter]::GetBytes([uint32]$e.Data.Length)); & $w $u.GetBytes(';'); & $w ([byte[]]$e.Data); & $w $u.GetBytes(']')
+    }
+    [IO.File]::WriteAllBytes($path, $ms.ToArray())
+}
 $sys32 = "$env:windir\System32"
 
 # ---------- SAFETY FIRST: this VM can be reached from the internet. Block every inbound port a plant opens.
@@ -358,6 +382,23 @@ Plant 'iis-debug-config' {
     $x.Save($wc)
     # handlers is locked at site level, so write it as a location tag in applicationHost.config
     Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'Default Web Site' -Filter system.webServer/handlers -Name accessPolicy -Value 'Read,Write,Script' -ErrorAction Stop
+}
+Plant 'lgpo-planted' {
+    # A setting made in gpedit.msc: it lives in the local Registry.pol and is re-applied at every refresh (King Arthur's Castle)
+    $gp = "$env:windir\System32\GroupPolicy"; $pol = "$gp\Machine\Registry.pol"
+    New-Item -ItemType Directory -Force "$gp\Machine" | Out-Null
+    $e = if (Test-Path $pol) { Read-PolEntries $pol } else { New-Object System.Collections.Generic.List[object] }
+    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows NT\Printers'; Name = 'DisableHTTPPrinting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
+    $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
+    Write-PolEntries $pol $e
+    $ini = "$gp\gpt.ini"; $cse = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
+    $t = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { "[General]`r`nVersion=0`r`n" }
+    if ($t -notmatch '35378EAC-683F-11D2-A89A-00C04FBBCFA2') { if ($t -match '(?im)^gPCMachineExtensionNames=(.*)$') { $t = [regex]::Replace($t, '(?im)^gPCMachineExtensionNames=(.*)$', { param($m) 'gPCMachineExtensionNames=' + (@([regex]::Matches($m.Groups[1].Value, '\[[^\]]+\]') | ForEach-Object Value) + $cse | Sort-Object -Unique) -join '' }) } else { $t = $t.TrimEnd() + "`r`ngPCMachineExtensionNames=$cse`r`n" } }
+    $v = if ($t -match '(?im)^\s*Version\s*=\s*(\d+)') { [int64]$Matches[1] } else { 0 }
+    $t = [regex]::Replace($t, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$($v + 1)")
+    [IO.File]::WriteAllText($ini, $t, [Text.Encoding]::ASCII)
+    gpupdate /target:computer /force | Out-Null
+    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' -ErrorAction SilentlyContinue).DisableHTTPPrinting -ne 0) { throw 'local Group Policy was not applied' }
 }
 Plant 'ftp-anyone-write' {
     Import-Module WebAdministration

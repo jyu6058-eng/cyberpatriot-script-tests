@@ -73,7 +73,8 @@ $log         = New-Object System.Collections.Generic.List[string]
 function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c; $log.Add($t) }
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 
-$script:Desired = @{}   # HKLM values Harden wants; on a DC, domain GPOs that set them differently are fixed too
+$script:Desired = @{}     # HKLM values Harden wants; Group Policy files that set them differently are fixed too
+$script:Undesired = @{}   # HKLM values Harden removes; Group Policy files that set them are fixed too
 function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
     if ($Path -like 'HKLM:\*') { $script:Desired[(($Path -replace '^HKLM:\\', 'MACHINE\') + '\' + $Name).ToLower()] = @($Value, $Type, "$Path\$Name") }
     $old = $null
@@ -88,11 +89,74 @@ function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') 
     Say "  set $msg" 'Green'
 }
 function Remove-RegValue([string]$Path, [string]$Name) {
+    if ($Path -like 'HKLM:\*') { $script:Undesired[(($Path -replace '^HKLM:\\', 'MACHINE\') + '\' + $Name).ToLower()] = "$Path\$Name" }
     $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $k -or $null -eq $k.GetValue($Name, $null)) { return }
     if ($DryRun) { Say "  would remove $Path\$Name (currently $($k.GetValue($Name)))" 'Yellow'; return }
     Remove-ItemProperty -LiteralPath $Path -Name $Name -Force
     Say "  removed $Path\$Name" 'Green'
+}
+# Registry.pol (Administrative Templates; gpedit.msc and every GPO): 'PReg' + version 1, then [key;name;type;size;data] in UTF-16LE
+function Read-PolEntries([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    if ($b.Length -lt 8 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'PReg') { return $null }
+    $u = [Text.Encoding]::Unicode
+    $readStr = { param([ref]$pos) $s0 = $pos.Value; while ($pos.Value + 1 -lt $b.Length -and ($b[$pos.Value] -ne 0 -or $b[$pos.Value + 1] -ne 0)) { $pos.Value += 2 }; $t = $u.GetString($b, $s0, $pos.Value - $s0); $pos.Value += 2; $t }
+    $p = 8; $out = New-Object System.Collections.Generic.List[object]
+    while ($p + 2 -le $b.Length -and $b[$p] -eq 0x5B) {
+        $p += 2
+        $key = & $readStr ([ref]$p); $p += 2
+        $name = & $readStr ([ref]$p); $p += 2
+        $type = [BitConverter]::ToUInt32($b, $p); $p += 6
+        $size = [BitConverter]::ToUInt32($b, $p); $p += 6
+        $data = New-Object byte[] $size
+        if ($size -gt 0) { [Array]::Copy($b, $p, $data, 0, $size) }
+        $p += $size + 2
+        $out.Add([pscustomobject]@{ Key = $key; Name = $name; Type = $type; Data = $data })
+    }
+    return ,$out
+}
+function Write-PolEntries([string]$path, $entries) {
+    $u = [Text.Encoding]::Unicode
+    $ms = New-Object IO.MemoryStream
+    $w = { param([byte[]]$x) $ms.Write($x, 0, $x.Length) }
+    & $w ([Text.Encoding]::ASCII.GetBytes('PReg')); & $w ([BitConverter]::GetBytes([uint32]1))
+    foreach ($e in $entries) {
+        & $w $u.GetBytes('['); & $w $u.GetBytes($e.Key + [char]0); & $w $u.GetBytes(';'); & $w $u.GetBytes($e.Name + [char]0); & $w $u.GetBytes(';')
+        & $w ([BitConverter]::GetBytes([uint32]$e.Type)); & $w $u.GetBytes(';'); & $w ([BitConverter]::GetBytes([uint32]$e.Data.Length)); & $w $u.GetBytes(';')
+        & $w ([byte[]]$e.Data); & $w $u.GetBytes(']')
+    }
+    [IO.File]::WriteAllBytes($path, $ms.ToArray())
+}
+# Makes a Registry.pol agree with what Harden set or removed. Returns the changes; rewrites the file unless -DryRun.
+function Repair-PolFile([string]$polPath) {
+    $entries = Read-PolEntries $polPath
+    if ($null -eq $entries) { return @() }
+    $u = [Text.Encoding]::Unicode
+    $changes = @(); $keep = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $entries) {
+        $mk = ('machine\' + $e.Key + '\' + $e.Name).ToLower()
+        if ($e.Name -and -not $e.Name.StartsWith('**') -and $script:Undesired.ContainsKey($mk)) { $changes += "removed $($e.Key)\$($e.Name)"; continue }
+        if ($e.Name -and $script:Desired.ContainsKey($mk)) {
+            $want = $script:Desired[$mk]; $wv = $want[0]; $code = $null; $bytes = $null
+            switch ([string]$want[1]) {
+                'DWord'        { $code = 4; $bytes = [BitConverter]::GetBytes([uint32]$wv) }
+                'String'       { $code = 1; $bytes = $u.GetBytes([string]$wv + [char]0) }
+                'ExpandString' { $code = 2; $bytes = $u.GetBytes([string]$wv + [char]0) }
+                'MultiString'  { $code = 7; $bytes = $u.GetBytes((@($wv | ForEach-Object { [string]$_ + [char]0 }) -join '') + [char]0) }
+            }
+            if ($null -ne $code -and ($e.Type -ne $code -or [Convert]::ToBase64String($e.Data) -ne [Convert]::ToBase64String($bytes))) {
+                $changes += "$($e.Key)\$($e.Name) -> $(if ($wv -is [array]) { '(' + ($wv -join ', ') + ')' } else { $wv })"
+                $e = [pscustomobject]@{ Key = $e.Key; Name = $e.Name; Type = $code; Data = $bytes }
+            }
+        }
+        $keep.Add($e)
+    }
+    if ($changes.Count -and -not $DryRun) {
+        Copy-Item -LiteralPath $polPath (Join-Path $backup ('Registry.pol-' + ($polPath -replace '[:\\{}]', '_'))) -Force
+        Write-PolEntries $polPath $keep
+    }
+    return $changes
 }
 function Run([string]$what, [scriptblock]$action) {
     if ($DryRun) { Say "  would $what" 'Yellow'; return }
@@ -376,6 +440,7 @@ if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'FullSecureChannelProtection' 1   # Zerologon enforcement
     Set-Reg $L 'SubmitControl' 0                    # Server Operators may not schedule tasks
     Remove-RegValue $L 'DsrmAdminLogonBehavior'     # the DSRM administrator logs on only in Directory Services Restore Mode
+    Remove-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'VulnerableChannelAllowList'   # re-opens Zerologon for whoever it lists (King Arthur's Castle: Everyone)
 }
 # Event log sizes (CIS): a small Security log rolls over and loses the evidence
 $EL = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog'
@@ -887,6 +952,37 @@ if ($isDC) {
             $lk = @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks | Where-Object { $_.GpoId -eq $gpo.Id })
             if (-not $lk.Count) { $g2 = $gpo; Run "link GPO '$($gpo.DisplayName)' to $tgt again" { New-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
             elseif (-not $lk[0].Enabled) { $g2 = $gpo; Run "enable the link of GPO '$($gpo.DisplayName)' on $tgt" { Set-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+            # Other ways a default GPO silently stops applying: a WMI filter, its files moved elsewhere, the security
+            # extension missing from its extension list, or Apply permission taken away / denied.
+            $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
+            $gObj = Get-ADObject -Identity $gDN -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames -ErrorAction Stop
+            $gn = $gpo.DisplayName
+            if ($gObj.gPCWQLFilter) { Run "GPO '$gn': remove WMI filter $($gObj.gPCWQLFilter)" { Set-ADObject -Identity $gDN -Clear gPCWQLFilter -ErrorAction Stop } }
+            $stdPath = "\\$($domObj.DNSRoot)\SysVol\$($domObj.DNSRoot)\Policies\{$($pair[0])}"
+            if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $stdPath) { Run "GPO '$gn': files point to $($gObj.gPCFileSysPath) -> $stdPath" { Set-ADObject -Identity $gDN -Replace @{ gPCFileSysPath = $stdPath } -ErrorAction Stop } }
+            $secCse = '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]'   # Security Settings extension + its editor
+            $ext = [string]$gObj.gPCMachineExtensionNames
+            if ($ext -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') {
+                $pairs = @([regex]::Matches($ext, '\[[^\]]+\]') | ForEach-Object { $_.Value }) + $secCse | Sort-Object -Unique
+                $newExt = $pairs -join ''
+                Run "GPO '$gn': security settings extension missing from gPCMachineExtensionNames - added (without it the GPO's password policy and user rights are skipped)" { Set-ADObject -Identity $gDN -Replace @{ gPCMachineExtensionNames = $newExt } -ErrorAction Stop }
+            }
+            $perm = Get-GPPermission -Guid $gpo.Id -TargetName 'Authenticated Users' -TargetType Group -ErrorAction SilentlyContinue
+            if (-not $perm -or [string]$perm.Permission -notmatch 'GpoApply|GpoEdit') { $g2 = $gpo; Run "GPO '$gn': give Authenticated Users Read + Apply again (security filtering removed it)" { Set-GPPermission -Guid $g2.Id -TargetName 'Authenticated Users' -TargetType Group -PermissionLevel GpoApply -ErrorAction Stop | Out-Null } }
+            $applyGuid = 'edacfd8f-ffb3-11d1-b41d-00a0c968f939'
+            $gAcl = Get-Acl -Path "AD:$gDN" -ErrorAction Stop
+            $denies = @($gAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ($_.ObjectType.ToString() -eq $applyGuid -or [string]$_.ActiveDirectoryRights -match 'GenericAll|GenericRead|ReadProperty') })
+            if ($denies.Count) {
+                $who = ($denies | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique) -join ', '
+                Run "GPO '$gn': remove Deny entries for $who (they stop the GPO from applying)" { foreach ($d in $denies) { [void]$gAcl.RemoveAccessRuleSpecific($d) }; Set-Acl -Path "AD:$gDN" -AclObject $gAcl -ErrorAction Stop }
+            }
+        }
+        # SYSVOL and NETLOGON: Windows shares them as Everyone Read (the files' own permissions do the rest)
+        foreach ($shn in 'SYSVOL', 'NETLOGON') {
+            foreach ($a in @(Get-SmbShareAccess -Name $shn -ErrorAction SilentlyContinue | Where-Object { $_.AccountName -match '^Everyone$' -and "$($_.AccessControlType)" -eq 'Allow' -and "$($_.AccessRight)" -in 'Full', 'Change' })) {
+                $sh2 = $shn
+                Run "share $sh2 : Everyone $($a.AccessRight) -> Read" { Revoke-SmbShareAccess -Name $sh2 -AccountName Everyone -Force -ErrorAction Stop | Out-Null; Grant-SmbShareAccess -Name $sh2 -AccountName Everyone -AccessRight Read -Force -ErrorAction Stop | Out-Null }
+            }
         }
     } catch { Say "  FAILED part of the domain-wide step: $($_.Exception.Message)" 'Red' }
     Say '  Still manual (read Audit.ps1): GPP passwords in SYSVOL, AdminSDHolder/DCSync permissions, SID history, RBCD, certificate templates.' 'Yellow'
@@ -914,8 +1010,10 @@ if ($isDC) {
             $userSid[$sid] }
         foreach ($gdir in Get-ChildItem (Join-Path $sysvol "$($domObj.DNSRoot)\Policies") -Directory -ErrorAction Stop) {
             $tmpl = Join-Path $gdir.FullName 'MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf'
-            if (-not (Test-Path $tmpl)) { continue }
-            $lines = @([IO.File]::ReadAllText($tmpl) -split "`r?`n")
+            $gpol = Join-Path $gdir.FullName 'Machine\Registry.pol'
+            $hasTmpl = Test-Path $tmpl
+            if (-not $hasTmpl -and -not (Test-Path $gpol)) { continue }
+            $lines = if ($hasTmpl) { @([IO.File]::ReadAllText($tmpl) -split "`r?`n") } else { @() }
             $inReg = $false; $inRights = $false; $fixed = @()
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $l = $lines[$i].Trim()
@@ -935,6 +1033,7 @@ if ($isDC) {
                 }
                 if (-not $inReg -or $l -notmatch '^([^=]+)=(\d+),(.*)$') { continue }
                 $key = $Matches[1].Trim().ToLower(); $gType = $Matches[2]; $gData = $Matches[3].Trim('"')
+                if ($script:Undesired.ContainsKey($key)) { $fixed += "$($script:Undesired[$key]): GPO had $gData, removed"; $lines[$i] = '<<CP-DELETE>>'; continue }
                 if (-not $script:Desired.ContainsKey($key)) { continue }
                 $want = $script:Desired[$key]
                 $wantData = [string]$want[0]
@@ -944,11 +1043,15 @@ if ($isDC) {
                 $fixed += "$($want[2]): GPO had $gData, now $wantData"
                 $lines[$i] = "$($Matches[1].Trim())=$code,$dataOut"
             }
+            $tmplFixed = $fixed.Count
+            if (Test-Path $gpol) { $fixed += @(Repair-PolFile $gpol | ForEach-Object { "Administrative Templates: $_" }) }   # rewritten already unless -DryRun
             if ($fixed.Count -eq 0) { continue }
             $gname = try { (Get-GPO -Guid $gdir.Name.Trim('{}') -ErrorAction Stop).DisplayName } catch { $gdir.Name }
             if ($DryRun) { foreach ($f in $fixed) { Say "  would change GPO '$gname': $f" 'Yellow' }; continue }
-            Copy-Item $tmpl (Join-Path $backup "GptTmpl-$($gdir.Name).inf") -Force
-            [IO.File]::WriteAllText($tmpl, ($lines -join "`r`n"), [Text.Encoding]::Unicode)
+            if ($tmplFixed) {
+                Copy-Item $tmpl (Join-Path $backup "GptTmpl-$($gdir.Name).inf") -Force
+                [IO.File]::WriteAllText($tmpl, (@($lines | Where-Object { $_ -ne '<<CP-DELETE>>' }) -join "`r`n"), [Text.Encoding]::Unicode)
+            }
             $gptIni = Join-Path $gdir.FullName 'GPT.INI'
             $gpoDN = "CN=$($gdir.Name),CN=Policies,CN=System,$($domObj.DistinguishedName)"
             $adVer = [int](Get-ADObject -Identity $gpoDN -Properties versionNumber -ErrorAction Stop).versionNumber
@@ -963,10 +1066,40 @@ if ($isDC) {
     } catch { Say "  FAILED to check domain GPOs: $($_.Exception.Message) - check Default Domain Controllers Policy > Security Options by hand" 'Red' }
 }
 
+# ------------------------------------------------------------------ 14. local Group Policy that would undo these settings
+# A setting made in gpedit.msc lives in the local Registry.pol and comes back at every refresh, including the gpupdate
+# below (King Arthur's Castle planted "ignore severe/high/moderate threats" for Defender this way). Make that file agree.
+$lpol = Join-Path $env:windir 'System32\GroupPolicy\Machine\Registry.pol'
+if (Test-Path -LiteralPath $lpol) {
+    Step 'Local Group Policy (gpedit.msc) values that would undo these settings'
+    $lch = @(Repair-PolFile $lpol)
+    foreach ($c in $lch) { Say "  $(if ($DryRun) { 'would fix' } else { 'fixed' }) local policy: $c" $(if ($DryRun) { 'Yellow' } else { 'Green' }) }
+    if ($lch.Count -and -not $DryRun) {
+        $lgi = Join-Path $env:windir 'System32\GroupPolicy\gpt.ini'
+        if (Test-Path -LiteralPath $lgi) {
+            $t = [IO.File]::ReadAllText($lgi)
+            if ($t -match '(?im)^\s*Version\s*=\s*(\d+)') { $t = [regex]::Replace($t, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$([int64]$Matches[1] + 1)"); [IO.File]::WriteAllText($lgi, $t, [Text.Encoding]::ASCII) }
+        }
+    }
+    if (-not $lch.Count) { Say '  nothing in the local policy contradicts Harden' 'DarkGray' }
+}
+
 # ------------------------------------------------------------------ done
 Step 'Finish'
 if (-not $DryRun) {
     Run 'gpupdate /force' { gpupdate /force | Out-Null }
+    if ($isDC) {
+        # Check the domain password policy really took effect. If not, say why (gpresult lists filtered-out GPOs with the reason).
+        secedit /export /cfg "$backup\secpol-after.inf" /areas SECURITYPOLICY /quiet | Out-Null
+        $minLen = (Select-String -Path "$backup\secpol-after.inf" -Pattern '^\s*MinimumPasswordLength\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1).Matches.Groups[1].Value
+        if ($minLen -and [int]$minLen -lt 14) {
+            Say "  WARNING: the domain still has minimum password length $minLen after gpupdate, so the Default Domain Policy is not being applied." 'Red'
+            $gpr = @(gpresult /scope:computer /r 2>$null)
+            $i = [array]::FindIndex([string[]]$gpr, [Predicate[string]]{ param($x) $x -match 'were not applied because they were filtered out' })
+            if ($i -ge 0) { $gpr[$i..([Math]::Min($i + 14, $gpr.Count - 1))] | Where-Object { $_.Trim() } | ForEach-Object { Say "    $($_.Trim())" 'Yellow' } }
+            Say '  Look in gpmc.msc at Default Domain Policy: Scope (links, security filtering, WMI filter) and Details (GPO status). Event Viewer > Application, source SceCli, shows security policy errors.' 'Yellow'
+        }
+    }
     $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
     Say "Log and backups: $backup" 'Cyan'
 }
