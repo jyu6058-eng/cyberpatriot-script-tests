@@ -1,0 +1,607 @@
+<#
+.SYNOPSIS
+  CyberPatriot WINDOWS SERVER 2022 CLEANUP script: the README-driven part that
+  Harden.ps1 leaves alone. Preview by default: it changes nothing without -Apply.
+
+.DESCRIPTION
+  Goes through seven areas and shows ONE numbered list for each:
+    software   installed programs and Store apps
+    files      hacking tools, media, archives, password lists, copied databases
+    startup    Run keys, Startup folders, Winlogon Shell / Userinit
+    tasks      scheduled tasks
+    services   services that only the README can justify, and suspicious ones
+    shares     shared folders, and shares that everyone can write to
+    ftp        IIS FTP sites: anonymous login, write access, SSL, logging
+
+  [!] = probably unwanted.   [?] = check it against the README.
+  With -Apply you type the numbers to act on (1,3-5), or "flagged" for every [!],
+  or just press Enter for none, and confirm once with y.
+
+  It never offers a scoring engine, the README, forensics questions, or the
+  services Windows or a domain controller needs.
+
+  UNDO: everything goes into a CP-Cleanup-<time> folder on the Desktop, with an
+  UNDO.txt of ready-to-paste commands. Files are MOVED there, not deleted.
+  The one thing that cannot be undone is uninstalled software.
+
+.USAGE
+  Elevated PowerShell:
+    Set-ExecutionPolicy -Scope Process Bypass -Force
+    .\Cleanup.ps1                          # preview, changes nothing
+    .\Cleanup.ps1 -Apply                   # asks before each change
+    .\Cleanup.ps1 -Apply -Keep iis,ftp,wireshark,'C:\Shares\Training'
+    .\Cleanup.ps1 -Apply -Only tasks,startup
+  -Keep         what the README says must stay. A word protects services (rdp, iis, ftp, ssh,
+                sql, print, dhcp, dns, snmp, winrm ...), programs, tasks and shares whose name
+                contains it. A path or file name (with \ or .) also protects files.
+  -Only         run only these areas
+  -ScanMinutes  stop the file search after this long (default 6)
+  -Force        run on Windows 10/11 anyway
+
+  Answer the Forensics Questions and take a VM snapshot FIRST.
+  PRACTICE ONLY: written with AI. CyberPatriot 19 rule 3010.4.D does not allow
+  AI-made scripts in any competition round.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [string[]]$Keep = @(),
+    [string[]]$Only = @(),
+    [int]$ScanMinutes = 6,
+    [switch]$Force
+)
+
+$ErrorActionPreference = 'Continue'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
+$osInfo = Get-CimInstance Win32_OperatingSystem
+$isDC   = ([int]$osInfo.ProductType -eq 2)
+if ([int]$osInfo.ProductType -eq 1 -and -not $Force) {
+    Write-Host "This Cleanup.ps1 is the Windows Server 2022 version. This computer is $($osInfo.Caption), a workstation. Add -Force to run it anyway." -ForegroundColor Red
+    exit 1
+}
+
+$areas = 'software', 'files', 'startup', 'tasks', 'services', 'shares', 'ftp'
+$Keep  = @($Keep -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Only  = @($Only -split '[,;\s]+' | Where-Object { $_ })
+$wrong = @($Only | Where-Object { $_ -notin $areas })
+if ($wrong.Count) { Write-Host "Unknown -Only area: $($wrong -join ', '). Use: $($areas -join ', ')" -ForegroundColor Red; exit 1 }
+function Want([string]$area) { return ($Only.Count -eq 0 -or $Only -contains $area) }
+
+$stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
+$desktop = [Environment]::GetFolderPath('Desktop')
+if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = Join-Path $env:PUBLIC 'Desktop' }
+$backup   = Join-Path $desktop "CP-Cleanup-$stamp"
+$undoFile = Join-Path $backup 'UNDO.txt'
+$script:logFile = $null
+$script:done = 0; $script:failed = 0; $script:found = 0
+
+# The CyberPatriot scoring client and community engines (aeacus, Magistrate) look like malware to a scanner. Never touch them.
+$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
+$shellRx  = '(?i)(^|\\)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$'
+$badDirRx = '(?i)\\(Temp|PerfLogs)\\|\\Users\\Public\\|\\ProgramData\\[^\\]+\.(exe|com|scr)|\\AppData\\(Local|LocalLow|Roaming)\\[^\\]+\.(exe|com|scr)'
+$scriptRx = '(?i)\.(bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf|scr)("|\s|$)'
+
+# ---------------------------------------------------------------- helpers
+function Say([string]$t, [string]$c = 'Gray') {
+    Write-Host $t -ForegroundColor $c
+    if ($script:logFile) { Add-Content -LiteralPath $script:logFile -Value $t -Encoding UTF8 }
+}
+function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
+
+# Does -Keep protect this? Returns the word that matched. Words under 3 letters must match a whole word.
+$script:keepUsed = @{}
+function Get-KeepWord([string[]]$texts, [string[]]$aliases = @()) {
+    foreach ($word in $Keep) {
+        if ($aliases -contains $word) { $script:keepUsed[$word] = $true; return $word }
+        $rx = [regex]::Escape($word)
+        if ($word.Length -lt 3) { $rx = "(?<![A-Za-z0-9])$rx(?![A-Za-z0-9])" }
+        foreach ($t in $texts) { if ($t -and $t -match "(?i)$rx") { $script:keepUsed[$word] = $true; return $word } }
+    }
+    return $null
+}
+function New-Entry([string]$text, [bool]$bad, $data) { return [pscustomobject]@{ Text = $text; Bad = $bad; Data = $data } }
+
+# Prints one numbered list and returns the items the user picked (none in a preview).
+function Pick([object[]]$items, [string]$verb) {
+    $items = @($items | Where-Object { $_ })
+    if ($items.Count -eq 0) { Say '    nothing found' 'Green'; return }
+    $items = @($items | Sort-Object -Property @{ Expression = { -not $_.Bad } })   # [!] first
+    $script:found += $items.Count
+    for ($n = 0; $n -lt $items.Count; $n++) {
+        if ($items[$n].Bad) { Say ("{0,4} [!] {1}" -f ($n + 1), $items[$n].Text) 'Red' } else { Say ("{0,4} [?] {1}" -f ($n + 1), $items[$n].Text) 'Yellow' }
+    }
+    if (-not $Apply) { return }
+    while ($true) {
+        $answer = "$(Read-Host "  $verb which? Numbers like 1,3-5, or flagged (= every [!]), or Enter for none")".Trim().ToLower()
+        if (-not $answer -or $answer -in 'n', 'no', 'none') { return }
+        $chosen = New-Object 'System.Collections.Generic.SortedSet[int]'
+        $valid = $true
+        if ($answer -in 'flagged', '!') { for ($n = 0; $n -lt $items.Count; $n++) { if ($items[$n].Bad) { [void]$chosen.Add($n) } } }
+        else {
+            foreach ($part in ($answer -split '[,\s]+' | Where-Object { $_ })) {
+                if ($part -match '^(\d{1,5})(?:-(\d{1,5}))?$') {
+                    $from = [int]$Matches[1]; $to = if ($Matches[2]) { [int]$Matches[2] } else { $from }
+                    if ($from -lt 1 -or $to -gt $items.Count -or $from -gt $to) { $valid = $false } else { for ($n = $from; $n -le $to; $n++) { [void]$chosen.Add($n - 1) } }
+                } else { $valid = $false }
+            }
+        }
+        if (-not $valid) { Say "  I did not understand '$answer'. Use numbers from 1 to $($items.Count)." 'Yellow'; continue }
+        if ($chosen.Count -eq 0) { return }
+        Say "  ${verb}:" 'White'
+        foreach ($n in $chosen) { Say "      $($items[$n].Text)" 'White' }
+        if ("$(Read-Host "  $verb these $($chosen.Count)? [y/N]")" -notmatch '^\s*(y|yes)\s*$') { Say '  Nothing changed. Pick again, or press Enter for none.' 'Yellow'; continue }
+        foreach ($n in $chosen) { $items[$n] }
+        return
+    }
+}
+
+# Runs a change, then CHECKS it. "done" is printed only when the check sees the new state, never just because no error appeared.
+function Do-It([string]$cpWhat, [scriptblock]$cpAction, [scriptblock]$cpCheck, [string]$cpUndo) {
+    $cpError = ''
+    try {
+        $cpOut = & $cpAction 2>&1
+        $cpFirst = $cpOut | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 1
+        if ($cpFirst) { $cpError = $cpFirst.Exception.Message }
+    } catch { $cpError = $_.Exception.Message }
+    $cpOk = $false
+    try { $cpOk = [bool](& $cpCheck) } catch { if (-not $cpError) { $cpError = $_.Exception.Message } }
+    if ($cpOk) {
+        $script:done++
+        Say "    done: $cpWhat" 'Green'
+        if ($cpUndo) { Add-Content -LiteralPath $undoFile -Value "# $cpWhat", $cpUndo, '' -Encoding UTF8 }
+    } else {
+        $script:failed++
+        Say "    FAILED: $cpWhat$(if ($cpError) { " - $cpError" })" 'Red'
+    }
+}
+function Q([string]$t) { return "'" + $t.Replace("'", "''") + "'" }   # quote for a pasted PowerShell command
+function Split-Command([string]$cmd) {
+    # Splits a command line into program and arguments, with or without quotes around the program
+    $cmd = [Environment]::ExpandEnvironmentVariables($cmd).Trim()
+    if ($cmd -match '^"([^"]+)"\s*(.*)$') { return @{ Exe = $Matches[1]; Args = $Matches[2] } }
+    if ($cmd -match '(?i)^(.+?\.(?:exe|com|bat|cmd|scr|msi))(?:\s+(.*))?$') { return @{ Exe = $Matches[1]; Args = "$($Matches[2])" } }
+    $x = $cmd -split '\s+', 2
+    return @{ Exe = $x[0]; Args = "$($x[1])" }
+}
+function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMware') {
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
+    $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
+    return ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $who)
+}
+function Get-UserHiveSids { return @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object { $_.PSChildName }) }
+function ConvertTo-RegPath([string]$p) { return ($p -replace '^Registry::', '' -replace '^HKLM:\\', 'HKEY_LOCAL_MACHINE\') }
+function Get-RegData([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null) }; return $null }
+
+Say "CyberPatriot Cleanup.ps1  $(if ($Apply) { '(APPLY: asks before every change)' } else { '(PREVIEW: nothing will change)' })" 'Cyan'
+if ($Keep.Count) { Say "Protected by -Keep: $($Keep -join ', ')" } else { Say 'No -Keep list given. Example: -Keep iis,ftp,wireshark   (whatever the README says must stay)' 'Yellow' }
+if ($Apply) {
+    if ("$(Read-Host 'Have you answered the FORENSICS QUESTIONS and taken a snapshot? This can move the evidence. [y/N]')" -notmatch '^\s*(y|yes)\s*$') { Say 'Stopped. Nothing was changed.' 'Yellow'; exit 0 }
+    New-Item -ItemType Directory -Path $backup -Force -ErrorAction Stop | Out-Null
+    $script:logFile = Join-Path $backup 'cleanup-log.txt'
+    Set-Content -LiteralPath $undoFile -Value '# Paste a command into an elevated PowerShell to undo that change.', '' -Encoding UTF8
+}
+
+# ---------------------------------------------------------------- software
+function Get-Programs {
+    $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+    $roots += @(Get-UserHiveSids | ForEach-Object { "Registry::HKEY_USERS\$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" })
+    foreach ($r in $roots) { foreach ($k in Get-ChildItem -LiteralPath $r -ErrorAction SilentlyContinue) {
+        $name = [string]$k.GetValue('DisplayName', '')
+        if (-not $name) { continue }
+        [pscustomobject]@{ Name = $name; Version = [string]$k.GetValue('DisplayVersion', ''); Publisher = [string]$k.GetValue('Publisher', ''); Key = $k.PSPath; Id = $k.PSChildName
+                           Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
+    } }
+}
+function Get-UninstallPlan($prog) {
+    # Returns program + arguments, and whether it runs without any window
+    $guidRx = '(?i)\{[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}\}'
+    if ($prog.Quiet) { $c = Split-Command $prog.Quiet; return @{ Exe = $c.Exe; Args = $c.Args; Silent = $true } }
+    $guid = ''
+    if ($prog.Uninstall -match '(?i)msiexec' -and $prog.Uninstall -match $guidRx) { $guid = $Matches[0] }   # GUID test last: each -match overwrites $Matches
+    elseif ($prog.Msi -and $prog.Id -match "^$guidRx$") { $guid = $prog.Id }
+    if ($guid) { return @{ Exe = "$env:windir\System32\msiexec.exe"; Args = "/x $guid /qn /norestart"; Silent = $true } }
+    if (-not $prog.Uninstall) { return $null }
+    $c = Split-Command $prog.Uninstall
+    if ((Split-Path $c.Exe -Leaf) -match '(?i)^unins\d+\.exe$') { return @{ Exe = $c.Exe; Args = "$($c.Args) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(); Silent = $true } }   # Inno Setup
+    return @{ Exe = $c.Exe; Args = $c.Args; Silent = $false }
+}
+function Uninstall-Program($prog) {
+    $plan = Get-UninstallPlan $prog
+    if (-not $plan) { throw 'it has no uninstall command. Remove it by hand in Settings > Apps.' }
+    $sp = @{ FilePath = $plan.Exe; PassThru = $true; ErrorAction = 'Stop' }
+    if ($plan.Args) { $sp['ArgumentList'] = $plan.Args }
+    $proc = Start-Process @sp
+    if ($plan.Silent) { [void]$proc.WaitForExit(300000) }
+    else { [void](Read-Host "    $($prog.Name) opened its own uninstaller. Click through it, then press Enter here") }
+    # Many uninstallers copy themselves and exit at once, so wait for the program's entry to disappear
+    for ($w = 0; $w -lt 30 -and (Test-Path -LiteralPath $prog.Key); $w++) { Start-Sleep -Seconds 1 }
+}
+$badWords = 'wireshark|nmap|zenmap|\bcain\b|\babel\b|john the|hashcat|mimikatz|netcat|\bncat|cryptcat|metasploit|burp ?suite|hydra|aircrack|angry ?ip|ophcrack|l0pht|sharphound|bloodhound|rubeus|lazagne|keylog|spyrix|refog|\bspy|teamviewer|anydesk|ammyy|\w*vnc\b|radmin|logmein|splashtop|rustdesk|supremo|utorrent|bittorrent|qbittorrent|bitcomet|frostwire|limewire|tor browser|\bsteam\b|epic games|minecraft|roblox|\bgames?\b|solitaire|\bpong\b|npcap|winpcap|ccleaner|driver ?booster|advanced ?systemcare|wise care|webadvisor|ask toolbar|babylon|conduit|cheat ?engine|shareaza|vuze|deluge|tixati|\bemule|kazaa|ettercap|kismet|netbus|back ?orifice|darkcomet|njrat|nikto|sqlmap|openvas|nessus'
+if (Want 'software') {
+    Step 'SOFTWARE: installed programs (Microsoft components are left out)'
+    $list = @()
+    foreach ($prog in Get-Programs) {
+        $bad = $prog.Name -match "(?i)$badWords"
+        if (-not $bad -and ($prog.Publisher -match '(?i)^(Microsoft|VMware)' -or $prog.Hidden)) { continue }
+        $word = Get-KeepWord @($prog.Name)
+        if ($word) { Say "    keep: $($prog.Name)  (-Keep $word)" 'DarkGray'; continue }
+        $list += New-Entry ("{0} {1}  ({2}){3}" -f $prog.Name, $prog.Version, $(if ($prog.Publisher) { $prog.Publisher } else { 'no publisher' }), $(if ($prog.Hidden) { '  HIDDEN from Settings > Apps' })) $bad $prog
+    }
+    foreach ($it in @(Pick $list 'Uninstall')) {
+        $prog = $it.Data
+        Do-It "uninstalled $($prog.Name)" { Uninstall-Program $prog } { -not (Test-Path -LiteralPath $prog.Key) } ''
+    }
+
+    Step 'SOFTWARE: Store apps that are not part of Windows'
+    $list = @()
+    foreach ($ax in @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and "$($_.SignatureKind)" -ne 'System' } | Sort-Object PackageFullName -Unique)) {
+        $bad = $ax.Name -match "(?i)$badWords|candy|bubble|king\.com|zynga|asphalt|farm|disney|tiktok|torrent"
+        if (-not $bad -and $ax.Publisher -match 'Microsoft') { continue }
+        $word = Get-KeepWord @($ax.Name)
+        if ($word) { Say "    keep: $($ax.Name)  (-Keep $word)" 'DarkGray'; continue }
+        $list += New-Entry "$($ax.Name) $($ax.Version)" $bad $ax
+    }
+    foreach ($it in @(Pick $list 'Remove')) {
+        $ax = $it.Data
+        Do-It "removed Store app $($ax.Name)" { Remove-AppxPackage -Package $ax.PackageFullName -AllUsers -ErrorAction Stop } { -not (Get-AppxPackage -AllUsers -Name $ax.Name | Where-Object { $_.PackageFullName -eq $ax.PackageFullName }) } ''
+    }
+}
+
+# ---------------------------------------------------------------- files
+$script:moved = 0; $script:fileNo = 0
+function Move-ToBackup([string]$path) {
+    # Moved, not deleted: a wrong pick can be put back. The new name has no useful extension, so nothing runs by accident.
+    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $path })) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+    $dir = Join-Path $backup 'files'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $script:fileNo++
+    $dest = Join-Path $dir ('{0:0000}.removed' -f $script:fileNo)
+    $info = New-Object IO.FileInfo $path
+    $row = [pscustomobject]@{ MovedTo = $dest; OriginalPath = $path; Bytes = $info.Length; Modified = $info.LastWriteTime
+                              SHA256 = $(if ($info.Length -lt 500MB) { (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash } else { 'skipped (large file)' }) }
+    Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
+    $script:moved++
+    $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8
+}
+function Remove-PickedFiles($picked) {
+    foreach ($it in @($picked | Where-Object { $_ })) {   # @($null) would be one empty item
+        $file = $it.Data
+        $next = Join-Path (Join-Path $backup 'files') ('{0:0000}.removed' -f ($script:fileNo + 1))
+        Do-It "moved $file" { Move-ToBackup $file } { -not (Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath $next) } "Move-Item -LiteralPath $(Q $next) -Destination $(Q $file) -Force"
+    }
+}
+if (Want 'files') {
+    Step "FILES: searching (stops after $ScanMinutes minutes)"
+    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
+    $credRx  = [regex]'(?i)^(ntds\.dit|ntds\.jfm|sam|system|security)(\.(save|bak|hiv|hive|old|dmp))?$|\.hiv$|^lsass.*\.dmp$|\.kirbi$|\.ccache$'
+    $mediaRx = [regex]'(?i)\.(mp3|mp4|wav|flac|m4a|aac|ogg|wma|avi|mkv|mov|wmv|flv|webm|m4v|mpg|mpeg)$'
+    $otherRx = [regex]'(?i)\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|pass.*\.(txt|csv|xlsx?|docx?)$|cred.*\.(txt|csv|xlsx?)$|secret.*\.(txt|csv|docx?)$|credit.?card'
+    $progRx  = [regex]'(?i)^C:\\Program Files( \(x86\))?\\'
+    $quietRx = [regex]'(?i)^C:\\(Program Files|Program Files \(x86\)|ProgramData)\\|\\AppData\\Local\\(Microsoft|Packages|Temp)\\|\\WindowsApps\\'   # programs keep their own files here
+    $songRx  = [regex]'(?i)\.(mp3|mp4|avi|mkv|mov|flac|m4a|wmv)$'
+    # Never offered: the README, forensics questions, scoring files, and what these scripts wrote
+    $neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
+    $skipDirRx = [regex]'(?i)\\SysinternalsSuite$|\\WinSxS$|^C:\\Windows$'
+    $roots = @('C:\Users') + @("$env:windir\Temp", 'C:\PerfLogs') + @(Get-ChildItem C:\ -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'Windows', 'Users', 'PerfLogs', '$Recycle.Bin', 'System Volume Information', 'Recovery', 'Boot', 'Documents and Settings', '$WinREAgent', 'Config.Msi', 'MSOCache', 'Windows.old', '$Windows.~BT', '$Windows.~WS', '$SysReset' } | ForEach-Object { $_.FullName })
+    $tools = @(); $media = @(); $other = @(); $inPrograms = @()
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $scanned = 0; $complete = $true
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    [array]::Reverse($roots)      # a stack pops the last item first, so this searches C:\ itself and C:\Users first
+    foreach ($r in $roots) { if ([IO.Directory]::Exists($r)) { $stack.Push($r) } }
+    $stack.Push('C:\')
+    while ($stack.Count -gt 0) {
+        if ($clock.Elapsed.TotalMinutes -gt $ScanMinutes) { $complete = $false; break }
+        $dir = $stack.Pop()
+        try {
+            foreach ($f in [IO.Directory]::EnumerateFiles($dir)) {
+                $scanned++
+                $name = [IO.Path]::GetFileName($f)
+                $kind = if ($toolRx.IsMatch($name)) { 'tool' } elseif ($credRx.IsMatch($name)) { 'cred' } elseif ($mediaRx.IsMatch($name)) { 'media' } elseif ($otherRx.IsMatch($name)) { 'other' } else { '' }
+                if (-not $kind -or $f -match $engineRx -or $neverRx.IsMatch($f)) { continue }
+                $quiet = $quietRx.IsMatch($f)
+                if ($kind -eq 'tool' -and $progRx.IsMatch($f)) { $inPrograms += $f; continue }
+                if ($quiet -and ($kind -eq 'other' -or ($kind -eq 'media' -and -not $songRx.IsMatch($name)))) { continue }
+                $note = if ($quiet) { '   (in a program folder: it may belong to a program)' } else { '' }
+                $word = $null
+                foreach ($k in $Keep) { if ($k -match '[\\.]' -and $f.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $word = $k; $script:keepUsed[$k] = $true } }
+                if ($word) { Say "    keep: $f  (-Keep $word)" 'DarkGray'; continue }
+                $size = '{0,9:N0} KB  ' -f ((New-Object IO.FileInfo $f).Length / 1KB)
+                switch ($kind) {
+                    'tool'  { $tools += New-Entry "$size$f" $true $f }
+                    'cred'  { $tools += New-Entry "$size$f   (copied database, registry hive or login ticket)$note" (-not $quiet) $f }
+                    'media' { $media += New-Entry "$size$f$note" (-not $quiet) $f }
+                    'other' { $other += New-Entry "$size$f" $false $f }
+                }
+            }
+            if ($dir -eq 'C:\') { continue }
+            foreach ($d in [IO.Directory]::EnumerateDirectories($dir)) {
+                if ($skipDirRx.IsMatch($d) -or ([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $stack.Push($d)
+            }
+        } catch { }   # access denied or path too long: skip that folder
+    }
+    Say ("    checked {0:N0} files in {1:N0} seconds (inside C:\Windows only the Temp folder)" -f $scanned, $clock.Elapsed.TotalSeconds)
+    if (-not $complete) { Say "    STOPPED EARLY: not every folder was searched. Run again with -Only files -ScanMinutes 20, or use Everything (voidtools)." 'Yellow' }
+    foreach ($w in 'C:\inetpub', 'C:\xampp\htdocs', 'C:\wamp64\www', 'C:\nginx\html', 'C:\Apache24\htdocs' | Where-Object { Test-Path $_ }) {
+        foreach ($f in Get-ChildItem $w -Recurse -File -Include *.php, *.asp, *.aspx, *.ashx, *.jsp -Force -ErrorAction SilentlyContinue) {
+            $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'phpinfo\s*\(') { $tools += New-Entry "$($f.FullName)   (phpinfo page)" $true $f.FullName }
+            elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { $tools += New-Entry "$($f.FullName)   (possible web shell: read it first)" $false $f.FullName }
+        }
+    }
+    Say ''; Say '  Hacking tools, copied databases, web shells'
+    Remove-PickedFiles (Pick $tools 'Remove')
+    if ($inPrograms.Count) { Say '    Also in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
+    Say ''; Say '  Music and video'
+    Remove-PickedFiles (Pick $media 'Remove')
+    Say ''; Say '  Archives, password lists, network captures (open each one before you decide)'
+    Remove-PickedFiles (Pick $other 'Remove')
+}
+
+# ---------------------------------------------------------------- startup
+if (Want 'startup') {
+    Step 'STARTUP: programs that start by themselves'
+    $cv = 'SOFTWARE\Microsoft\Windows\CurrentVersion'
+    $keys = @("HKLM:\$cv\Run", "HKLM:\$cv\RunOnce", "HKLM:\$cv\Policies\Explorer\Run", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce")
+    foreach ($sid in Get-UserHiveSids) { $keys += "Registry::HKEY_USERS\$sid\$cv\Run", "Registry::HKEY_USERS\$sid\$cv\RunOnce", "Registry::HKEY_USERS\$sid\$cv\Policies\Explorer\Run" }
+    $list = @()
+    foreach ($key in $keys) {
+        $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $k) { continue }
+        foreach ($name in $k.GetValueNames()) {
+            $data = [string]$k.GetValue($name)
+            if (-not $data.Trim() -or $data -match $engineRx) { continue }
+            $word = Get-KeepWord @($name, $data)
+            if ($word) { Say "    keep: $name = $data  (-Keep $word)" 'DarkGray'; continue }
+            $exe = (Split-Command $data).Exe
+            $bad = $exe -match $shellRx -or $data -match $badDirRx -or $data -match $scriptRx
+            if (-not $bad -and (Test-Signed $exe 'Microsoft|VMware')) { Say "    normal: $name = $data" 'DarkGray'; continue }
+            $list += New-Entry "$(ConvertTo-RegPath $key)  $name = $data" $bad @{ Kind = 'reg'; Key = $key; Name = $name }
+        }
+    }
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $shellNow = [string](Get-RegData $wl 'Shell'); $initNow = [string](Get-RegData $wl 'Userinit')
+    if ($shellNow -and $shellNow -notmatch '^(?i)\s*explorer\.exe\s*$') { $list += New-Entry "Winlogon Shell = $shellNow   (will be set back to explorer.exe)" $true @{ Kind = 'winlogon'; Name = 'Shell'; Default = 'explorer.exe'; Old = $shellNow } }
+    if ($initNow -and $initNow -notmatch '^(?i)\s*C:\\Windows\\system32\\userinit\.exe\s*,?\s*$') { $list += New-Entry "Winlogon Userinit = $initNow   (will be set back to the default)" $true @{ Kind = 'winlogon'; Name = 'Userinit'; Default = 'C:\Windows\system32\userinit.exe,'; Old = $initNow } }
+    $wsh = New-Object -ComObject WScript.Shell
+    $dirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") + @(Get-ChildItem C:\Users -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" })
+    foreach ($dir in $dirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+            $target = $f.FullName; $exe = $f.FullName
+            if ($f.Extension -eq '.lnk') { $lnk = $wsh.CreateShortcut($f.FullName); $exe = [string]$lnk.TargetPath; $target = "$exe $($lnk.Arguments)".Trim() }
+            if ($target -match $engineRx) { continue }
+            $word = Get-KeepWord @($f.Name, $target)
+            if ($word) { Say "    keep: $($f.FullName)  (-Keep $word)" 'DarkGray'; continue }
+            $odd = $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe '.')
+            $bad = $odd -or $exe -match $shellRx -or $target -match $badDirRx -or $target -match $scriptRx
+            $list += New-Entry "$($f.FullName) -> $target" $bad @{ Kind = 'file'; Path = $f.FullName }
+        }
+    }
+    $r = 0
+    foreach ($it in @(Pick $list 'Remove')) {
+        $e = $it.Data
+        if ($e.Kind -eq 'file') { Remove-PickedFiles (New-Entry $it.Text $it.Bad $e.Path); continue }
+        $key = if ($e.Kind -eq 'winlogon') { $wl } else { $e.Key }
+        $regKey = ConvertTo-RegPath $key; $r++
+        $regFile = Join-Path $backup ("startup-$r.reg")
+        reg.exe export $regKey $regFile /y 2>&1 | Out-Null
+        if (-not (Test-Path $regFile)) { Say "    SKIPPED $($it.Text): could not back up $regKey" 'Red'; $script:failed++; continue }
+        if ($e.Kind -eq 'winlogon') {
+            Do-It "Winlogon $($e.Name) = $($e.Default)" { Set-ItemProperty -LiteralPath $wl -Name $e.Name -Value $e.Default -Type String -ErrorAction Stop } { (Get-RegData $wl $e.Name) -eq $e.Default } "Set-ItemProperty -LiteralPath $(Q $wl) -Name $($e.Name) -Value $(Q $e.Old) -Type String"
+        } else {
+            # reg.exe, because PowerShell treats * and [ ] in a value name as wildcards
+            Do-It "removed startup entry $($e.Name)" { if ($e.Name) { reg.exe delete $regKey /v $e.Name /f } else { reg.exe delete $regKey /ve /f } } { $null -eq (Get-RegData $key $e.Name) } "reg.exe import $(Q $regFile)"
+        }
+    }
+}
+
+# ---------------------------------------------------------------- tasks
+if (Want 'tasks') {
+    Step 'TASKS: scheduled tasks that are not part of Windows'
+    $coreRx = '(?i)(^|\\)(wininit|csrss|smss|lsass|services|winlogon|svchost)(\.exe)?$'   # never launched by a task; wininit = instant blue screen
+    $list = @(); $normal = 0
+    foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        $acts = @($t.Actions | Where-Object { $_.Execute })
+        $line = ($acts | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | '
+        if (-not $line) { $line = '(no program: a COM object)' }
+        if ($line -match $engineRx) { continue }
+        $inMs = $t.TaskPath -like '\Microsoft\*'
+        $why = ''
+        foreach ($a in $acts) {
+            $exe = [Environment]::ExpandEnvironmentVariables($a.Execute).Trim('"'); $arg = "$($a.Arguments)"
+            # Built-in tasks that run a .cmd from System32 through cmd (Software Inventory Logging: silcollector.cmd) are normal
+            if ($inMs -and $exe -match '(?i)(^|\\)cmd(\.exe)?$' -and $arg -match '(?i)^(/d\s+)?/c\s+(%systemroot%|%windir%|C:\\Windows)\\system32\\[\w-]+\.cmd(\s+\w+)*\s*$') { continue }
+            if ($exe -match $coreRx) { $why = 'starts a core Windows process: blue screen' }
+            elseif ("$exe $arg" -match '(?i)(^|\\|\s)(shutdown(\.exe)?\s+.*[/-][srplf]\b|logoff(\.exe)?\b|tsdiscon|Stop-Computer|Restart-Computer)') { $why = 'shuts down or signs off the server' }
+            elseif ($exe -match $badDirRx -or $arg -match $badDirRx) { $why = 'runs from a public or temporary folder' }
+            elseif ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$' -or $arg -match '(?i)-enc(odedcommand)?\b|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression') { $why = 'runs a shell or script' }
+            elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
+        }
+        if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
+        $word = Get-KeepWord @($t.TaskName)
+        if ($word) { Say "    keep: $($t.TaskPath)$($t.TaskName)  (-Keep $word)" 'DarkGray'; continue }
+        if (-not $why -and $acts.Count -and @($acts | Where-Object { -not (Test-Signed ([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('"'))) }).Count -eq 0) { $normal++; continue }
+        $list += New-Entry "$($t.TaskPath)$($t.TaskName)  [$($t.State)] -> $line$(if ($why) { "   ($why)" })" ([bool]$why) $t
+    }
+    if ($normal) { Say "    $normal signed task(s) from Microsoft, Google, Mozilla or VMware not listed" 'DarkGray' }
+    $x = 0
+    foreach ($it in @(Pick $list 'Delete')) {
+        $t = $it.Data; $x++
+        $tn = $t.TaskName; $tp = $t.TaskPath
+        $xml = Join-Path $backup "task-$x.xml"
+        try { Export-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Set-Content -LiteralPath $xml -Encoding Unicode } catch { Say "    SKIPPED ${tp}${tn}: could not back it up - $($_.Exception.Message)" 'Red'; $script:failed++; continue }
+        Do-It "deleted task $tp$tn" { Stop-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $tn -TaskPath $tp -Confirm:$false -ErrorAction Stop } `
+              { -not (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $tn -and $_.TaskPath -eq $tp }) } "Register-ScheduledTask -TaskName $(Q $tn) -TaskPath $(Q $tp) -Xml (Get-Content -LiteralPath $(Q $xml) -Raw) -Force"
+    }
+}
+
+# ---------------------------------------------------------------- services
+# Never offered, whatever the README says: Windows, updates, scoring or Active Directory stop working without them
+$neverStop = @('EventLog', 'MpsSvc', 'BFE', 'WinDefend', 'WdNisSvc', 'MDCoreSvc', 'Sense', 'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'SamSs', 'Dnscache', 'LanmanWorkstation', 'LanmanServer', 'W32Time', 'wuauserv', 'BITS', 'CryptSvc', 'Winmgmt', 'Schedule', 'PlugPlay', 'ProfSvc', 'gpsvc', 'nsi', 'Dhcp')
+if ($isDC) { $neverStop += 'NTDS', 'ADWS', 'Kdc', 'Netlogon', 'DFSR', 'DFS', 'IsmServ', 'DNS', 'NtFrs' }
+# Name = label, -Keep words, $true = risky enough to list even when it is stopped
+$catalog = [ordered]@{
+    'TlntSvr' = @('Telnet server', @('telnet'), $true); 'RemoteRegistry' = @('Remote Registry', @('remoteregistry'), $true); 'SNMP' = @('SNMP', @('snmp'), $true); 'simptcp' = @('Simple TCP/IP', @('simptcp'), $true)
+    'FTPSVC' = @('IIS FTP server', @('ftp', 'iis ftp'), $true); 'MSFTPSVC' = @('old IIS FTP server', @('ftp'), $true); 'FileZilla Server' = @('FileZilla FTP server', @('ftp', 'filezilla'), $true); 'filezilla-server' = @('FileZilla FTP server', @('ftp', 'filezilla'), $true)
+    'W3SVC' = @('IIS web server', @('iis', 'web', 'http', 'https', 'www'), $false); 'WMSVC' = @('IIS remote management', @('iis', 'web'), $false); 'SMTPSVC' = @('IIS mail (SMTP)', @('smtp', 'mail', 'email'), $true); 'IISADMIN' = @('IIS 6 admin', @('iis', 'smtp'), $false)
+    'Apache2.4' = @('Apache web server', @('apache', 'web', 'http', 'https'), $true); 'nginx' = @('nginx web server', @('web', 'http', 'https'), $true); 'MySQL' = @('MySQL', @('mysql', 'sql', 'database'), $true); 'MySQL80' = @('MySQL 8', @('mysql', 'sql', 'database'), $true)
+    'MSSQLSERVER' = @('SQL Server', @('sql', 'mssql', 'database'), $true); 'SQLBrowser' = @('SQL Server Browser', @('sql', 'mssql'), $false)
+    'TermService' = @('Remote Desktop', @('rdp', 'remote desktop', 'remotedesktop'), $false); 'sshd' = @('OpenSSH server', @('ssh', 'openssh', 'sftp'), $true); 'WinRM' = @('Windows Remote Management (Server Manager uses it)', @('winrm', 'remoting', 'server manager'), $false)
+    'TeamViewer' = @('TeamViewer', @('teamviewer'), $true); 'AnyDesk' = @('AnyDesk', @('anydesk'), $true); 'tvnserver' = @('TightVNC', @('vnc'), $true); 'uvnc_service' = @('UltraVNC', @('vnc'), $true); 'vncserver' = @('RealVNC', @('vnc'), $true)
+    'Spooler' = @('Print Spooler (PrintNightmare)', @('print', 'printer', 'printing', 'spooler'), $false); 'DHCPServer' = @('DHCP server', @('dhcp'), $false); 'DNS' = @('DNS server', @('dns'), $false); 'CertSvc' = @('AD Certificate Services', @('ca', 'certificate', 'certificates', 'adcs', 'pki'), $false)
+    'WDSServer' = @('Windows Deployment Services', @('wds'), $false); 'NfsService' = @('NFS server', @('nfs'), $false); 'WINS' = @('WINS', @('wins'), $false); 'MSMQ' = @('Message Queuing (CVE-2023-21554)', @('msmq'), $false); 'RemoteAccess' = @('Routing and Remote Access', @('vpn', 'rras', 'routing'), $false)
+    'SSDPSRV' = @('SSDP Discovery', @('ssdp', 'upnp'), $false); 'upnphost' = @('UPnP Device Host', @('upnp'), $false); 'SharedAccess' = @('Internet Connection Sharing', @('ics'), $false); 'WebClient' = @('WebDAV client', @('webdav'), $false); 'Fax' = @('Fax', @('fax'), $false)
+    'NetTcpPortSharing' = @('Net.Tcp Port Sharing', @(), $false); 'TapiSrv' = @('Telephony', @(), $false); 'lfsvc' = @('Geolocation', @(), $false); 'RasMan' = @('Remote Access Connection Manager', @('vpn'), $false)
+}
+function Get-SuspiciousReason($svc) {
+    $path = [string]$svc.PathName
+    if (-not $path) { return '' }
+    $exe = ((Split-Command $path).Exe) -replace '^(?i)\\SystemRoot\\', "$env:windir\" -replace '^(?i)system32\\', "$env:windir\System32\"
+    if ($exe -match '(?i)\\ProgramData\\Microsoft\\Windows Defender\\Platform\\[^\\]+\\(MsMpEng|NisSrv|MpDefenderCoreService)\.exe$') { return '' }   # Defender updates itself into ProgramData
+    if ($exe -match $shellRx) { return 'runs a shell instead of a service program' }
+    $dll = Get-RegData "HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)\Parameters" 'ServiceDll'
+    if ($dll -and $exe -notmatch '(?i)\\(svchost|lsass)\.exe$') { return 'a built-in service whose program was swapped' }
+    if ($exe -match '(?i)\\(PSEXESVC|RemComSvc|paexec[^\\]*)\.exe$') { return 'remote-execution service (PsExec style)' }
+    if ($exe -match '^(?i)C:\\Windows\\') {
+        if ($exe -match '^(?i)C:\\Windows\\(System32|SysWOW64|Microsoft\.NET|servicing|ADWS|WinSxS)\\' -and $exe -notmatch '(?i)\\(Temp|drivers)\\') { return '' }
+        if (Test-Signed $exe 'Microsoft') { return '' }
+        return 'unsigned program in an unusual Windows folder'
+    }
+    if ($exe -match '^(?i)[A-Z]:\\Program Files') { return '' }
+    return 'runs from an unusual folder'
+}
+if (Want 'services') {
+    Step 'SERVICES: keep only what the README needs'
+    $list = @(); $idle = @()
+    $inRdp = "$env:SESSIONNAME" -like 'RDP-*'
+    foreach ($svc in @(Get-CimInstance Win32_Service)) {
+        if ($svc.PathName -match $engineRx -or $neverStop -contains $svc.Name) { continue }
+        if ($svc.StartMode -eq 'Disabled' -and $svc.State -eq 'Stopped') { continue }
+        $entry = $null
+        foreach ($cn in $catalog.Keys) { if ($cn -eq $svc.Name) { $entry = $catalog[$cn] } }
+        if (-not $entry -and $svc.Name -like 'MSSQL$*') { $entry = @('SQL Server instance', @('sql', 'mssql', 'database'), $true) }
+        $why = Get-SuspiciousReason $svc
+        if (-not $entry -and -not $why) { continue }
+        $label = if ($entry) { $entry[0] } else { $svc.DisplayName }
+        $aliases = if ($entry) { $entry[1] } else { @() }
+        $word = Get-KeepWord @($svc.Name, $svc.DisplayName) $aliases
+        if ($word) { Say "    keep: $($svc.Name) ($label)  (-Keep $word)" 'DarkGray'; continue }
+        if ($svc.Name -eq 'TermService' -and $inRdp) { Say '    TermService (Remote Desktop) not offered: you are connected through it right now' 'DarkGray'; continue }
+        if (-not $why -and -not $entry[2] -and $svc.State -ne 'Running' -and $svc.StartMode -ne 'Auto') { $idle += $svc.Name; continue }
+        $deps = @((Get-Service -Name $svc.Name -ErrorAction SilentlyContinue).DependentServices | Where-Object { $_ -and $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
+        $list += New-Entry ("{0} ({1})  [{2}, {3}]{4}{5}" -f $svc.Name, $label, $svc.State, $svc.StartMode, $(if ($why) { "   ($why): $($svc.PathName)" }), $(if ($deps.Count) { "   also stops: $($deps -join ', ')" })) ([bool]$why -or ($entry -and $svc.Name -in 'TlntSvr', 'simptcp', 'RemoteRegistry', 'TeamViewer', 'AnyDesk', 'tvnserver', 'uvnc_service', 'vncserver')) $svc
+    }
+    if ($idle.Count) { Say "    not running and not automatic, so not listed: $($idle -join ', ')" 'DarkGray' }
+    foreach ($it in @(Pick $list 'Stop and disable')) {
+        $sn = $it.Data.Name
+        $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$sn"
+        $was = switch ($it.Data.StartMode) { 'Auto' { 'Automatic' } 'Manual' { 'Manual' } default { 'Disabled' } }
+        $undo = "Set-Service -Name $(Q $sn) -StartupType $was"
+        if ((Get-RegData $sk 'DelayedAutostart') -eq 1) { $undo += "; sc.exe config $(Q $sn) start= delayed-auto" }
+        if ($it.Data.State -eq 'Running') { $undo += "; Start-Service -Name $(Q $sn)" }
+        Do-It "stopped and disabled $sn" {
+            Stop-Service -Name $sn -Force -ErrorAction SilentlyContinue
+            try { Set-Service -Name $sn -StartupType Disabled -ErrorAction Stop }
+            catch { Set-ItemProperty -LiteralPath $sk -Name Start -Value 4 -ErrorAction Stop }   # a planted permission can lock the service itself
+        } { (Get-RegData $sk 'Start') -eq 4 -and (Get-Service -Name $sn).Status -eq 'Stopped' } $undo
+    }
+}
+
+# ---------------------------------------------------------------- shares
+if (Want 'shares') {
+    Step 'SHARES: folders other computers can open'
+    $defaults = '^(ADMIN\$|IPC\$|[A-Z]\$|print\$|SYSVOL|NETLOGON)$'
+    $broadRx  = '^(Everyone|BUILTIN\\Users|BUILTIN\\Guests|NT AUTHORITY\\Authenticated Users|NT AUTHORITY\\ANONYMOUS LOGON|.*\\Guest|.*\\Domain Users)$'
+    function Get-ShareAllow([string]$n) { return @(Get-SmbShareAccess -Name $n -ErrorAction SilentlyContinue | Where-Object { "$($_.AccessControlType)" -eq 'Allow' }) }
+    function Get-ShareUndo($share) {
+        $cmd = "New-SmbShare -Name $(Q $share.Name) -Path $(Q $share.Path)"
+        foreach ($pair in @('Full', 'FullAccess'), @('Change', 'ChangeAccess'), @('Read', 'ReadAccess')) {
+            $who = @(Get-ShareAllow $share.Name | Where-Object { "$($_.AccessRight)" -eq $pair[0] } | ForEach-Object { Q $_.AccountName })
+            if ($who.Count) { $cmd += " -$($pair[1]) $($who -join ',')" }
+        }
+        return $cmd
+    }
+    $list = @()
+    foreach ($sh in @(Get-SmbShare -ErrorAction SilentlyContinue)) {
+        if ($sh.Name -match $defaults -or $sh.Path -match $engineRx) { continue }
+        if ($sh.Name -eq 'CertEnroll' -and (Get-Service CertSvc -ErrorAction SilentlyContinue)) { Say '    normal: CertEnroll (AD Certificate Services)' 'DarkGray'; continue }
+        $word = Get-KeepWord @($sh.Name, $sh.Path)
+        if ($word) { Say "    keep sharing: $($sh.Name)  (-Keep $word)" 'DarkGray'; continue }
+        $list += New-Entry "$($sh.Name) -> $($sh.Path)  [$((Get-ShareAllow $sh.Name | ForEach-Object { "$($_.AccountName):$($_.AccessRight)" }) -join ', ')]" ($sh.Name.EndsWith('$')) $sh
+    }
+    foreach ($it in @(Pick $list 'Stop sharing (the folder and files stay)')) {
+        $shn = $it.Data.Name; $undo = Get-ShareUndo $it.Data
+        Do-It "stopped sharing $shn" { Remove-SmbShare -Name $shn -Force -ErrorAction Stop } { -not (Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $shn }) } $undo
+    }
+    Say ''; Say '  Shares that everyone can write to'
+    $list = @()
+    foreach ($sh in @(Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^(ADMIN\$|IPC\$|[A-Z]\$|print\$)$' })) {
+        foreach ($ac in @(Get-ShareAllow $sh.Name | Where-Object { "$($_.AccessRight)" -in 'Full', 'Change' -and $_.AccountName -match $broadRx })) {
+            if ($sh.Name -eq 'SYSVOL' -and $ac.AccountName -like '*Authenticated Users') { continue }   # Windows default on a domain controller
+            $list += New-Entry "$($sh.Name): $($ac.AccountName) has $($ac.AccessRight)   (will become read-only)" $true @{ Share = $sh; Who = $ac.AccountName; Right = "$($ac.AccessRight)" }
+        }
+    }
+    foreach ($it in @(Pick $list 'Make read-only')) {
+        $shn = $it.Data.Share.Name; $who = $it.Data.Who
+        # Read access stays, so a share the README needs keeps opening. Everyone becomes Authenticated Users: no guests.
+        $reader = if ($who -match '^(Everyone|.*\\ANONYMOUS LOGON|.*\\Guests?)$') { 'NT AUTHORITY\Authenticated Users' } else { $who }
+        Do-It "$shn is read-only for $reader" {
+            Revoke-SmbShareAccess -Name $shn -AccountName $who -Force -ErrorAction Stop | Out-Null
+            if (-not (Get-ShareAllow $shn | Where-Object { $_.AccountName -eq $reader })) { Grant-SmbShareAccess -Name $shn -AccountName $reader -AccessRight Read -Force -ErrorAction Stop | Out-Null }
+        } { -not (Get-ShareAllow $shn | Where-Object { $_.AccountName -eq $who -and "$($_.AccessRight)" -ne 'Read' }) -and @(Get-ShareAllow $shn).Count -gt 0 } "Grant-SmbShareAccess -Name $(Q $shn) -AccountName $(Q $who) -AccessRight $($it.Data.Right) -Force"
+    }
+}
+
+# ---------------------------------------------------------------- ftp
+if (Want 'ftp') {
+    Step 'FTP: IIS FTP sites'
+    $ftp = Get-Service FTPSVC -ErrorAction SilentlyContinue
+    if (-not $ftp) { Say '    IIS FTP is not installed' 'Green' }
+    elseif ($ftp.StartType -eq 'Disabled') { Say '    IIS FTP is disabled, nothing to secure' 'Green' }
+    else {
+        Import-Module WebAdministration -ErrorAction SilentlyContinue
+        function Get-IisValue([string]$sitePath, [string]$prop) { $v = Get-ItemProperty $sitePath -Name $prop -ErrorAction SilentlyContinue; if ($null -ne $v -and $v.PSObject.Properties['Value']) { return $v.Value }; return $v }
+        function Get-FtpWriteRules([string]$siteName) { return @(Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $siteName -Filter 'system.ftpServer/security/authorization/add' -ErrorAction SilentlyContinue | Where-Object { "$($_.accessType)" -eq 'Allow' -and "$($_.permissions)" -match 'Write' -and "$($_.users)" -in '*', '?' }) }
+        $auth = 'ftpServer.security.authentication.anonymousAuthentication.enabled'; $ssl = 'ftpServer.security.ssl.controlChannelPolicy'; $sslData = 'ftpServer.security.ssl.dataChannelPolicy'
+        $list = @()
+        foreach ($site in @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue)) {
+            if (-not @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'ftp' }).Count) { continue }
+            $sp = "IIS:\Sites\$($site.Name)"
+            if (Get-IisValue $sp $auth) { $list += New-Entry "$($site.Name): anonymous login is ON   (will be turned off)" $true @{ Fix = 'anon'; Site = $site.Name } }
+            foreach ($rule in Get-FtpWriteRules $site.Name) { $list += New-Entry "$($site.Name): '$($rule.users)' may WRITE   (will become read-only)" $true @{ Fix = 'write'; Site = $site.Name; User = "$($rule.users)" } }
+            if ("$(Get-IisValue $sp $ssl)" -notin 'SslRequire', '1') {
+                if (Get-IisValue $sp 'ftpServer.security.ssl.serverCertHash') { $list += New-Entry "$($site.Name): encryption is optional   (will be required; old FTP clients stop working)" $false @{ Fix = 'ssl'; Site = $site.Name } }
+                else { Say "    $($site.Name): encryption is not required, and the site has no certificate yet. Add one first: IIS Manager > the site > FTP SSL Settings" 'Yellow' }
+            }
+            if ("$(Get-IisValue $sp 'ftpServer.logFile.enabled')" -eq 'False') { $list += New-Entry "$($site.Name): logging is OFF   (will be turned on)" $true @{ Fix = 'log'; Site = $site.Name } }
+        }
+        $picked = @(Pick $list 'Fix')
+        $config = "$env:windir\System32\inetsrv\config\applicationHost.config"
+        if ($picked.Count) { Copy-Item -LiteralPath $config -Destination (Join-Path $backup 'applicationHost.config') -Force }
+        $undo = "Copy-Item -LiteralPath $(Q (Join-Path $backup 'applicationHost.config')) -Destination $(Q $config) -Force   # puts ALL IIS and FTP settings back"
+        foreach ($it in $picked) {
+            $sn = $it.Data.Site; $sp = "IIS:\Sites\$sn"
+            switch ($it.Data.Fix) {
+                'anon'  { Do-It "${sn}: anonymous login off" { Set-ItemProperty $sp -Name $auth -Value $false -ErrorAction Stop } { -not (Get-IisValue $sp $auth) } $undo }
+                'ssl'   { Do-It "${sn}: encryption required" { Set-ItemProperty $sp -Name $ssl -Value 1 -ErrorAction Stop; Set-ItemProperty $sp -Name $sslData -Value 1 -ErrorAction Stop } { "$(Get-IisValue $sp $ssl)" -in 'SslRequire', '1' } $undo }
+                'log'   { Do-It "${sn}: logging on" { Set-ItemProperty $sp -Name ftpServer.logFile.enabled -Value $true -ErrorAction Stop } { "$(Get-IisValue $sp 'ftpServer.logFile.enabled')" -eq 'True' } $undo }
+                'write' { $fu = $it.Data.User; Do-It "${sn}: '$fu' is read-only" { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $sn -Filter "system.ftpServer/security/authorization/add[@users='$fu']" -Name permissions -Value 'Read' -ErrorAction Stop } { @(Get-FtpWriteRules $sn).Count -eq 0 } $undo }
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- done
+Step 'Finish'
+if ($Apply) {
+    Say "  $script:done change(s) made, $script:failed failed." 'Cyan'
+    Say "  Log, backups and UNDO.txt: $backup" 'Cyan'
+    if ($script:moved) { Say "  $script:moved file(s) were moved to $backup\files, not deleted. When the score looks right, delete that folder." 'Yellow' }
+    Say '  Check the score report now. If points went DOWN, open UNDO.txt and undo the last changes.' 'Cyan'
+} else {
+    Say "  Preview only: $script:found item(s) listed, nothing changed. Run again with -Apply to choose what to fix." 'Cyan'
+}
+$unused = @($Keep | Where-Object { -not $script:keepUsed[$_] })
+if ($unused.Count -and $Only.Count -eq 0) { Say "  These -Keep words matched nothing here. Check the spelling: $($unused -join ', ')" 'Yellow' }
+Say '  Still by hand: application updates, Firefox and OpenSSH settings, WMI subscriptions, the hosts file, and the rest of the Audit.ps1 report.' 'Cyan'

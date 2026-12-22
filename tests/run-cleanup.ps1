@@ -1,0 +1,65 @@
+# Drives Cleanup.ps1 without a person: a preview, a real run that picks only what plant.ps1 planted, then every command in UNDO.txt.
+# After each stage it saves the state of everything Cleanup can change, so verify.ps1 can compare them.
+$ErrorActionPreference = 'Continue'
+$script = "$PSScriptRoot\..\scripts\Cleanup.ps1"
+$desk = [Environment]::GetFolderPath('Desktop')
+$wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$files = 'C:\Users\Public\nc.exe', 'C:\Users\Public\Music\song.mp3', 'C:\passwords.txt', 'C:\Users\Public\ntds.dit', "$desk\AnyDesk.exe", 'C:\inetpub\wwwroot\phpinfo.php', 'C:\inetpub\wwwroot\shell.aspx',
+         "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat", 'C:\Users\Public\Desktop\Forensics passwords.txt', 'C:\Data\keep.txt', 'C:\Shares\Training\lesson.mp3'
+function Save-State([string]$out) {
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    $L = New-Object System.Collections.Generic.List[string]
+    Get-ScheduledTask | Sort-Object TaskPath, TaskName | ForEach-Object { $L.Add("task $($_.TaskPath)$($_.TaskName)") }
+    $run = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; $run.GetValueNames() | Sort-Object | ForEach-Object { $L.Add("run $_ = $($run.GetValue($_))") }
+    foreach ($n in 'Shell', 'Userinit') { $L.Add("winlogon $n = $((Get-Item $wl).GetValue($n))") }
+    Get-SmbShare | Sort-Object Name | ForEach-Object { $s = $_; $L.Add("share $($s.Name) $($s.Path) " + ((Get-SmbShareAccess -Name $s.Name | ForEach-Object { "$($_.AccountName):$($_.AccessControlType):$($_.AccessRight)" } | Sort-Object) -join ',')) }
+    Get-CimInstance Win32_Service | Sort-Object Name | ForEach-Object { $L.Add("service $($_.Name) $($_.StartMode)") }
+    foreach ($f in $files) { $L.Add("file $f " + $(if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f).Hash } else { 'missing' })) }
+    $L.Add("ftp anonymous $((Get-ItemProperty 'IIS:\Sites\CI FTP' -Name ftpServer.security.authentication.anonymousAuthentication.enabled).Value)")
+    Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization/add' | ForEach-Object { $L.Add("ftp rule $($_.accessType) $($_.users) $($_.permissions)") }
+    foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') { Get-ChildItem $r | Sort-Object PSChildName | ForEach-Object { $L.Add("program $($_.PSChildName) $($_.GetValue('DisplayName',''))") } }
+    $L | Set-Content -LiteralPath $out -Encoding UTF8
+}
+# One real, small MSI program that is on the CI image, to prove a silent MSI uninstall works on real Windows
+$msi = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' |
+    Where-Object { $_.GetValue('DisplayName', '') -and $_.GetValue('WindowsInstaller', 0) -eq 1 -and $_.GetValue('SystemComponent', 0) -ne 1 -and -not $_.GetValue('QuietUninstallString', '') -and $_.GetValue('Publisher', '') -notmatch '^(Microsoft|VMware)' -and $_.GetValue('EstimatedSize', 0) -gt 0 } |
+    Sort-Object { $_.GetValue('EstimatedSize', 0) } | Select-Object -First 1
+$global:CiMsi = if ($msi) { [string]$msi.GetValue('DisplayName') } else { '' }
+Set-Content out\cleanup-msi.txt "$($global:CiMsi)|$(if ($msi) { $msi.PSChildName })"
+Write-Host "MSI program picked for the uninstall test: $($global:CiMsi)"
+
+$global:CiAsked = 0; $global:CiTried = $false
+function global:Read-Host {
+    param([string]$Prompt)
+    $global:CiAsked++
+    $a = ''
+    if ($Prompt -like 'Have you answered*') { $a = 'y' }
+    elseif ($Prompt -match 'which\? Numbers') {
+        if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
+        else {
+            # $items is Pick's own list (PowerShell looks variables up through the callers)
+            $mine = 'CP Fake uTorrent|CP Fake Quiet Game|\\nc\.exe|song\.mp3|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $pick = @()
+            for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
+            $a = $pick -join ','
+        }
+    }
+    elseif ($Prompt -match '\[y/N\]') { $a = 'y' }
+    Write-Host "$Prompt -> $a" -ForegroundColor DarkGray
+    return $a
+}
+
+# IIS, FTP and the Training folder play the part of "the README says keep this"
+$keep = 'iis', 'ftp', 'C:\Shares\Training', 'notaservice'
+Save-State out\clean-0-before.txt
+& $script -Keep $keep -ScanMinutes 1 6>&1 | Tee-Object -FilePath out\cleanup-preview.txt | Out-Null
+Set-Content out\cleanup-preview-asked.txt $global:CiAsked
+Save-State out\clean-1-preview.txt
+& $script -Apply -Keep $keep -ScanMinutes 5 6>&1 | Tee-Object -FilePath out\cleanup-apply.txt
+Save-State out\clean-2-apply.txt
+$undo = Get-ChildItem $desk -Filter 'CP-Cleanup-*' -Directory | Sort-Object Name | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
+$cmds = @(Get-Content -LiteralPath $undo -Encoding UTF8 | Where-Object { $_.Trim() -and $_ -notmatch '^#' })
+[array]::Reverse($cmds)   # newest change first
+$cmds | ForEach-Object { "> $_"; try { & ([scriptblock]::Create($_)) 2>&1 | Out-String } catch { "UNDO ERROR: $($_.Exception.Message)" } } | Tee-Object -FilePath out\cleanup-undo.txt
+Save-State out\clean-3-undo.txt
+Copy-Item (Split-Path $undo) out\cleanup-backup -Recurse -Force
