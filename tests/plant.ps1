@@ -411,6 +411,26 @@ Plant 'ftp-anyone-write' {
     Add-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization' -Value @{ accessType = 'Allow'; users = '*'; permissions = 'Read,Write' } -ErrorAction Stop
 }
 
+# ---------- for Cleanup.ps1
+Plant 'cleanup-software' {
+    # Fake entries whose "uninstaller" removes the entry. One needs clicking, one is silent.
+    $u = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    foreach ($x in @('CPFake1', 'CP Fake uTorrent', 'UninstallString'), @('CPFake2', 'CP Fake Quiet Game', 'QuietUninstallString')) {
+        SetReg "$u\$($x[0])" 'DisplayName' $x[1] 'String'; SetReg "$u\$($x[0])" 'DisplayVersion' '1.0' 'String'
+        SetReg "$u\$($x[0])" $x[2] "cmd.exe /c reg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($x[0])`" /f" 'String'
+    }
+}
+Plant 'cleanup-startup' {
+    SetReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'Up*date[1]' 'C:\Users\Public\up.exe' 'String'   # * and [ ] are wildcards to PowerShell
+    Set-Content "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat" 'rem planted'
+}
+Plant 'cleanup-files' {
+    New-Item -ItemType Directory -Force C:\Shares\Training, C:\Users\Public\Desktop | Out-Null
+    Set-Content 'C:\Shares\Training\lesson.mp3' 'the README needs this'
+    Set-Content 'C:\Users\Public\Desktop\Forensics passwords.txt' 'a forensics question: never offer it'
+    Set-Content 'C:\Data\keep.txt' 'a file in a shared folder'
+}
+
 $planted | ConvertTo-Json | Set-Content out\planted.json
 $ok = @($planted.Values | Where-Object { $_ }).Count
 Write-Host "`nPlanted $ok of $($planted.Count)" -ForegroundColor Cyan

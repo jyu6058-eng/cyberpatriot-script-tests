@@ -1,7 +1,7 @@
 # CyberPatriot script tests
 
-Tests the **Windows Server 2022** versions of `scripts/Audit.ps1`, `scripts/Harden.ps1` and
-`scripts/Users.ps1`. The scripts stop on Windows 10/11 unless run with `-Force`; the earlier
+Tests the **Windows Server 2022** versions of `scripts/Audit.ps1`, `scripts/Harden.ps1`,
+`scripts/Users.ps1` and `scripts/Cleanup.ps1`. The scripts stop on Windows 10/11 unless run with `-Force`; the earlier
 general Windows versions are in this repo's history at commit `68899c8`.
 
 ## Windows script test (every push to `scripts/` or `tests/`)
@@ -13,6 +13,8 @@ FTP, DNS and the Telnet client installed so those code paths run.
    of the step). It blocks inbound test ports first, so nothing planted is reachable from the internet.
 2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing;
    then Users `-Apply` and Harden run; then Harden runs again with `-ExploitProtection`.
+   Then `tests/run-cleanup.ps1` runs Cleanup as a preview (must change nothing), runs it with `-Apply`
+   picking only planted items, and runs every command in its `UNDO.txt` (must put everything back).
 3. `tests/verify.ps1` checks what Audit detected, that it raised no false positives on stock
    Windows items, and the real Windows state afterwards. It writes a pass/fail table to the job
    summary. Reports are uploaded as the `test-reports` artifact.

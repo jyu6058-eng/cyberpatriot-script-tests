@@ -360,6 +360,68 @@ Rec 'Harden.ps1' 'Second run does not redo registry changes' ($redo.Count -eq 0)
 $bc = @($before | Where-Object { $_ -match '^\[!\]' }).Count; $ac = @($after | Where-Object { $_ -match '^\[!\]' }).Count
 Rec 'Overall' 'Fewer [!] findings after Users + Harden' ($ac -lt $bc) "before $bc, after $ac"
 
+# ---------------------------------------------------------------- 4. Cleanup.ps1
+$c0 = Read-Report out\clean-0-before.txt; $c1 = Read-Report out\clean-1-preview.txt; $c2 = Read-Report out\clean-2-apply.txt; $c3 = Read-Report out\clean-3-undo.txt
+$cp = Read-Report out\cleanup-preview.txt; $ca = Read-Report out\cleanup-apply.txt; $cu = Read-Report out\cleanup-undo.txt
+function Diff($a, $b) { @(Compare-Object @($a) @($b)) }
+function Short($d) { ($d | Select-Object -First 6 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ' }
+$K = 'Cleanup.ps1'
+$ran = $c0.Count -gt 50 -and $c2.Count -gt 50 -and (Has $ca 'change\(s\) made')
+Rec $K 'Ran to the end' $ran
+if ($ran) {
+    $d = Diff $c0 $c1
+    Rec $K 'Preview changed nothing and asked nothing' ($d.Count -eq 0 -and "$(Read-Report out\cleanup-preview-asked.txt)" -eq '0') (Short $d)
+    Rec $K 'Nothing reported FAILED or SKIPPED' (-not (Has $ca 'FAILED:|SKIPPED ')) ((@($ca | Where-Object { $_ -match 'FAILED:|SKIPPED ' }) | Select-Object -First 4) -join ' | ')
+    Rec $K 'A nonsense answer is refused and asked again' (Has $ca "did not understand '999,x'")
+    Rec $K 'Misspelled -Keep word is reported' (Has $ca 'matched nothing here.*notaservice')
+    $gone = @(
+        ,@('cleanup-software', 'Program with a clicking uninstaller removed', '^program CPFake1 ')
+        ,@('cleanup-software', 'Program with a silent uninstaller removed', '^program CPFake2 ')
+        ,@('run-key', 'Run key "Updater" removed', '^run Updater = ')
+        ,@('cleanup-startup', 'Run key with * and [ ] in its name removed', '^run Up\*date\[1\] = ')
+        ,@('winlogon-shell', 'Winlogon Shell set back', '^winlogon Shell = .*up\.exe')
+        ,@('task-updater', 'Task Updater deleted', '^task \\Updater$')
+        ,@('task-ms-powershell', 'Task hidden under \Microsoft\ deleted', '^task \\Microsoft\\Windows\\Maintenance\\SysCheck$')
+        ,@('task-shutdown', 'Shutdown task deleted', '^task \\Oxygen$')
+        ,@('task-wininit', 'wininit task deleted', '^task \\MicrosoftEdgeUpdateTaskUserUA$')
+        ,@('svc-backdoor', 'Backdoor service disabled', '^service backdoor (?!Disabled)')
+        ,@('svc-psexec-style', 'PsExec-style service disabled', '^service ffUx (?!Disabled)')
+        ,@('svc-swapped', 'Swapped service disabled', '^service fakemedic (?!Disabled)')
+        ,@('share-everyone', 'Share Data no longer shared', '^share Data ')
+        ,@('share-users-change', 'Share Data2: nobody broad can write', '^share Data2 .*Users:Allow:(Change|Full)')
+        ,@('tool-nc', 'nc.exe moved', '^file C:\\Users\\Public\\nc\.exe (?!missing)')
+        ,@('media-mp3', 'song.mp3 moved', '^file .*song\.mp3 (?!missing)')
+        ,@('root-file', 'C:\passwords.txt moved', '^file C:\\passwords\.txt (?!missing)')
+        ,@('credential-dump-file', 'ntds.dit copy moved', '^file .*ntds\.dit (?!missing)')
+        ,@('hidden-anydesk', 'Hidden AnyDesk.exe moved', '^file .*AnyDesk\.exe (?!missing)')
+        ,@('iis-weak', 'phpinfo page and web shell moved', '^file .*(phpinfo\.php|shell\.aspx) (?!missing)')
+        ,@('cleanup-startup', 'Startup folder script moved', '^file .*update\.bat (?!missing)')
+        ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
+        ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
+    )
+    foreach ($g in $gone) {
+        if (-not (Planted $g[0])) { Rec $K $g[1] $null "not planted ($($g[0]))"; continue }
+        Rec $K $g[1] ((Has $c0 $g[2]) -and -not (Has $c2 $g[2])) $(if (-not (Has $c0 $g[2])) { 'was not there before Cleanup ran' })
+    }
+    Rec $K 'Print Spooler stopped and disabled' ((Has $c0 '^service Spooler Auto') -and (Has $c2 '^service Spooler Disabled'))
+    $msiName, $msiId = "$(Read-Report out\cleanup-msi.txt)" -split '\|'
+    if ($msiId) { Rec $K "Real MSI program uninstalled silently" (-not (Has $c2 ([regex]::Escape("program $msiId ")))) $msiName } else { Rec $K 'Real MSI program uninstalled silently' $null 'no suitable MSI program on this image' }
+    # What must NOT happen
+    Rec $K 'Services in -Keep (iis, ftp) untouched' (-not (Diff @($c0 -match '^service (W3SVC|FTPSVC|WMSVC) ') @($c2 -match '^service (W3SVC|FTPSVC|WMSVC) ')).Count)
+    Rec $K 'File in a -Keep folder untouched' (Has $c2 '^file C:\\Shares\\Training\\lesson\.mp3 (?!missing)')
+    Rec $K 'Files inside an unshared folder untouched' (Has $c2 '^file C:\\Data\\keep\.txt (?!missing)')
+    Rec $K 'Share Data2 still opens (read-only)' (Has $c2 '^share Data2 .*:Allow:Read')
+    Rec $K 'Forensics file never offered' (-not (Has ($cp + $ca) 'Forensics passwords'))
+    Rec $K 'Scoring engines never offered' (-not (Has ($cp + $ca) '\[[!?]\].*(phocus|CSSClient|magistrate)'))
+    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
+    Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |ftp (anonymous|rule)' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
+    # Undo
+    $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })
+    Rec $K 'UNDO.txt puts everything back (except uninstalled software)' ($d.Count -eq 0 -and -not (Has $cu 'UNDO ERROR')) (Short $d)
+}
+
 # ---------------------------------------------------------------- report
 $table = $results | Format-Table Area, Check, Result, Detail -AutoSize -Wrap | Out-String -Width 220
 Write-Host $table

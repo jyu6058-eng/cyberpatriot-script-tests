@@ -91,6 +91,12 @@ jobs:
           & .\scripts\Audit.ps1 -Quick 6>&1 | Tee-Object -FilePath out\audit-after.txt | Select-String '^\[!\]'
           $global:LASTEXITCODE = 0
 
+      - name: Cleanup.ps1 preview, apply, then undo everything
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\run-cleanup.ps1
+          $global:LASTEXITCODE = 0
+
       - name: Verify
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
