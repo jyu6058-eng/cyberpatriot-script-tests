@@ -130,7 +130,7 @@ function Pick([object[]]$items, [string]$verb) {
         if ($chosen.Count -eq 0) { return }
         Say "  ${verb}:" 'White'
         foreach ($n in $chosen) { Say "      $($items[$n].Text)" 'White' }
-        if ("$(Read-Host "  $verb these $($chosen.Count)? [y/N]")" -notmatch '^\s*(y|yes)\s*$') { Say '  Nothing changed. Pick again, or press Enter for none.' 'Yellow'; continue }
+        if ("$(Read-Host "  ${verb}: $($chosen.Count) item(s). Sure? [y/N]")" -notmatch '^\s*(y|yes)\s*$') { Say '  Nothing changed. Pick again, or press Enter for none.' 'Yellow'; continue }
         foreach ($n in $chosen) { $items[$n] }
         return
     }
@@ -264,12 +264,30 @@ function Move-ToBackup([string]$path) {
     $script:moved++
     $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8
 }
+# Turns found files into list entries. A folder with more than 25 matches becomes ONE entry, so a music collection is one pick
+# and a developer tool with thousands of archives is one line instead of thousands.
+function Group-Files([object[]]$hits) {
+    $groups = [ordered]@{}
+    foreach ($h in @($hits | Where-Object { $_ })) {
+        $key = if ($h.Path -match '(?i)^([A-Z]:\\Users\\[^\\]+\\[^\\]+)\\' -or $h.Path -match '(?i)^([A-Z]:\\(?:ProgramData|Program Files|Program Files \(x86\))\\[^\\]+)\\' -or $h.Path -match '^([A-Z]:\\[^\\]+)\\') { $Matches[1] } else { 'root' }
+        if (-not $groups.Contains($key)) { $groups[$key] = New-Object System.Collections.Generic.List[object] }
+        $groups[$key].Add($h)
+    }
+    foreach ($key in $groups.Keys) {
+        $g = $groups[$key]
+        if ($key -eq 'root' -or $g.Count -le 25) { foreach ($h in $g) { New-Entry ("{0,9:N0} KB  {1}{2}" -f ($h.Size / 1KB), $h.Path, $h.Note) $h.Bad $h.Path }; continue }
+        # Folders of personal files are flagged. AppData, .cache style folders and other places are usually a program: look first.
+        $personal = $key -match '(?i)^[A-Z]:\\Users\\' -and $key -notmatch '(?i)\\(AppData|\.[^\\]+)$' -and @($g | Where-Object { $_.Bad }).Count -gt 0
+        $total = ($g | Measure-Object -Property Size -Sum).Sum
+        $names = ($g | Select-Object -First 3 | ForEach-Object { [IO.Path]::GetFileName($_.Path) }) -join ', '
+        New-Entry ("{0,9:N0} KB  {1}\   ALL {2:N0} matching files in this folder, such as {3}{4}" -f ($total / 1KB), $key, $g.Count, $names, $(if (-not $personal) { '   (probably a program: look before you pick it)' })) $personal @($g | ForEach-Object { $_.Path })
+    }
+}
 function Remove-PickedFiles($picked) {
-    foreach ($it in @($picked | Where-Object { $_ })) {   # @($null) would be one empty item
-        $file = $it.Data
+    foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
         $next = Join-Path (Join-Path $backup 'files') ('{0:0000}.removed' -f ($script:fileNo + 1))
         Do-It "moved $file" { Move-ToBackup $file } { -not (Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath $next) } "Move-Item -LiteralPath $(Q $next) -Destination $(Q $file) -Force"
-    }
+    } }
 }
 if (Want 'files') {
     Step "FILES: searching (stops after $ScanMinutes minutes)"
@@ -282,7 +300,7 @@ if (Want 'files') {
     $songRx  = [regex]'(?i)\.(mp3|mp4|avi|mkv|mov|flac|m4a|wmv)$'
     # Never offered: the README, forensics questions, scoring files, and what these scripts wrote
     $neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
-    $skipDirRx = [regex]'(?i)\\SysinternalsSuite$|\\WinSxS$|^C:\\Windows$'
+    $skipDirRx = [regex]'(?i)\\SysinternalsSuite$|\\WinSxS$|^C:\\Windows$|\\docker\\windowsfilter$'   # the last one holds copies of Windows itself
     $roots = @('C:\Users') + @("$env:windir\Temp", 'C:\PerfLogs') + @(Get-ChildItem C:\ -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'Windows', 'Users', 'PerfLogs', '$Recycle.Bin', 'System Volume Information', 'Recovery', 'Boot', 'Documents and Settings', '$WinREAgent', 'Config.Msi', 'MSOCache', 'Windows.old', '$Windows.~BT', '$Windows.~WS', '$SysReset' } | ForEach-Object { $_.FullName })
     $tools = @(); $media = @(); $other = @(); $inPrograms = @()
     $clock = [Diagnostics.Stopwatch]::StartNew(); $scanned = 0; $complete = $true
@@ -306,12 +324,13 @@ if (Want 'files') {
                 $word = $null
                 foreach ($k in $Keep) { if ($k -match '[\\.]' -and $f.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $word = $k; $script:keepUsed[$k] = $true } }
                 if ($word) { Say "    keep: $f  (-Keep $word)" 'DarkGray'; continue }
-                $size = '{0,9:N0} KB  ' -f ((New-Object IO.FileInfo $f).Length / 1KB)
+                $size = (New-Object IO.FileInfo $f).Length
+                if ($name -match '^(?i)(sam|system|security)$' -and $size -lt 16KB) { continue }   # a registry hive is never this small
                 switch ($kind) {
-                    'tool'  { $tools += New-Entry "$size$f" $true $f }
-                    'cred'  { $tools += New-Entry "$size$f   (copied database, registry hive or login ticket)$note" (-not $quiet) $f }
-                    'media' { $media += New-Entry "$size$f$note" (-not $quiet) $f }
-                    'other' { $other += New-Entry "$size$f" $false $f }
+                    'tool'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = $true; Note = '' } }
+                    'cred'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet); Note = "   (copied database, registry hive or login ticket)$note" } }
+                    'media' { $media += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet -and $name -notmatch '(?i)\.(wav|ogg)$'); Note = $note } }   # programs ship .wav and .ogg sounds
+                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = $false; Note = '' } }
                 }
             }
             if ($dir -eq 'C:\') { continue }
@@ -326,17 +345,17 @@ if (Want 'files') {
     foreach ($w in 'C:\inetpub', 'C:\xampp\htdocs', 'C:\wamp64\www', 'C:\nginx\html', 'C:\Apache24\htdocs' | Where-Object { Test-Path $_ }) {
         foreach ($f in Get-ChildItem $w -Recurse -File -Include *.php, *.asp, *.aspx, *.ashx, *.jsp -Force -ErrorAction SilentlyContinue) {
             $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
-            if ($txt -match 'phpinfo\s*\(') { $tools += New-Entry "$($f.FullName)   (phpinfo page)" $true $f.FullName }
-            elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { $tools += New-Entry "$($f.FullName)   (possible web shell: read it first)" $false $f.FullName }
+            if ($txt -match 'phpinfo\s*\(') { $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $true; Note = '   (phpinfo page)' } }
+            elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $false; Note = '   (possible web shell: read it first)' } }
         }
     }
     Say ''; Say '  Hacking tools, copied databases, web shells'
-    Remove-PickedFiles (Pick $tools 'Remove')
+    Remove-PickedFiles (Pick @(Group-Files $tools) 'Remove')
     if ($inPrograms.Count) { Say '    Also in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
     Say ''; Say '  Music and video'
-    Remove-PickedFiles (Pick $media 'Remove')
+    Remove-PickedFiles (Pick @(Group-Files $media) 'Remove')
     Say ''; Say '  Archives, password lists, network captures (open each one before you decide)'
-    Remove-PickedFiles (Pick $other 'Remove')
+    Remove-PickedFiles (Pick @(Group-Files $other) 'Remove')
 }
 
 # ---------------------------------------------------------------- startup
@@ -469,6 +488,7 @@ function Get-SuspiciousReason($svc) {
         return 'unsigned program in an unusual Windows folder'
     }
     if ($exe -match '^(?i)[A-Z]:\\Program Files') { return '' }
+    if (Test-Signed $exe 'O=Microsoft Corporation') { return '' }   # e.g. the Azure guest agent in C:\WindowsAzure
     return 'runs from an unusual folder'
 }
 if (Want 'services') {

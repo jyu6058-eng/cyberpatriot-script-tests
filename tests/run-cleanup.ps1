@@ -13,8 +13,10 @@ function Save-State([string]$out) {
     $run = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; $run.GetValueNames() | Sort-Object | ForEach-Object { $L.Add("run $_ = $($run.GetValue($_))") }
     foreach ($n in 'Shell', 'Userinit') { $L.Add("winlogon $n = $((Get-Item $wl).GetValue($n))") }
     Get-SmbShare | Sort-Object Name | ForEach-Object { $s = $_; $L.Add("share $($s.Name) $($s.Path) " + ((Get-SmbShareAccess -Name $s.Name | ForEach-Object { "$($_.AccountName):$($_.AccessControlType):$($_.AccessRight)" } | Sort-Object) -join ',')) }
-    Get-CimInstance Win32_Service | Sort-Object Name | ForEach-Object { $L.Add("service $($_.Name) $($_.StartMode)") }
+    # BITS is left out: Windows itself switches it between Automatic and Manual as downloads come and go
+    Get-CimInstance Win32_Service | Where-Object { $_.Name -ne 'BITS' } | Sort-Object Name | ForEach-Object { $L.Add("service $($_.Name) $($_.StartMode)") }
     foreach ($f in $files) { $L.Add("file $f " + $(if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f).Hash } else { 'missing' })) }
+    $L.Add("videos $(@(Get-ChildItem C:\Users\Public\Videos -Filter clip*.mp4 -ErrorAction SilentlyContinue).Count)")
     $L.Add("ftp anonymous $((Get-ItemProperty 'IIS:\Sites\CI FTP' -Name ftpServer.security.authentication.anonymousAuthentication.enabled).Value)")
     Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization/add' | ForEach-Object { $L.Add("ftp rule $($_.accessType) $($_.users) $($_.permissions)") }
     foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') { Get-ChildItem $r | Sort-Object PSChildName | ForEach-Object { $L.Add("program $($_.PSChildName) $($_.GetValue('DisplayName',''))") } }
@@ -38,7 +40,7 @@ function global:Read-Host {
         if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
         else {
             # $items is Pick's own list (PowerShell looks variables up through the callers)
-            $mine = 'CP Fake uTorrent|CP Fake Quiet Game|\\nc\.exe|song\.mp3|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $mine = 'CP Fake uTorrent|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
             $pick = @()
             for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
             $a = $pick -join ','

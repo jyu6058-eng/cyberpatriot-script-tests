@@ -391,6 +391,7 @@ if ($ran) {
         ,@('share-users-change', 'Share Data2: nobody broad can write', '^share Data2 .*Users:Allow:(Change|Full)')
         ,@('tool-nc', 'nc.exe moved', '^file C:\\Users\\Public\\nc\.exe (?!missing)')
         ,@('media-mp3', 'song.mp3 moved', '^file .*song\.mp3 (?!missing)')
+        ,@('cleanup-files', 'Folder of 30 videos moved with one pick', '^videos 30$')
         ,@('root-file', 'C:\passwords.txt moved', '^file C:\\passwords\.txt (?!missing)')
         ,@('credential-dump-file', 'ntds.dit copy moved', '^file .*ntds\.dit (?!missing)')
         ,@('hidden-anydesk', 'Hidden AnyDesk.exe moved', '^file .*AnyDesk\.exe (?!missing)')
@@ -412,10 +413,14 @@ if ($ran) {
     Rec $K 'Files inside an unshared folder untouched' (Has $c2 '^file C:\\Data\\keep\.txt (?!missing)')
     Rec $K 'Share Data2 still opens (read-only)' (Has $c2 '^share Data2 .*:Allow:Read')
     Rec $K 'Forensics file never offered' (-not (Has ($cp + $ca) 'Forensics passwords'))
+    Rec $K 'A folder of 30 videos is one line, and flagged' (@($cp | Where-Object { $_ -match '\[!\].*\\Public\\Videos\\ ' }).Count -eq 1 -and -not (Has $cp 'clip7\.mp4'))
+    $long = @($cp | Where-Object { $_ -match '^\s*\d+ \[[!?]\]' }).Count
+    Rec $K 'Lists stay short enough to read (under 250 lines in all)' ($long -lt 250) "$long lines"
+    Rec $K 'Signed Microsoft services in odd folders not flagged (Azure agent)' (-not (Has $cp '\[!\] (RdAgent|WindowsAzureGuestAgent) '))
     Rec $K 'Scoring engines never offered' (-not (Has ($cp + $ca) '\[[!?]\].*(phocus|CSSClient|magistrate)'))
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |ftp (anonymous|rule)' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp (anonymous|rule)' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })

@@ -429,6 +429,8 @@ Plant 'cleanup-files' {
     Set-Content 'C:\Shares\Training\lesson.mp3' 'the README needs this'
     Set-Content 'C:\Users\Public\Desktop\Forensics passwords.txt' 'a forensics question: never offer it'
     Set-Content 'C:\Data\keep.txt' 'a file in a shared folder'
+    New-Item -ItemType Directory -Force C:\Users\Public\Videos | Out-Null
+    1..30 | ForEach-Object { Set-Content "C:\Users\Public\Videos\clip$_.mp4" "clip $_" }   # more than 25: Cleanup lists the folder once
 }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json
