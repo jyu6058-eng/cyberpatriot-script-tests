@@ -242,7 +242,8 @@ review() {
   check "...no FIXED" no out '^\[FIXED\].*Hardened'
   cat /root/sshd.keep > /etc/ssh/sshd_config; rm /etc/ssh/sshd_config.d/00.conf; service sshd reload > /dev/null
 
-  printf 'block all\npass quick all\n' > /etc/pf.conf; kldload pf 2> /dev/null; sysrc pf_enable=YES > /dev/null; pfctl -ef /etc/pf.conf 2> /dev/null
+  # "flags any": otherwise this rule would block the SSH connection that runs the tests
+  printf 'block all\npass quick all flags any\n' > /etc/pf.conf; kldload pf 2> /dev/null; sysrc pf_enable=YES > /dev/null; pfctl -ef /etc/pf.conf 2> /dev/null
   audit firewall; check "pf that lets everything in is reported" out 'HIGH.*lets everything in'
   pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; apply firewall
   check "pf is on" sh -c 'pfctl -s info | grep -q "Status: Enabled"'

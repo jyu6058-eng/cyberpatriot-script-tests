@@ -957,13 +957,7 @@ sec_firewall() {
     chmod 644 /etc/pf.conf
     rc_set pf_enable YES
     rc_set pflog_enable YES
-    if [ $pf_on -eq 1 ]; then
-      try pfctl -f /etc/pf.conf
-    else
-      # Connection records from an earlier time pf was on are out of date and would cut live connections
-      pfctl -F states > /dev/null 2>&1
-      try pfctl -ef /etc/pf.conf
-    fi
+    if [ $pf_on -eq 1 ]; then try pfctl -f /etc/pf.conf; else try pfctl -ef /etc/pf.conf; fi
     service pflog status > /dev/null 2>&1 || service pflog start > /dev/null 2>&1
     pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' || EDIT_ERR=1
     finding FIXED "pf is on. Open ports: ${ports:-none}"
