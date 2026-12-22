@@ -254,6 +254,14 @@ $dp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
 Remove-RegValue $dp 'DisableAntiSpyware'
 Remove-RegValue $dp 'DisableAntiVirus'
 foreach ($n in 'DisableRealtimeMonitoring','DisableBehaviorMonitoring','DisableOnAccessProtection','DisableScanOnRealtimeEnable','DisableIOAVProtection') { Remove-RegValue "$dp\Real-Time Protection" $n }
+# Defender refuses every setting (error 0x800106ba) while its service is stopped, so start it first
+Run 'start the Defender service if stopped' {
+    if ((Get-Service WinDefend -ErrorAction Stop).Status -ne 'Running') {
+        Start-Service WinDefend -ErrorAction Stop
+        # it only answers some seconds after it starts
+        for ($i = 0; $i -lt 15 -and -not (Get-MpPreference -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
+    }
+}
 Run 'turn on real-time, behavior, download and script scanning + PUA blocking' {
     Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -PUAProtection Enabled -ErrorAction Stop
 }
@@ -279,8 +287,8 @@ $asr = [ordered]@{
 Run "enable $($asr.Count) Attack Surface Reduction rules in Block mode" {
     Add-MpPreference -AttackSurfaceReductionRules_Ids @($asr.Keys) -AttackSurfaceReductionRules_Actions @($asr.Keys | ForEach-Object { 'Enabled' }) -ErrorAction Stop
 }
-Run 'start the Defender service if stopped' { if ((Get-Service WinDefend).Status -ne 'Running') { Start-Service WinDefend -ErrorAction Stop } }
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
+if (-not $ex) { Say '  Defender does not answer, so its exclusions could not be checked: look at the WinDefend service' 'Yellow' }
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
     Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"' 'Yellow'
