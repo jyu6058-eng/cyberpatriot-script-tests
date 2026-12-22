@@ -42,6 +42,7 @@ jobs:
             drive_id: 1PRe5T9WXljVBh2e9CBqCpzObezsBb-HH
             size: 4403987049
             extra_scoring: ''
+            keep: active directory,dns,rdp
           - key: middlesea-hospital
             row: 4
             title: MIDDLESEA HOSPITAL (Server 2025)
@@ -54,6 +55,28 @@ jobs:
             drive_id: 1RqOvBrkJjmhIVPqIv1YQ355WzQZNEKas
             size: 25274712150
             extra_scoring: ''
+          - key: new-york-times
+            row: 11
+            title: THE NEW YORK TIMES (Server 2022)
+            drive_id: 1yAYoADfuF2C9GXUDY3pRqIscMgtzmz2i
+            size: 6734925691
+            extra_scoring: 1RUEan0RjSboy1T6DX-MxukdNllZ2bi5B
+            archive_pw: G00dLuck1!
+            keep: iis,http,ftp
+          - key: system-hardening-9
+            row: 26
+            title: SYSTEM HARDENING 9 (Server 2022)
+            drive_id: 1qPkE62na-Io3lQcCrd0aXMEqt3ItjBpq
+            size: 8661250505
+            extra_scoring: ''
+            keep: iis,smtp,mail
+          - key: town-of-salem
+            row: 16
+            title: TOWN OF SALEM (Server 2022)
+            drive_id: 1zD4LH7bWTvrJT3l0pJ906jgcWiDOjCIo
+            size: 9629505769
+            extra_scoring: ''
+            keep: active directory,dns,rdp,ssh
           # Windows images recommended in akshayrohatgi.com "How To Win CyberPatriot"
           - key: my-little-pony
             row: blog
@@ -111,6 +134,7 @@ jobs:
           EXTRA_SCORING_ID: ${{ matrix.extra_scoring }}
           ARCHIVE_PW: ${{ matrix.archive_pw }}
           VM_MINUTES: ${{ matrix.vm_minutes }}
+          KEEP: ${{ matrix.keep }}
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
         run: bash images/run-image.sh

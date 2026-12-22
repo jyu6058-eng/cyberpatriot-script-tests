@@ -198,7 +198,7 @@ if [ -n "${PULL_PATHS:-}" ]; then
 fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
-extra=(); [ -s "$W/scoring.dat" ] && extra=(--scoring-dat "$W/scoring.dat")
+extra=(--keep "${KEEP:-}"); [ -s "$W/scoring.dat" ] && extra+=(--scoring-dat "$W/scoring.dat")
 sudo "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
 rc=${PIPESTATUS[0]}
 umount_win; nbd_down

@@ -141,8 +141,8 @@ function Snap([string]$tag) {
     Get-Process | Where-Object { $_.Name -match '(?i)phocus|aeacus|scor|ccs|minos' } | ForEach-Object { Log "  engine process: $($_.Name) pid $($_.Id)" }
 }
 
-function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes) {
-    $code = "& ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
+function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '') {
+    $code = "$prelude & ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
     $enc  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     $t0 = Get-Date
     Log "running $script $scriptArgs (limit $minutes min)"
@@ -183,6 +183,16 @@ function Save-Services([string]$tag) {
         Format-Table -AutoSize | Out-String -Width 200 | Set-Content "$out\services-$tag.txt"
 }
 
+# A simple stand-in for a student: picks every [!] item in Cleanup's lists and nothing marked [?], and confirms.
+$flaggedOnly = 'function global:Read-Host { param([string]$Prompt) $a = if ($Prompt -match "which\? Numbers") { "flagged" } elseif ($Prompt -match "\[y/N\]") { "y" } else { "" }; Write-Host "$Prompt -> $a"; $a };'
+# Users.ps1 asks before each change; this says yes to everything it proposes from the README list
+$yesToAll    = 'function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> y"; "y" };'
+function Get-KeepArg {
+    $words = if (Test-Path "$base\keep.txt") { @((Get-Content "$base\keep.txt" -Raw) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() }
+    $words = @($words) + 'CPTestRunner' + 'C:\cptest\'   # this test's own service and folder
+    return '-Keep ' + (($words | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',')
+}
+
 $steps = @(
     @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
@@ -193,6 +203,10 @@ $steps = @(
     @{ n = 'reboot';        a = { Log 'rebooting (Harden asks for a reboot)'; $script:rebooting = $true } }
     @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot' } }
     @{ n = 'audit-after';   a = { Run-Script 'audit-after' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-after' } }
+    @{ n = 'cleanup';       a = { Run-Script 'cleanup' 'Cleanup.ps1' "-Apply -ScanMinutes 12 $(Get-KeepArg)" 50 $flaggedOnly } }
+    @{ n = 'snap-cleanup';  a = { Start-Sleep 300; Save-Services 'after-cleanup'; Snap 'after-cleanup' } }
+    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
+    @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
 

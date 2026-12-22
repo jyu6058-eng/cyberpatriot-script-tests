@@ -25,5 +25,6 @@ Those run on real practice-image domain controllers instead (below).
 ## Practice image test (`images/`)
 
 Boots community practice images (VMware) under QEMU/KVM on a Linux runner, runs
-Audit, Users (dry run), Harden, a reboot and Audit again inside each one, and saves the image's
-own scoring report at every stage. `images/only.txt` (or the `only` input) picks the images.
+Audit, Users (dry run), Harden, a reboot, Audit again, Cleanup (picking only its `[!]` items, with the
+README's critical services in `-Keep`) and Users `-Apply` inside each one, and saves the image's own
+scoring report at every stage. `images/only.txt` (or the `only` input) picks the images.

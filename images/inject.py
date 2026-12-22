@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline prep of a mounted Windows volume (run as root on the host).
 
-usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE]
+usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE] [--keep WORDS]
 
 1. Discovery: what the image contains (OS, users, desktops, scoring engine,
    README, installed programs) -> <outdir>/discovery.txt, copies of README and
@@ -14,6 +14,7 @@ usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE]
 import base64, hashlib, html.parser, os, re, shutil, struct, sys, urllib.parse, urllib.request
 
 MNT, OUT, REPO = sys.argv[1], sys.argv[2], sys.argv[3]
+KEEP = sys.argv[sys.argv.index('--keep') + 1] if '--keep' in sys.argv else ''   # the README's critical services, for Cleanup.ps1 -Keep
 SCORING_DAT = sys.argv[sys.argv.index('--scoring-dat') + 1] if '--scoring-dat' in sys.argv else None
 os.makedirs(OUT, exist_ok=True)
 disc = open(os.path.join(OUT, 'discovery.txt'), 'w', encoding='utf-8')
@@ -364,9 +365,10 @@ if userlist:
 # ------------------------------------------------------------------ copy scripts
 dst = os.path.join(MNT, 'cptest')
 os.makedirs(dst, exist_ok=True)
-for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1'):
+for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+open(os.path.join(dst, 'keep.txt'), 'w', encoding='utf-8').write(KEEP)
 with open(os.path.join(dst, 'report-candidates.txt'), 'w', encoding='utf-8-sig') as f:
     f.write('\r\n'.join(winpath(c) for c in cands if re.search(r'(?i)\.(html?|txt|json|xml)$', c)))
 if userlist:
