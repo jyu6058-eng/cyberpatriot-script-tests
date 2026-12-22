@@ -88,6 +88,12 @@ jobs:
           .\tests\dns-block.ps1 6>&1 | Tee-Object -FilePath out\dns-block.txt
           $global:LASTEXITCODE = 0
 
+      - name: Harden.ps1 Defender block, with a pretend Defender that is stopped
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\defender-block.ps1 6>&1 | Tee-Object -FilePath out\defender-block.txt
+          $global:LASTEXITCODE = 0
+
       - name: Audit.ps1 after (-Quick)
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force

@@ -11,7 +11,8 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
    and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
 
 Not covered: the domain-controller paths (the VM cannot be promoted and rebooted). Harden's DNS
-block is extracted and run on a standalone DNS server instead.
+block is extracted and run on a standalone DNS server instead. Its Defender block is also run against a
+pretend Defender whose service is stopped (`tests/defender-block.ps1`).
 
 ## Linux: `scripts/ccp-script.sh`
 
