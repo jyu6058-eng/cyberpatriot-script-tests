@@ -34,6 +34,7 @@
   -Keep         what the README says must stay. A word protects services (rdp, iis, ftp, ssh,
                 sql, print, dhcp, dns, snmp, winrm ...), programs, tasks and shares whose name
                 contains it. A path or file name (with \ or .) also protects files.
+                "anonymous" keeps anonymous FTP login on: some READMEs require it.
   -Only         run only these areas
   -ScanMinutes  stop the file search after this long (default 6)
   -Force        run on Windows 10/11 anyway
@@ -74,10 +75,14 @@ if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = Join-Path $env:PUB
 $backup   = Join-Path $desktop "CP-Cleanup-$stamp"
 $undoFile = Join-Path $backup 'UNDO.txt'
 $script:logFile = $null
-$script:done = 0; $script:failed = 0; $script:found = 0
+$script:done = 0; $script:failed = 0; $script:found = 0; $script:ranThings = $false
 
-# The CyberPatriot scoring client and community engines (aeacus, Magistrate) look like malware to a scanner. Never touch them.
-$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
+# The CyberPatriot scoring client and community engines look like malware to a scanner. Never touch them. Some practice images have
+# their own engine: System Hardening 9 runs C:\Scoring\nssm.exe as the service "Scoring Engine".
+$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
+$engineSvcRx = '(?i)^(CCS ?Client|CSSClient|aeacus|phocus|magistrate|cyberpatriot.*|scoring[ _-]?(engine|client|service|server)?)$'
+# Never offered: the README, forensics questions, scoring files, and what these scripts wrote
+$neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
 $shellRx  = '(?i)(^|\\)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$'
 $badDirRx = '(?i)\\(Temp|PerfLogs)\\|\\Users\\Public\\|\\ProgramData\\[^\\]+\.(exe|com|scr)|\\AppData\\(Local|LocalLow|Roaming)\\[^\\]+\.(exe|com|scr)'
 $scriptRx = '(?i)\.(bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf|scr)("|\s|$)'
@@ -92,13 +97,13 @@ function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 # Does -Keep protect this? Returns the word that matched. Words under 3 letters must match a whole word.
 $script:keepUsed = @{}
 function Get-KeepWord([string[]]$texts, [string[]]$aliases = @()) {
+    $first = $null
     foreach ($word in $Keep) {
-        if ($aliases -contains $word) { $script:keepUsed[$word] = $true; return $word }
         $rx = [regex]::Escape($word)
         if ($word.Length -lt 3) { $rx = "(?<![A-Za-z0-9])$rx(?![A-Za-z0-9])" }
-        foreach ($t in $texts) { if ($t -and $t -match "(?i)$rx") { $script:keepUsed[$word] = $true; return $word } }
+        if ($aliases -contains $word -or @($texts | Where-Object { $_ -and $_ -match "(?i)$rx" }).Count) { $script:keepUsed[$word] = $true; if (-not $first) { $first = $word } }
     }
-    return $null
+    return $first
 }
 function New-Entry([string]$text, [bool]$bad, $data) { return [pscustomobject]@{ Text = $text; Bad = $bad; Data = $data } }
 
@@ -169,6 +174,26 @@ function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMw
     $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
     return ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $who)
 }
+# The programs and scripts named in a command line that exist on disk, without Microsoft's own files
+function Get-CommandFiles([string]$cmd) {
+    foreach ($m in [regex]::Matches([Environment]::ExpandEnvironmentVariables($cmd), '(?i)[A-Z]:\\[^"|<>*?]+?\.(exe|com|scr|dll|bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf)(?![\w.])')) {
+        $f = $m.Value
+        if ($f -match $engineRx -or $neverRx.IsMatch($f) -or -not (Test-Path -LiteralPath $f -PathType Leaf) -or (Test-Signed $f 'Microsoft')) { continue }
+        $f
+    }
+}
+# Shows the first lines of a script that a task or startup entry runs, so you can see what it does before you decide
+function Show-Script([string]$cmd) {
+    foreach ($f in @(Get-CommandFiles $cmd | Where-Object { $_ -match '(?i)\.(bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf)$' } | Select-Object -First 1)) {
+        Say "    inside ${f}:" 'DarkGray'
+        foreach ($l in @(Get-Content -LiteralPath $f -TotalCount 40 -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 8)) { Say "        $(if ($l.Length -gt 160) { $l.Substring(0, 160) + ' ...' } else { $l })" 'DarkGray' }
+    }
+}
+# What a removed task or startup entry was running stays on disk. Collected here and offered after the tasks.
+$script:leftover = New-Object System.Collections.Generic.List[string]
+function Add-Leftover([string]$cmd) {
+    foreach ($f in @(Get-CommandFiles $cmd | Where-Object { $_ -notmatch '(?i)^[A-Z]:\\Program Files' })) { if (-not $script:leftover.Contains($f)) { $script:leftover.Add($f) } }   # a program in Program Files: uninstall it instead
+}
 function Get-UserHiveSids { return @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object { $_.PSChildName }) }
 function ConvertTo-RegPath([string]$p) { return ($p -replace '^Registry::', '' -replace '^HKLM:\\', 'HKEY_LOCAL_MACHINE\') }
 function Get-RegData([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null) }; return $null }
@@ -193,6 +218,14 @@ function Get-Programs {
                            Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
     } }
 }
+function Test-Nsis([string]$exe) {
+    # Many uninstallers (CCleaner, Nmap, TeamViewer) are made with NSIS. Its name is inside the file, and /S makes it silent.
+    try {
+        $fs = [IO.File]::OpenRead($exe)
+        try { $buf = New-Object byte[] ([int][Math]::Min($fs.Length, 2MB)); $got = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Dispose() }
+        return [Text.Encoding]::ASCII.GetString($buf, 0, $got).Contains('Nullsoft')
+    } catch { return $false }
+}
 function Get-UninstallPlan($prog) {
     # Returns program + arguments, and whether it runs without any window
     $guidRx = '(?i)\{[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}\}'
@@ -204,6 +237,7 @@ function Get-UninstallPlan($prog) {
     if (-not $prog.Uninstall) { return $null }
     $c = Split-Command $prog.Uninstall
     if ((Split-Path $c.Exe -Leaf) -match '(?i)^unins\d+\.exe$') { return @{ Exe = $c.Exe; Args = "$($c.Args) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(); Silent = $true } }   # Inno Setup
+    if (Test-Nsis $c.Exe) { return @{ Exe = $c.Exe; Args = "$($c.Args) /S".Trim(); Silent = $true; Window = $c.Args } }
     return @{ Exe = $c.Exe; Args = $c.Args; Silent = $false }
 }
 function Uninstall-Program($prog) {
@@ -215,16 +249,25 @@ function Uninstall-Program($prog) {
     if ($plan.Silent) { [void]$proc.WaitForExit(300000) }
     else { [void](Read-Host "    $($prog.Name) opened its own uninstaller. Click through it, then press Enter here") }
     # Many uninstallers copy themselves and exit at once, so wait for the program's entry to disappear
-    for ($w = 0; $w -lt 30 -and (Test-Path -LiteralPath $prog.Key); $w++) { Start-Sleep -Seconds 1 }
+    for ($w = 0; $w -lt 60 -and (Test-Path -LiteralPath $prog.Key); $w++) { Start-Sleep -Seconds 1 }
+    if ($plan.ContainsKey('Window') -and (Test-Path -LiteralPath $prog.Key)) {
+        $sp.Remove('ArgumentList'); if ($plan.Window) { $sp['ArgumentList'] = $plan.Window }
+        [void](Start-Process @sp)
+        [void](Read-Host "    The silent uninstall of $($prog.Name) did not finish, so its normal uninstaller is open. Click through it, then press Enter here")
+        for ($w = 0; $w -lt 30 -and (Test-Path -LiteralPath $prog.Key); $w++) { Start-Sleep -Seconds 1 }
+    }
 }
-$badWords = 'wireshark|nmap|zenmap|\bcain\b|\babel\b|john the|hashcat|mimikatz|netcat|\bncat|cryptcat|metasploit|burp ?suite|hydra|aircrack|angry ?ip|ophcrack|l0pht|sharphound|bloodhound|rubeus|lazagne|keylog|spyrix|refog|\bspy|teamviewer|anydesk|ammyy|\w*vnc\b|radmin|logmein|splashtop|rustdesk|supremo|utorrent|bittorrent|qbittorrent|bitcomet|frostwire|limewire|tor browser|\bsteam\b|epic games|minecraft|roblox|\bgames?\b|solitaire|\bpong\b|npcap|winpcap|ccleaner|driver ?booster|advanced ?systemcare|wise care|webadvisor|ask toolbar|babylon|conduit|cheat ?engine|shareaza|vuze|deluge|tixati|\bemule|kazaa|ettercap|kismet|netbus|back ?orifice|darkcomet|njrat|nikto|sqlmap|openvas|nessus'
+# README words that mean one of these programs: -Keep smtp also protects MailEnable
+$progWords = [ordered]@{ 'mailenable|hmailserver' = @('smtp', 'imap', 'pop3', 'mail', 'email'); 'mysql|mariadb|postgresql|sql server' = @('sql', 'database'); 'filezilla server|cerberus ftp' = @('ftp')
+                         'openssh|bitvise' = @('ssh', 'sftp'); 'apache http|nginx|xampp|wampserver' = @('web', 'http', 'https') }
+$badWords = 'wireshark|nmap|zenmap|\bcain\b|\babel\b|john the|hashcat|mimikatz|netcat|\bncat|cryptcat|metasploit|burp ?suite|hydra|aircrack|angry ?ip|ophcrack|l0pht|sharphound|bloodhound|rubeus|lazagne|keylog|revealer|\brvlkl|spyrix|refog|\bspy|teamviewer|anydesk|ammyy|\w*vnc\b|radmin|logmein|splashtop|rustdesk|supremo|utorrent|bittorrent|qbittorrent|bitcomet|frostwire|limewire|tor browser|\bsteam\b|epic games|minecraft|roblox|\bgames?\b|solitaire|\bpong\b|npcap|winpcap|ccleaner|driver ?booster|advanced ?systemcare|wise care|webadvisor|ask toolbar|babylon|conduit|cheat ?engine|shareaza|vuze|deluge|tixati|\bemule|kazaa|ettercap|kismet|netbus|back ?orifice|darkcomet|njrat|nikto|sqlmap|openvas|nessus'
 if (Want 'software') {
     Step 'SOFTWARE: installed programs (Microsoft components are left out)'
     $list = @()
     foreach ($prog in Get-Programs) {
         $bad = $prog.Name -match "(?i)$badWords"
         if (-not $bad -and ($prog.Publisher -match '(?i)^(Microsoft|VMware)' -or $prog.Hidden)) { continue }
-        $word = Get-KeepWord @($prog.Name)
+        $word = Get-KeepWord @($prog.Name) @($progWords.Keys | Where-Object { $prog.Name -match "(?i)$_" } | ForEach-Object { $progWords[$_] })
         if ($word) { Say "    keep: $($prog.Name)  (-Keep $word)" 'DarkGray'; continue }
         $list += New-Entry ("{0} {1}  ({2}){3}" -f $prog.Name, $prog.Version, $(if ($prog.Publisher) { $prog.Publisher } else { 'no publisher' }), $(if ($prog.Hidden) { '  HIDDEN from Settings > Apps' })) $bad $prog
     }
@@ -291,15 +334,13 @@ function Remove-PickedFiles($picked) {
 }
 if (Want 'files') {
     Step "FILES: searching (stops after $ScanMinutes minutes)"
-    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
+    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog|rvlkl|revealer ?keylogger)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^john(the)?(ripper)?[-_ .]?(\d|v\d|the|jumbo|bleeding|ripper)[^\\]*\.(exe|zip|7z|rar|gz)$|^(nmap|zenmap|wireshark|npcap|winpcap|aircrack|ophcrack|nikto|sqlmap|metasploit|burpsuite|angryip|ipscan)[-_ .]?(win|setup|community|ng|framework|v?\d)[^\\]*\.(exe|msi|zip|7z|rar|gz)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
     $credRx  = [regex]'(?i)^(ntds\.dit|ntds\.jfm|sam|system|security)(\.(save|bak|hiv|hive|old|dmp))?$|\.hiv$|^lsass.*\.dmp$|\.kirbi$|\.ccache$'
     $mediaRx = [regex]'(?i)\.(mp3|mp4|wav|flac|m4a|aac|ogg|wma|avi|mkv|mov|wmv|flv|webm|m4v|mpg|mpeg)$'
-    $otherRx = [regex]'(?i)\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|pass.*\.(txt|csv|xlsx?|docx?)$|cred.*\.(txt|csv|xlsx?)$|secret.*\.(txt|csv|docx?)$|credit.?card'
+    $otherRx = [regex]'(?i)\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|(?<!openpgp-)pass.*\.(txt|csv|xlsx?|docx?)$|(?<!v)cred.*\.(txt|csv|xlsx?)$|secret.*\.(txt|csv|docx?)$|credit.?card'
     $progRx  = [regex]'(?i)^C:\\Program Files( \(x86\))?\\'
-    $quietRx = [regex]'(?i)^C:\\(Program Files|Program Files \(x86\)|ProgramData)\\|\\AppData\\Local\\(Microsoft|Packages|Temp)\\|\\WindowsApps\\'   # programs keep their own files here
+    $quietRx = [regex]'(?i)^C:\\(Program Files|Program Files \(x86\)|ProgramData)\\|\\AppData\\(Local|LocalLow|Roaming)\\(Microsoft|Packages|Temp|Programs|Google|Mozilla|Thunderbird|Opera Software|BraveSoftware|discord|Code|npm|pip)\\|\\WindowsApps\\'   # programs keep their own files here
     $songRx  = [regex]'(?i)\.(mp3|mp4|avi|mkv|mov|flac|m4a|wmv)$'
-    # Never offered: the README, forensics questions, scoring files, and what these scripts wrote
-    $neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
     $skipDirRx = [regex]'(?i)\\SysinternalsSuite$|\\WinSxS$|^C:\\Windows$|\\docker\\windowsfilter$'   # the last one holds copies of Windows itself
     $roots = @('C:\Users') + @("$env:windir\Temp", 'C:\PerfLogs') + @(Get-ChildItem C:\ -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'Windows', 'Users', 'PerfLogs', '$Recycle.Bin', 'System Volume Information', 'Recovery', 'Boot', 'Documents and Settings', '$WinREAgent', 'Config.Msi', 'MSOCache', 'Windows.old', '$Windows.~BT', '$Windows.~WS', '$SysReset' } | ForEach-Object { $_.FullName })
     $tools = @(); $media = @(); $other = @(); $inPrograms = @()
@@ -327,7 +368,8 @@ if (Want 'files') {
                 $size = (New-Object IO.FileInfo $f).Length
                 if ($name -match '^(?i)(sam|system|security)$' -and $size -lt 16KB) { continue }   # a registry hive is never this small
                 switch ($kind) {
-                    'tool'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = $true; Note = '' } }
+                    'tool'  { $ms = $name -match '^(?i)(procdump|psexec)(64)?\.exe$' -and (Test-Signed $f 'Microsoft')   # real Sysinternals tools: some READMEs allow them
+                              $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $ms); Note = $(if ($ms) { '   (genuine Microsoft Sysinternals tool: does the README allow it?)' } else { '' }) } }
                     'cred'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet); Note = "   (copied database, registry hive or login ticket)$note" } }
                     'media' { $media += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet -and $name -notmatch '(?i)\.(wav|ogg)$'); Note = $note } }   # programs ship .wav and .ogg sounds
                     'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = $false; Note = '' } }
@@ -346,7 +388,10 @@ if (Want 'files') {
         foreach ($f in Get-ChildItem $w -Recurse -File -Include *.php, *.asp, *.aspx, *.ashx, *.jsp -Force -ErrorAction SilentlyContinue) {
             $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
             if ($txt -match 'phpinfo\s*\(') { $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $true; Note = '   (phpinfo page)' } }
-            elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $false; Note = '   (possible web shell: read it first)' } }
+            elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|ProcessStartInfo|WScript\.Shell)') {
+                $web = $txt -match '(?i)\bRequest\s*[.(\[]|\$_(GET|POST|REQUEST|COOKIE)\b|runat\s*=\s*.?server'   # runs programs AND takes input from the visitor
+                $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $web; Note = $(if ($web) { '   (web shell: a visitor can run commands)' } else { '   (possible web shell: read it first)' }) }
+            }
         }
     }
     Say ''; Say '  Hacking tools, copied databases, web shells'
@@ -374,15 +419,15 @@ if (Want 'startup') {
             $word = Get-KeepWord @($name, $data)
             if ($word) { Say "    keep: $name = $data  (-Keep $word)" 'DarkGray'; continue }
             $exe = (Split-Command $data).Exe
-            $bad = $exe -match $shellRx -or $data -match $badDirRx -or $data -match $scriptRx
+            $bad = $exe -match $shellRx -or $data -match $badDirRx -or $data -match $scriptRx -or "$name $exe" -match "(?i)$badWords" -or ($exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft'))
             if (-not $bad -and (Test-Signed $exe 'Microsoft|VMware')) { Say "    normal: $name = $data" 'DarkGray'; continue }
-            $list += New-Entry "$(ConvertTo-RegPath $key)  $name = $data" $bad @{ Kind = 'reg'; Key = $key; Name = $name }
+            $list += New-Entry "$(ConvertTo-RegPath $key)  $name = $data" $bad @{ Kind = 'reg'; Key = $key; Name = $name; Cmd = $data }
         }
     }
     $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
     $shellNow = [string](Get-RegData $wl 'Shell'); $initNow = [string](Get-RegData $wl 'Userinit')
-    if ($shellNow -and $shellNow -notmatch '^(?i)\s*explorer\.exe\s*$') { $list += New-Entry "Winlogon Shell = $shellNow   (will be set back to explorer.exe)" $true @{ Kind = 'winlogon'; Name = 'Shell'; Default = 'explorer.exe'; Old = $shellNow } }
-    if ($initNow -and $initNow -notmatch '^(?i)\s*C:\\Windows\\system32\\userinit\.exe\s*,?\s*$') { $list += New-Entry "Winlogon Userinit = $initNow   (will be set back to the default)" $true @{ Kind = 'winlogon'; Name = 'Userinit'; Default = 'C:\Windows\system32\userinit.exe,'; Old = $initNow } }
+    if ($shellNow -and $shellNow -notmatch '^(?i)\s*explorer\.exe\s*$') { $list += New-Entry "Winlogon Shell = $shellNow   (will be set back to explorer.exe)" $true @{ Kind = 'winlogon'; Name = 'Shell'; Default = 'explorer.exe'; Old = $shellNow; Cmd = $shellNow } }
+    if ($initNow -and $initNow -notmatch '^(?i)\s*C:\\Windows\\system32\\userinit\.exe\s*,?\s*$') { $list += New-Entry "Winlogon Userinit = $initNow   (will be set back to the default)" $true @{ Kind = 'winlogon'; Name = 'Userinit'; Default = 'C:\Windows\system32\userinit.exe,'; Old = $initNow; Cmd = $initNow } }
     $wsh = New-Object -ComObject WScript.Shell
     $dirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") + @(Get-ChildItem C:\Users -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" })
     foreach ($dir in $dirs) {
@@ -392,15 +437,16 @@ if (Want 'startup') {
             if ($target -match $engineRx) { continue }
             $word = Get-KeepWord @($f.Name, $target)
             if ($word) { Say "    keep: $($f.FullName)  (-Keep $word)" 'DarkGray'; continue }
-            $odd = $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe '.')
-            $bad = $odd -or $exe -match $shellRx -or $target -match $badDirRx -or $target -match $scriptRx
-            $list += New-Entry "$($f.FullName) -> $target" $bad @{ Kind = 'file'; Path = $f.FullName }
+            $odd = $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft')   # Beyond Journey's End: a keylogger in System32, signed by its own maker
+            $bad = $odd -or $exe -match $shellRx -or $target -match $badDirRx -or $target -match $scriptRx -or "$($f.Name) $exe" -match "(?i)$badWords"
+            $list += New-Entry "$($f.FullName) -> $target" $bad @{ Kind = 'file'; Path = $f.FullName; Cmd = $target }
         }
     }
     $r = 0
+    foreach ($it in $list) { if ($it.Bad) { Show-Script $it.Data.Cmd } }
     foreach ($it in @(Pick $list 'Remove')) {
-        $e = $it.Data
-        if ($e.Kind -eq 'file') { Remove-PickedFiles (New-Entry $it.Text $it.Bad $e.Path); continue }
+        $e = $it.Data; $before = $script:done
+        if ($e.Kind -eq 'file') { Remove-PickedFiles (New-Entry $it.Text $it.Bad $e.Path); if ($script:done -gt $before) { Add-Leftover $e.Cmd }; continue }
         $key = if ($e.Kind -eq 'winlogon') { $wl } else { $e.Key }
         $regKey = ConvertTo-RegPath $key; $r++
         $regFile = Join-Path $backup ("startup-$r.reg")
@@ -412,6 +458,7 @@ if (Want 'startup') {
             # reg.exe, because PowerShell treats * and [ ] in a value name as wildcards
             Do-It "removed startup entry $($e.Name)" { if ($e.Name) { reg.exe delete $regKey /v $e.Name /f } else { reg.exe delete $regKey /ve /f } } { $null -eq (Get-RegData $key $e.Name) } "reg.exe import $(Q $regFile)"
         }
+        if ($script:done -gt $before) { Add-Leftover $e.Cmd }
     }
 }
 
@@ -441,24 +488,31 @@ if (Want 'tasks') {
         $word = Get-KeepWord @($t.TaskName)
         if ($word) { Say "    keep: $($t.TaskPath)$($t.TaskName)  (-Keep $word)" 'DarkGray'; continue }
         if (-not $why -and $acts.Count -and @($acts | Where-Object { -not (Test-Signed ([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('"'))) }).Count -eq 0) { $normal++; continue }
-        $list += New-Entry "$($t.TaskPath)$($t.TaskName)  [$($t.State)] -> $line$(if ($why) { "   ($why)" })" ([bool]$why) $t
+        $list += New-Entry "$($t.TaskPath)$($t.TaskName)  [$($t.State)] -> $line$(if ($why) { "   ($why)" })" ([bool]$why) @{ Task = $t; Cmd = $line }
     }
+    foreach ($it in $list) { if ($it.Bad) { Show-Script $it.Data.Cmd } }
     if ($normal) { Say "    $normal signed task(s) from Microsoft, Google, Mozilla or VMware not listed" 'DarkGray' }
     $x = 0
     foreach ($it in @(Pick $list 'Delete')) {
-        $t = $it.Data; $x++
+        $t = $it.Data.Task; $x++; $before = $script:done
         $tn = $t.TaskName; $tp = $t.TaskPath
         $xml = Join-Path $backup "task-$x.xml"
         try { Export-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Set-Content -LiteralPath $xml -Encoding Unicode } catch { Say "    SKIPPED ${tp}${tn}: could not back it up - $($_.Exception.Message)" 'Red'; $script:failed++; continue }
         Do-It "deleted task $tp$tn" { Stop-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $tn -TaskPath $tp -Confirm:$false -ErrorAction Stop } `
               { -not (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $tn -and $_.TaskPath -eq $tp }) } "Register-ScheduledTask -TaskName $(Q $tn) -TaskPath $(Q $tp) -Xml (Get-Content -LiteralPath $(Q $xml) -Raw) -Force"
+        if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
     }
+}
+if ($script:leftover.Count) {
+    Step 'LEFTOVERS: the programs those startup entries and tasks were running'
+    Remove-PickedFiles (Pick @($script:leftover | Where-Object { (Test-Path -LiteralPath $_) -and -not (Get-KeepWord @($_)) } | ForEach-Object { New-Entry ("{0,9:N0} KB  {1}" -f ((New-Object IO.FileInfo $_).Length / 1KB), $_) $true $_ }) 'Remove')
 }
 
 # ---------------------------------------------------------------- services
 # Never offered, whatever the README says: Windows, updates, scoring or Active Directory stop working without them
 $neverStop = @('EventLog', 'MpsSvc', 'BFE', 'WinDefend', 'WdNisSvc', 'MDCoreSvc', 'Sense', 'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'SamSs', 'Dnscache', 'LanmanWorkstation', 'LanmanServer', 'W32Time', 'wuauserv', 'BITS', 'CryptSvc', 'Winmgmt', 'Schedule', 'PlugPlay', 'ProfSvc', 'gpsvc', 'nsi', 'Dhcp')
 if ($isDC) { $neverStop += 'NTDS', 'ADWS', 'Kdc', 'Netlogon', 'DFSR', 'DFS', 'IsmServ', 'DNS', 'NtFrs' }
+$coreWords = @{ 'DNS' = @('dns'); 'NTDS' = @('ad', 'ad ds', 'adds', 'active directory', 'ldap', 'domain controller'); 'Kdc' = @('kerberos'); 'LanmanServer' = @('smb', 'file share', 'file shares', 'file sharing'); 'W32Time' = @('ntp') }
 # Name = label, -Keep words, $true = risky enough to list even when it is stopped
 $catalog = [ordered]@{
     'TlntSvr' = @('Telnet server', @('telnet'), $true); 'RemoteRegistry' = @('Remote Registry', @('remoteregistry'), $true); 'SNMP' = @('SNMP', @('snmp'), $true); 'simptcp' = @('Simple TCP/IP', @('simptcp'), $true)
@@ -496,7 +550,11 @@ if (Want 'services') {
     $list = @(); $idle = @()
     $inRdp = "$env:SESSIONNAME" -like 'RDP-*'
     foreach ($svc in @(Get-CimInstance Win32_Service)) {
-        if ($svc.PathName -match $engineRx -or $neverStop -contains $svc.Name) { continue }
+        if ($neverStop -contains $svc.Name) {
+            if ($coreWords.ContainsKey($svc.Name)) { $word = Get-KeepWord @() $coreWords[$svc.Name]; if ($word) { Say "    keep: $($svc.Name)  (never offered, with or without -Keep $word)" 'DarkGray' } }
+            continue
+        }
+        if ($svc.PathName -match $engineRx -or $svc.Name -match $engineSvcRx -or $svc.DisplayName -match $engineSvcRx) { Say "    leave alone: $($svc.Name) looks like the SCORING ENGINE ($($svc.PathName))" 'DarkGray'; continue }
         if ($svc.StartMode -eq 'Disabled' -and $svc.State -eq 'Stopped') { continue }
         $entry = $null
         foreach ($cn in $catalog.Keys) { if ($cn -eq $svc.Name) { $entry = $catalog[$cn] } }
@@ -514,7 +572,7 @@ if (Want 'services') {
     }
     if ($idle.Count) { Say "    not running and not automatic, so not listed: $($idle -join ', ')" 'DarkGray' }
     foreach ($it in @(Pick $list 'Stop and disable')) {
-        $sn = $it.Data.Name
+        $sn = $it.Data.Name; $before = $script:done
         $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$sn"
         $was = switch ($it.Data.StartMode) { 'Auto' { 'Automatic' } 'Manual' { 'Manual' } default { 'Disabled' } }
         $undo = "Set-Service -Name $(Q $sn) -StartupType $was"
@@ -525,6 +583,7 @@ if (Want 'services') {
             try { Set-Service -Name $sn -StartupType Disabled -ErrorAction Stop }
             catch { Set-ItemProperty -LiteralPath $sk -Name Start -Value 4 -ErrorAction Stop }   # a planted permission can lock the service itself
         } { (Get-RegData $sk 'Start') -eq 4 -and (Get-Service -Name $sn).Status -eq 'Stopped' } $undo
+        if ($it.Bad -and $script:done -gt $before) { $script:ranThings = $true }
     }
 }
 
@@ -588,7 +647,8 @@ if (Want 'ftp') {
         foreach ($site in @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue)) {
             if (-not @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'ftp' }).Count) { continue }
             $sp = "IIS:\Sites\$($site.Name)"
-            if (Get-IisValue $sp $auth) { $list += New-Entry "$($site.Name): anonymous login is ON   (will be turned off)" $true @{ Fix = 'anon'; Site = $site.Name } }
+            if ((Get-IisValue $sp $auth) -and (Get-KeepWord @() @('anonymous', 'anonymous ftp', 'ftp anonymous'))) { Say "    keep: $($site.Name) anonymous login  (-Keep anonymous)" 'DarkGray' }
+            elseif (Get-IisValue $sp $auth) { $list += New-Entry "$($site.Name): anonymous login is ON   (will be turned off)" $true @{ Fix = 'anon'; Site = $site.Name } }
             foreach ($rule in Get-FtpWriteRules $site.Name) { $list += New-Entry "$($site.Name): '$($rule.users)' may WRITE   (will become read-only)" $true @{ Fix = 'write'; Site = $site.Name; User = "$($rule.users)"; Old = "$($rule.permissions)" } }
             if ("$(Get-IisValue $sp $ssl)" -notin 'SslRequire', '1') {
                 if (Get-IisValue $sp 'ftpServer.security.ssl.serverCertHash') { $list += New-Entry "$($site.Name): encryption is optional   (will be required; old FTP clients stop working)" $false @{ Fix = 'ssl'; Site = $site.Name } }
@@ -622,6 +682,7 @@ if ($Apply) {
     Say "  $script:done change(s) made, $script:failed failed." 'Cyan'
     Say "  Log, backups and UNDO.txt: $backup" 'Cyan'
     if ($script:moved) { Say "  $script:moved file(s) were moved to $backup\files, not deleted. When the score looks right, delete that folder." 'Yellow' }
+    if ($script:ranThings) { Say '  You removed a task or service that ran by itself. It may have switched settings back (firewall, Defender), so run Harden.ps1 once more.' 'Yellow' }
     Say '  Check the score report now. If points went DOWN, open UNDO.txt and undo the last changes.' 'Cyan'
 } else {
     Say "  Preview only: $script:found item(s) listed, nothing changed. Run again with -Apply to choose what to fix." 'Cyan'

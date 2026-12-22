@@ -343,21 +343,28 @@ if readme_text:
     lines = readme_text.splitlines()
     start = next((i for i, l in enumerate(lines) if re.search(r'(?i)authorized\s+admin', l)), None)
     if start is not None:
-        block, seen_users, n_users = [], False, 0
+        block, seen_users, n_users, dense, last_blank = [], False, 0, False, True
         for l in lines[start:]:
             t = l.strip()
             if re.search(r'(?i)authorized\s+users?\b', t) and not re.search(r'(?i)admin', t):
-                seen_users = True
+                seen_users, last_blank = True, True
                 block.append(l)
                 continue
+            if re.match(r'(?i)(critical\s+services?|competition\s+(guidelines?|scenario|info)|forensics?\s+questions?)\s*:?$', t):
+                break              # the next part of the README
             if seen_users:
                 if not t:
-                    if n_users:
-                        break      # first blank line after the users list ends it
-                    continue
+                    if dense:
+                        break      # names on consecutive lines: the first blank line ends the list
+                    last_blank = True
+                    continue       # a blank line between all names (System Hardening 9): goes on to the next heading
+                dense = dense or not last_blank
+                last_blank = False
                 n_users += 1
             block.append(l)
         userlist = '\n'.join(block).strip()
+if os.environ.get('USER_LIST', '').strip():
+    userlist = os.environ['USER_LIST'].strip()      # typed from the README by hand, as a student does when its format is unusual
 say(f'\nREADME found: {"yes" if readme_text else "no"};  user list block: {len(userlist.splitlines())} lines')
 if userlist:
     say(userlist)
@@ -377,6 +384,7 @@ if readme_text:
     open(os.path.join(dst, 'readme.txt'), 'w', encoding='utf-8-sig').write(readme_text.replace('\n', '\r\n'))
 m = re.search(r'(?im)^\s*([^\s(][^(\n]*?)\s*\(you\)', readme_text or '')
 main_user = m.group(1).strip() if m else (default_user if sw else '')
+main_user = re.sub(r'\s*:.*$', '', main_user)   # "frodo:Pa$$w0rd10 (YOU)"
 say(f'Main user (logged-in account in a real round): {main_user or "unknown"}')
 if main_user:
     open(os.path.join(dst, 'mainuser.txt'), 'w', encoding='utf-8').write(main_user)

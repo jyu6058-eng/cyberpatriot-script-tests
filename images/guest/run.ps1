@@ -83,6 +83,16 @@ function Restore-StaticIP {
         return
     }
     Log "network: image had no static IPv4 address; keeping DHCP on $($cur.Name)"
+    # DHCP address but hand-set DNS servers (a domain controller that points at itself): copy those too, or gpupdate cannot find the domain
+    $set = @(([string](Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($cur.InterfaceGuid)" -ErrorAction SilentlyContinue).NameServer) -split '[, ]+' | Where-Object { $_ })
+    if ($set.Count) { Log "network: DNS already set to $($set -join ',')"; return }
+    $dns = @()
+    foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' -ErrorAction SilentlyContinue) {
+        $d = @(([string]$k.GetValue('NameServer')) -split '[, ]+' | Where-Object { $_ }); if ($d.Count -and -not $dns.Count) { $dns = $d }
+    }
+    $from = 'copied from the image'
+    if (-not $dns.Count -and $os.ProductType -eq 2) { $dns = @('127.0.0.1'); $from = 'domain controller default' }
+    if ($dns.Count) { try { Set-DnsClientServerAddress -InterfaceIndex $cur.ifIndex -ServerAddresses $dns -ErrorAction Stop; Log "network: DNS set to $($dns -join ',') ($from)" } catch { Log "network: could not set DNS ($($_.Exception.Message))" } }
 }
 
 function Save-ScmErrors([string]$tag) {
@@ -113,6 +123,7 @@ function Wait-Ready {
 function Get-ScoreCandidates {
     $c = New-Object System.Collections.Generic.List[string]
     if (Test-Path "$base\report-candidates.txt") { Get-Content "$base\report-candidates.txt" | Where-Object { $_ } | ForEach-Object { $c.Add($_) } }
+    if (Test-Path 'C:\Scoring') { Get-ChildItem 'C:\Scoring' -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(html?|json)$' } | ForEach-Object { if (-not $c.Contains($_.FullName)) { $c.Add($_.FullName) } } }   # System Hardening 9
     $roots = @('C:\aeacus', 'C:\CyberPatriot', 'C:\Users\Public\Desktop') + @(Get-ChildItem 'C:\Users\*\Desktop' -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
     foreach ($r in $roots) {
         Get-ChildItem -LiteralPath $r -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue |
@@ -205,6 +216,9 @@ $steps = @(
     @{ n = 'audit-after';   a = { Run-Script 'audit-after' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-after' } }
     @{ n = 'cleanup';       a = { Run-Script 'cleanup' 'Cleanup.ps1' "-Apply -ScanMinutes 12 $(Get-KeepArg)" 50 $flaggedOnly } }
     @{ n = 'snap-cleanup';  a = { Start-Sleep 300; Save-Services 'after-cleanup'; Snap 'after-cleanup' } }
+    # A second Harden, because a planted task that ran until Cleanup may have switched settings back
+    @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "-SkipFeatures$(if ((Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue) -match '(?i)minimum password length to exactly (\d+)') { " -MinPasswordLength $($Matches[1])" })" 30 } }
+    @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2' } }
     @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }

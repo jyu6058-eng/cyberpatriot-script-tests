@@ -55,7 +55,7 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           .\tests\snapshot.ps1 -Out out\snap-pre-dry.txt
-          & .\scripts\Harden.ps1 -DryRun 6>&1 | Tee-Object -FilePath out\harden-dryrun.txt | Out-Null
+          & .\scripts\Harden.ps1 -DryRun -MinPasswordLength 10 6>&1 | Tee-Object -FilePath out\harden-dryrun.txt | Out-Null
           .\tests\snapshot.ps1 -Out out\snap-post-dry.txt
           "dry-run lines: $(@(Get-Content out\harden-dryrun.txt | Where-Object { $_ -match 'would' }).Count)"
           $global:LASTEXITCODE = 0
@@ -69,6 +69,7 @@ jobs:
           "Authorized Administrators and Users`r`n`r`n    (the names listed here are logon names - Ian)`r`n`r`nAuthorized Administrators:`r`n$env:USERNAME (you)`r`n`tpassword: not-a-real-password`r`nmlee`r`n`tpassword: also-not-real`r`n`t(I had to change it again - Ian)`r`nAuthorized Users:`r`nakim`r`nbwong`r`ncarol (Hey, that is not your real name?`r`nAlso, didn't you already get an image? - Ian)`r`nstanley.stevenson" | Set-Content tests\users.txt
           .\tests\snapshot.ps1 -Out out\snap-pre-users.txt
           .\tests\run-users.ps1 6>&1 | Tee-Object -FilePath out\users-dryrun.txt
+          .\tests\run-users.ps1 -Roles 6>&1 | Tee-Object -FilePath out\users-roles.txt
           .\tests\snapshot.ps1 -Out out\snap-post-users.txt
           .\tests\run-users.ps1 -Apply 6>&1 | Tee-Object -FilePath out\users-apply.txt
           $global:LASTEXITCODE = 0

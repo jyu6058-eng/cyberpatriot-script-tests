@@ -56,7 +56,7 @@ if run:
 else:
     print('**Guest runner produced no log** (boot failed or hook did not run). See shots/ and host.log.\n')
 
-for tag in ('shipped', 'boot', 'after-audit', 'after-harden', 'after-reboot', 'after-cleanup', 'after-users', 'final'):
+for tag in ('shipped', 'boot', 'after-audit', 'after-harden', 'after-reboot', 'after-cleanup', 'after-harden2', 'after-users', 'final'):
     files = sorted(glob.glob(os.path.join(OUT, 'guest', f'score-{tag}', '*.htm*'))) or \
             sorted(glob.glob(os.path.join(OUT, f'score-{tag}', '*.htm*')))
     for f in files[:1]:

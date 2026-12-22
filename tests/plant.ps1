@@ -443,6 +443,46 @@ Plant 'cleanup-files' {
     1..30 | ForEach-Object { Set-Content "C:\Users\Public\Videos\clip$_.mp4" "clip $_" }   # more than 25: Cleanup lists the folder once
 }
 
+# ---------- what the practice images taught us (run of 2026-12-22)
+function New-Exe([string]$path, [string]$body, [string]$class = 'Dummy') {   # a small UNSIGNED program
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    Add-Type -TypeDefinition "using System; public class $class { public static int Main(string[] a) { $body } }" -OutputAssembly $path -OutputType ConsoleApplication
+}
+Plant 'engine-custom' {
+    # System Hardening 9: the scoring engine is a service called "Scoring Engine" in C:\Scoring. Cleanup.ps1 used to offer it as suspicious.
+    New-Exe 'C:\Scoring\nssm.exe' 'return 0;' 'Nssm'
+    Set-Content 'C:\Scoring\points_lose.mp3' 'the engine plays this'
+    sc.exe create 'Scoring Engine' binPath= 'C:\Scoring\nssm.exe' start= demand | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc create exit $LASTEXITCODE" }
+}
+Plant 'cleanup-nsis' {
+    # An uninstaller made with NSIS (CCleaner, Nmap, TeamViewer): it only works without clicking when it gets /S
+    $u = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CPFake3'
+    New-Exe 'C:\Program Files\CP Fake CCleaner\uninst.exe' ('if (Array.IndexOf(a, "/S") < 0) return 1; Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64).DeleteSubKeyTree(@"' + $u + '"); return 0;') 'NullsoftInst'
+    SetReg "HKLM:\$u" 'DisplayName' 'CP Fake CCleaner' 'String'
+    SetReg "HKLM:\$u" 'UninstallString' '"C:\Program Files\CP Fake CCleaner\uninst.exe"' 'String'
+}
+Plant 'cleanup-leftover' {
+    # Town of Salem: a task that runs a hidden script every 10 minutes. Deleting the task leaves the script behind.
+    New-Item -ItemType Directory -Force 'C:\ProgramData\cpsvc' | Out-Null
+    Set-Content 'C:\ProgramData\cpsvc\run.bat' 'rem cp-leftover-marker'
+    Register-ScheduledTask -TaskName 'CPLeftover' -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c "C:\ProgramData\cpsvc\run.bat"') -Trigger (New-ScheduledTaskTrigger -Daily -At 5am) | Out-Null
+}
+Plant 'cleanup-keylogger' {
+    # Beyond Journey's End: a keylogger in System32, started by a shortcut in the Startup folder
+    New-Exe "$sys32\rvlkl.exe" 'return 0;' 'Rvlkl'
+    $l = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk"); $l.TargetPath = "$sys32\rvlkl.exe"; $l.Arguments = '-s'; $l.Save()
+}
+Plant 'cleanup-toolzip' { New-Item -ItemType Directory -Force C:\Users\Public\Downloads | Out-Null; Set-Content 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip' 'not really' }
+Plant 'user-blankpw' {
+    # System Hardening 9: a BLANK password. Once a minimum length is set, Windows refuses to change this account's flags.
+    New-LocalUser -Name blankpw -NoPassword | Out-Null
+    net user blankpw /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" }
+    Set-LocalUser -Name blankpw -PasswordNeverExpires $true
+    if ((Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) { throw 'flag did not stick' }
+}
+Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
+
 $planted | ConvertTo-Json | Set-Content out\planted.json
 $ok = @($planted.Values | Where-Object { $_ }).Count
 Write-Host "`nPlanted $ok of $($planted.Count)" -ForegroundColor Cyan

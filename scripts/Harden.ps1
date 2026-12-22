@@ -33,6 +33,7 @@
     -KeepServices   do not disable Remote Registry, SSDP, UPnP, Simple TCP/IP or the DC Print Spooler
     -ExploitProtection  also turn on system DEP (OptOut), CFG, SEHOP and ASLR.
                     Test first: very old README apps can crash with these on.
+    -MinPasswordLength 10   when the README gives an exact number (default 14)
     -Force          run on a Windows 10/11 workstation anyway (not what it is tuned for)
 
   Do the Forensics Questions first. Snapshot the VM first when practicing.
@@ -45,6 +46,7 @@ param(
     [switch]$SkipUserFlags,
     [switch]$KeepServices,
     [switch]$ExploitProtection,
+    [ValidateRange(8, 14)][int]$MinPasswordLength = 14,
     [switch]$Force
 )
 
@@ -60,7 +62,7 @@ if ($productType -eq 1 -and -not $Force) {
     Write-Host 'Use the general Windows version for Windows 10/11, or add -Force to run this one anyway.' -ForegroundColor Red
     exit 1
 }
-$engineRx    = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # scoring engines: never touch
+$engineRx    = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # scoring engines: never touch
 $meSid       = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $meName      = $env:USERNAME
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
@@ -207,13 +209,35 @@ if ($missingTools.Count) {
 }
 
 # ------------------------------------------------------------------ 1. account policy + user rights
+# Windows refuses to change the flags of an account with a BLANK password once a minimum password length is set (System
+# Hardening 9: 20 of 25 users failed). So local users are done first, and tried again near the end.
+function Set-LocalUserFlags([switch]$Last) {
+    foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
+        if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
+        if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
+            $what = "user $($u.Name): password expires, user may change password"
+            if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
+            else {
+                try { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
+                catch { if ($Last) { Say "  FAILED: $what - $("$($_.Exception.Message)".Trim())" 'Red'; $script:blankPw += $u.Name } }
+            }
+        }
+        if ($Last -and -not $u.PasswordRequired) {
+            $n = $u.Name
+            Run "user ${n}: password required" { net user "$n" /passwordreq:yes 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { $script:blankPw += $n; throw "net user exit $LASTEXITCODE" } }
+        }
+    }
+}
+$script:blankPw = @()
+if (-not $isDC -and -not $SkipUserFlags -and -not $DryRun) { Step 'Local users: password expires'; Set-LocalUserFlags }
+
 Step 'Account policy (password + lockout) and dangerous user rights'
 if ($isDC) {
     # The domain's password/lockout/Kerberos policy comes from the Default Domain Policy GPO: its GptTmpl.inf in SYSVOL.
     # Edit that file, then raise the GPO version in BOTH GPT.INI and the AD object, or the change is never applied.
     $ddp = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
     $want = [ordered]@{
-        'System Access'   = [ordered]@{ MinimumPasswordAge = 1; MaximumPasswordAge = 60; MinimumPasswordLength = 14; PasswordComplexity = 1; PasswordHistorySize = 24; ClearTextPassword = 0; LockoutBadCount = 10; ResetLockoutCount = 30; LockoutDuration = 30 }
+        'System Access'   = [ordered]@{ MinimumPasswordAge = 1; MaximumPasswordAge = 60; MinimumPasswordLength = $MinPasswordLength; PasswordComplexity = 1; PasswordHistorySize = 24; ClearTextPassword = 0; LockoutBadCount = 10; ResetLockoutCount = 30; LockoutDuration = 30 }
         'Kerberos Policy' = [ordered]@{ MaxTicketAge = 10; MaxRenewAge = 7; MaxServiceAge = 600; MaxClockSkew = 5; TicketValidateClient = 1 }
     }
     try {
@@ -278,7 +302,7 @@ Revision=1
 [System Access]
 MinimumPasswordAge = 1
 MaximumPasswordAge = 60
-MinimumPasswordLength = 14
+MinimumPasswordLength = $MinPasswordLength
 PasswordComplexity = 1
 PasswordHistorySize = 24
 ClearTextPassword = 0
@@ -309,7 +333,7 @@ SeDenyRemoteInteractiveLogonRight = *S-1-5-32-546
 SeDenyBatchLogonRight = *S-1-5-32-546
 SeDenyServiceLogonRight = *S-1-5-32-546
 "@
-    Say '  Password: min age 1, max age 60, length 14, history 24, complexity on, reversible off'
+    Say "  Password: min age 1, max age 60, length $MinPasswordLength, history 24, complexity on, reversible off   (README gives another length? -MinPasswordLength)"
     Say '  Lockout:  10 attempts, 30 min duration, 30 min reset   (below 5 has been scored as a PENALTY)'
     Say '  Rights:   Act as OS / Credential Manager / Create token / Delegation = nobody; Debug, Take ownership, Load driver = Administrators; Guests denied logon'
     if (-not $DryRun) {
@@ -564,7 +588,11 @@ foreach ($fs in 'BFE','MpsSvc') {
         Run "$fs -> Automatic and started (the firewall needs it; was $($svc.StartType)/$($svc.Status))" { Set-Service $fs -StartupType Automatic -ErrorAction Stop; Start-Service $fs -ErrorAction Stop }
     }
 }
-Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 }
+Run 'enable Domain/Private/Public profiles' {
+    Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
+    $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { "$($_.Enabled)" -ne 'True' })
+    if ($off.Count) { throw "still off: $($off.Name -join ', ')" }
+}
 foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
     $k = Get-Item -LiteralPath "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" -ErrorAction SilentlyContinue
     if ($k -and $null -ne $k.GetValue('EnableFirewall', $null)) { Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'EnableFirewall' 1 }
@@ -895,14 +923,8 @@ if (-not $isDC) {
         else { Say "  Built-in Administrator '$($admin.Name)' is enabled. Disable it yourself if the README allows: Disable-LocalUser -Name '$($admin.Name)'" 'Yellow' }
     }
     if (-not $SkipUserFlags) {
-        foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
-            if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
-                Run "user $($u.Name): password expires, user may change password" { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop }
-            }
-            if (-not $u.PasswordRequired) {
-                Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
-            }
-        }
+        Set-LocalUserFlags -Last
+        if ($script:blankPw.Count) { Say "  These users probably have a BLANK password: $(($script:blankPw | Sort-Object -Unique) -join ', '). Give them strong ones (Users.ps1 -Apply -ResetPasswords), then run Harden.ps1 again." 'Yellow' }
         Say '  Note: if your own password is now past the 60-day max age, Windows will ask you to change it at next sign-in.' 'DarkGray'
     }
 } else {
@@ -1135,8 +1157,20 @@ if (-not $DryRun) {
         # Check the domain password policy really took effect. If not, say why (gpresult lists filtered-out GPOs with the reason).
         secedit /export /cfg "$backup\secpol-after.inf" /areas SECURITYPOLICY /quiet | Out-Null
         $minLen = (Select-String -Path "$backup\secpol-after.inf" -Pattern '^\s*MinimumPasswordLength\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1).Matches.Groups[1].Value
-        if ($minLen -and [int]$minLen -lt 14) {
-            Say "  WARNING: the domain still has minimum password length $minLen after gpupdate, so the Default Domain Policy is not being applied." 'Red'
+        if ($minLen -and [int]$minLen -ne $MinPasswordLength) {
+            Say "  WARNING: the domain still has minimum password length $minLen after gpupdate (wanted $MinPasswordLength), so the Default Domain Policy is not being applied." 'Red'
+            # The GPO file is right but Windows could not apply it. Write the same values straight into the domain, so they count now.
+            Run 'set the same password and lockout policy directly on the domain' {
+                Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain -ErrorAction Stop) -MinPasswordLength $MinPasswordLength -MinPasswordAge '1.00:00:00' -MaxPasswordAge '60.00:00:00' -PasswordHistoryCount 24 -ComplexityEnabled $true -ReversibleEncryptionEnabled $false -LockoutThreshold 10 -LockoutDuration '00:30:00' -LockoutObservationWindow '00:30:00' -ErrorAction Stop
+                $now = Get-ADDefaultDomainPasswordPolicy -ErrorAction Stop
+                if ($now.MinPasswordLength -ne $MinPasswordLength -or $now.LockoutThreshold -ne 10) { throw "the domain still says minimum length $($now.MinPasswordLength), lockout $($now.LockoutThreshold)" }
+            }
+            # The usual reason: the DC cannot find its own domain because its network adapter uses another DNS server
+            $dnsNow = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Select-Object -Unique)
+            $ownIps = @('127.0.0.1') + @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+            if (-not @($dnsNow | Where-Object { $ownIps -contains $_ }).Count) {
+                Say "  Likely cause: this DC's network adapter asks $(if ($dnsNow.Count) { $dnsNow -join ', ' } else { 'no DNS server' }), not itself. Put 127.0.0.1 first in the adapter's IPv4 DNS settings (ncpa.cpl), then gpupdate /force." 'Yellow'
+            }
             $gpr = @(gpresult /scope:computer /r 2>$null)
             $i = [array]::FindIndex([string[]]$gpr, [Predicate[string]]{ param($x) $x -match 'were not applied because they were filtered out' })
             if ($i -ge 0) { $gpr[$i..([Math]::Min($i + 14, $gpr.Count - 1))] | Where-Object { $_.Trim() } | ForEach-Object { Say "    $($_.Trim())" 'Yellow' } }

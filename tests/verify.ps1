@@ -157,6 +157,7 @@ if (Planted 'engine-aeacus') {
     Rec 'No false positive' 'Scoring engine service reported as leave-alone' (Has $before 'CSSClient .*scoring engine: leave it alone')
     Rec 'No false positive' 'Scoring engine never gets [!]' (-not (Has $before '^\[!\].*(phocus|CSSClient)'))
 }
+if (Planted 'engine-custom') { Rec 'No false positive' 'Engine in C:\Scoring: reported as leave-alone, never [!]' ((Has $before 'Scoring Engine .*scoring engine: leave it alone') -and -not (Has $before '^\[!\].*C:\\Scoring\\')) }
 foreach ($d in $detect) {
     $key, $desc, $rx, $fixed, $src = $d
     if (-not (Planted $key)) { Rec 'Audit detects' $desc $null "not planted ($key)"; continue }
@@ -178,6 +179,15 @@ if (Planted 'user-magistrate') {
     Rec 'No false positive' 'Scoring engine account magistrate not deleted by Users.ps1' ([bool](U 'magistrate'))
     Rec 'No false positive' 'Scoring engine account magistrate untouched by Harden (password still never expires)' ((U 'magistrate') -and $null -eq (U 'magistrate').PasswordExpires)
 }
+if (Planted 'user-mailenable') {
+    Rec 'No false positive' 'MailEnable account IME_USER not deleted by Users.ps1' ([bool](U 'IME_USER'))
+    Rec 'No false positive' 'MailEnable account IME_USER untouched by Harden (password still never expires)' ((U 'IME_USER') -and $null -eq (U 'IME_USER').PasswordExpires)
+}
+$ur = Read-Report out\users-roles.txt
+Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
+Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
+$ua = Read-Report out\users-apply.txt
+Rec 'Users.ps1' 'Every change was checked, none FAILED' ((Has $ua '[1-9]\d* change\(s\) made\. ') -and -not (Has $ua 'FAILED')) ((@($ua | Where-Object { $_ -match 'FAILED' }) | Select-Object -First 2) -join ' | ')
 Rec 'Users.ps1' 'README comment lines not created as users' (-not (Get-LocalUser | Where-Object { $_.Name -match '[()?]|Ian' }))
 Rec 'Users.ps1' 'carol (name followed by a comment) kept and enabled' ([bool](U 'carol') -and (U 'carol').Enabled)
 if (Planted 'user-hacker-admin')   { Rec 'Users.ps1' 'Unauthorized admin "hacker" deleted' (-not (U 'hacker')) }
@@ -198,6 +208,8 @@ $diffU = @(Compare-Object $preU $postU)
 Rec 'Users.ps1' 'Dry run changed nothing' ($diffU.Count -eq 0) (($diffU | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 
 # ---------------------------------------------------------------- 3. Harden.ps1 real state
+Rec 'Harden.ps1' '-MinPasswordLength 10 is used' (Has (Read-Report out\harden-dryrun.txt) 'length 10, history')
+if (Planted 'user-blankpw') { Rec 'Harden.ps1' 'User with a blank password: password now expires' ([bool](Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) }
 $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-post-dry.txt)
 $diffD = @(Compare-Object $preD $postD)
 Rec 'Harden.ps1' 'Dry run changed nothing' ($diffD.Count -eq 0) (($diffD | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
@@ -397,6 +409,12 @@ if ($ran) {
         ,@('hidden-anydesk', 'Hidden AnyDesk.exe moved', '^file .*AnyDesk\.exe (?!missing)')
         ,@('iis-weak', 'phpinfo page and web shell moved', '^file .*(phpinfo\.php|shell\.aspx) (?!missing)')
         ,@('cleanup-startup', 'Startup folder script moved', '^file .*update\.bat (?!missing)')
+        ,@('cleanup-nsis', 'NSIS program (CCleaner style) removed without clicking', '^program CPFake3 ')
+        ,@('cleanup-leftover', 'Task that runs a hidden script deleted', '^task \\CPLeftover$')
+        ,@('cleanup-leftover', 'The script that task ran moved too', '^file .*cpsvc\\run\.bat (?!missing)')
+        ,@('cleanup-keylogger', 'Keylogger shortcut moved', '^file .*StartUp\\rvlkl\.lnk (?!missing)')
+        ,@('cleanup-keylogger', 'The keylogger in System32 moved too', '^file .*System32\\rvlkl\.exe (?!missing)')
+        ,@('cleanup-toolzip', 'John the Ripper archive moved', '^file .*john-1\.9\.0.*\.zip (?!missing)')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
         ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
         ,@('ftp-ssl-optional', 'FTP encryption required', '^ftp (control|data)ChannelPolicy SslAllow')
@@ -419,10 +437,15 @@ if ($ran) {
     $long = @($cp | Where-Object { $_ -match '^\s*\d+ \[[!?]\]' }).Count
     Rec $K 'Lists stay short enough to read (under 250 lines in all)' ($long -lt 250) "$long lines"
     Rec $K 'Signed Microsoft services in odd folders not flagged (Azure agent)' (-not (Has $cp '\[!\] (RdAgent|WindowsAzureGuestAgent) '))
-    Rec $K 'Scoring engines never offered' (-not (Has ($cp + $ca) '\[[!?]\].*(phocus|CSSClient|magistrate)'))
+    Rec $K 'Scoring engines never offered' (-not (Has ($cp + $ca) '\[[!?]\].*(phocus|CSSClient|magistrate|Scoring Engine|C:\\Scoring\\)'))
+    if (Planted 'engine-custom') { Rec $K 'An unknown engine in C:\Scoring is recognised and left alone' ((Has $cp 'leave alone: Scoring Engine .*SCORING ENGINE') -and (Has $c2 '^service Scoring Engine Manual') -and (Has $c2 '^file C:\\Scoring\\points_lose\.mp3 (?!missing)')) }
+    if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
+    if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
+    if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
+    Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'run Harden\.ps1 once more')
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })

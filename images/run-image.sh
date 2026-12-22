@@ -199,9 +199,18 @@ fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
 extra=(--keep "${KEEP:-}"); [ -s "$W/scoring.dat" ] && extra+=(--scoring-dat "$W/scoring.dat")
-sudo "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
+sudo USER_LIST="${USER_LIST:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
 rc=${PIPESTATUS[0]}
-umount_win; nbd_down
+umount_win
+# Boot settings (BCD), to explain an image that stops before Windows starts
+for p in /dev/nbd${WINDISK}p*; do
+    [ "$(sudo blkid -o value -s TYPE "$p" 2>/dev/null)" = vfat ] || continue
+    sudo mkdir -p /mnt/efi && sudo mount -o ro "$p" /mnt/efi 2>/dev/null || continue
+    b=$(sudo find /mnt/efi -maxdepth 4 -ipath '*/microsoft/boot/bcd' -print -quit); [ -n "$b" ] && sudo cp "$b" "$W/BCD" && sudo chown "$USER" "$W/BCD"
+    sudo umount /mnt/efi
+done
+[ -s "$W/BCD" ] && "$PY" "$REPO/images/bcd.py" "$W/BCD" 2>&1 | tee -a "$OUT/host.log"
+nbd_down
 [ "$rc" = 0 ] || die "inject failed"
 
 # ------------------------------------------------------------ boot
@@ -225,6 +234,17 @@ for j in "${order[@]}"; do
     QARGS+=(-drive "file=$W/disk$j.qcow2,if=none,id=d$j,format=qcow2,cache=unsafe" -device "ide-hd,drive=d$j,bus=ide.$bus")
     bus=$((bus+1))
 done
+# Second configuration, used once when Windows never starts: NVMe disks like the VMware original, and no serial port
+ALTARGS=()
+for a in "${QARGS[@]}"; do
+    case "$a" in
+        ide-hd,drive=d*) d=${a#ide-hd,drive=}; d=${d%%,*}; a="nvme,drive=$d,serial=cp$d" ;;
+        file:*/serial.log) a=none ;;
+    esac
+    ALTARGS+=("$a")
+done
+alt=0; switch=0
+log "host CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"
 log "booting (nic=$NIC mem=${MEMQ}M firmware=${FW:-bios}); limit ${VM_MINUTES} min"
 start=$(date +%s); n=0; seen=0; done_at=0
@@ -261,6 +281,9 @@ while :; do
             h=$(md5sum < "$shot" | cut -c1-32); sz=$(stat -c %s "$shot")
             if [ "$h" != "$last_shot_hash" ] || (( sz < 8000 )); then
                 last_shot_hash=$h; same_since=$el
+            elif (( alt == 0 && el - same_since >= 420 )) && ! grep -q '=== boot at' "$OUT/serial.log" 2>/dev/null; then
+                log "Windows did not start: same screen for $(( (el - same_since) / 60 )) min and no sign of the guest. Trying once more with NVMe disks and no serial port"
+                alt=1; switch=1; mon quit; break
             elif (( el - same_since >= 900 && resets < 2 )); then
                 log "screen unchanged for $(( (el - same_since) / 60 )) min and not blank: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"
                 mon system_reset; resets=$((resets+1)); same_since=$el; last_shot_hash=""
@@ -287,6 +310,11 @@ while :; do
     if (( resets >= 2 && (el - same_since >= 1200 || el - wr_since >= 1200) )); then log "still frozen 20 min after the second reset; giving up"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
     done
     wait "$QPID" 2>/dev/null
+    if (( switch )); then
+        switch=0; QARGS=("${ALTARGS[@]}"); same_since=$(( $(date +%s) - start )); last_shot_hash=""
+        [ "${FW,,}" = efi ] && cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/vars.fd"
+        echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"; continue
+    fi
     (( stopped_by_us )) && break
     (( done_at > 0 )) && break
     # The guest powered itself off. Normal at the end, but a planted task can shut the PC down early

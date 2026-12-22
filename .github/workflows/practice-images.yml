@@ -62,14 +62,15 @@ jobs:
             size: 6734925691
             extra_scoring: 1RUEan0RjSboy1T6DX-MxukdNllZ2bi5B
             archive_pw: G00dLuck1!
-            keep: iis,http,ftp
+            keep: iis,http,ftp,anonymous,chrome,C:\inetpub\ftproot
+            user_list: "[admins]\nNYT Games (you)\nWordle\nConnections\nMini\n[users]\nStrands\nTiles\nSudoku\nSpelling Bee\nLetter Boxed\nPips\nCrossword\nMidi"
           - key: system-hardening-9
             row: 26
             title: SYSTEM HARDENING 9 (Server 2022)
             drive_id: 1qPkE62na-Io3lQcCrd0aXMEqt3ItjBpq
             size: 8661250505
             extra_scoring: ''
-            keep: iis,smtp,mail
+            keep: iis,smtp
           - key: town-of-salem
             row: 16
             title: TOWN OF SALEM (Server 2022)
@@ -135,6 +136,7 @@ jobs:
           ARCHIVE_PW: ${{ matrix.archive_pw }}
           VM_MINUTES: ${{ matrix.vm_minutes }}
           KEEP: ${{ matrix.keep }}
+          USER_LIST: ${{ matrix.user_list }}
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
         run: bash images/run-image.sh
