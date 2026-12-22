@@ -50,6 +50,7 @@ NL='
 '
 EDIT_ERR=0          # 1 = a change failed since the last question; the next FIXED becomes a WARN
 REBOOT=0
+IN_SSH=0            # 1 = this script runs through an SSH connection (also under sudo, doas or su)
 
 AUTHORIZED_ADMINS=""
 AUTHORIZED_USERS=""
@@ -225,8 +226,31 @@ unlock_file() {
 put() {
   # put TEMPFILE TARGET: replace the content, keep owner, mode and links
   backup "$2"
-  cat "$1" 2>/dev/null > "$2" || EDIT_ERR=1
-} 2>/dev/null
+  { cat "$1" > "$2"; } 2>/dev/null
+  cmp -s "$1" "$2" && return 0
+  # Half written (disk full?): put the old content back
+  [ -e "$BK$2" ] && { cat "$BK$2" > "$2"; } 2>/dev/null
+  EDIT_ERR=1
+}
+
+add_line() {
+  # add_line FILE TEXT: also when the last line of the file has no line break
+  { cat "$1"; [ -z "$(tail -c 1 "$1")" ] || echo; printf '%s\n' "$2"; } > "$TMP/add" && put "$TMP/add" "$1"
+}
+
+in_ssh() {
+  # sudo, doas and su drop SSH_CONNECTION, so look at the parent processes and open connections
+  local p
+  [ -n "${SSH_CONNECTION:-}" ] && return 0
+  p=$$
+  while [ "${p:-0}" -gt 1 ]; do
+    case $(ps -o comm= -p "$p") in sshd*) return 0 ;; esac
+    p=$(ps -o ppid= -p "$p" | tr -d ' ')
+  done
+  sockstat -46cq 2>/dev/null | awk '$2 ~ /^sshd/ {f = 1} END {exit !f}'
+}
+
+rcvar_of() { service "$1" rcvar 2>/dev/null | sed -n 's/^\([A-Za-z0-9_]*\)=.*/\1/p' | head -n 1; }
 
 set_kv() {
   # set_kv FILE KEY SEPARATOR VALUE [STOP_REGEX]
@@ -293,13 +317,25 @@ critical() {
   return 1
 }
 
-svc_on() { service "$1" enabled > /dev/null 2>&1; }
-svc_running() { service "$1" onestatus > /dev/null 2>&1; }
+svc_on() {
+  # sendmail has several switches; only NONE turns all of them off
+  if [ "$1" = sendmail ]; then case $(sysrc -n sendmail_enable 2>/dev/null) in NONE|none) return 1 ;; esac; fi
+  service "$1" enabled > /dev/null 2>&1
+}
+svc_running() {
+  case $1 in
+    jail) [ -n "$(jls jid 2>/dev/null)" ] ;;                  # its status command always succeeds
+    sendmail) pgrep -x sendmail > /dev/null 2>&1 ;;
+    *) service "$1" onestatus > /dev/null 2>&1 ;;
+  esac
+}
 svc_exists() { [ -x "/etc/rc.d/$1" ] || [ -x "/usr/local/etc/rc.d/$1" ]; }
 
 rc_set() {
+  local rcf
   # rc_set NAME VALUE in /etc/rc.conf, then check it
-  backup /etc/rc.conf
+  # sysrc edits the file that sets the value, which can be any of these
+  for rcf in /etc/rc.conf /etc/rc.conf.local /etc/rc.conf.d/* /usr/local/etc/rc.conf.d/*; do [ -f "$rcf" ] && backup "$rcf"; done
   try sysrc "$1=$2"
   [ "$(sysrc -n "$1" 2>/dev/null)" = "$2" ] || EDIT_ERR=1
 }
@@ -308,8 +344,9 @@ svc_off() {
   local var
   try service "$1" onestop
   svc_running "$1" || EDIT_ERR=0      # stopping a stopped service is not an error
-  var=$(service "$1" rcvar 2>/dev/null | sed -n 's/^\([A-Za-z0-9_]*\)=.*/\1/p' | head -n 1)
-  [ -n "$var" ] && rc_set "$var" NO
+  var=$(rcvar_of "$1")
+  if [ "$1" = sendmail ]; then rc_set sendmail_enable NONE
+  elif [ -n "$var" ]; then rc_set "$var" NO; fi
   if svc_on "$1" || svc_running "$1"; then EDIT_ERR=1; fi
 }
 
@@ -340,7 +377,15 @@ quarantine() {
 # 1. Users
 # -----------------------------------------------------------------------------
 delete_user() {
-  local uid
+  # pw removes the crontab, at jobs and mailbox too, so keep and show them first
+  local f uid
+  for f in "/var/cron/tabs/$1" "/var/mail/$1"; do [ -f "$f" ] && backup "$f"; done
+  if [ -s "/var/cron/tabs/$1" ]; then
+    finding HIGH "$1 has a crontab (a copy is kept in $BK):"
+    grep -vE '^[[:space:]]*(#|$)' "/var/cron/tabs/$1" | show
+  fi
+  find /var/at/jobs -type f -user "$1" 2>/dev/null > "$TMP/atj"
+  while IFS= read -r f <&3; do backup "$f"; finding HIGH "$1 has an at job (a copy is kept in $BK): $f"; done 3< "$TMP/atj"
   uid=$(id -u "$1" 2>/dev/null)
   if [ "$(awk -F: -v u="$uid" '$3 == u' /etc/passwd | wc -l)" -gt 1 ]; then
     [ "$uid" = 0 ] || finding WARN "$1 shares UID $uid with another account: its processes were not killed."
@@ -363,7 +408,7 @@ sec_users() {
   # root and toor are both stock, but toor has no password
   while IFS=: read -r u hash uid _ <&3; do
     case $u in ''|\#*) continue ;; esac
-    if [ "$uid" = 0 ] && [ "$u" != root ] && [ "$u" != toor ]; then
+    if [ "$uid" = 0 ] && [ "$u" != root ] && [ "$u" != toor ] && [ "$u" != "$ME" ]; then
       finding CRITICAL "Extra account with UID 0 (full root): $u"
       if ask "Delete $u (its home directory is kept)?" risky; then
         backup /etc/master.passwd; backup /etc/group
@@ -438,7 +483,7 @@ sec_users() {
   for u in $everyone; do
     pw usershow "$u" > /dev/null 2>&1 && continue
     finding WARN "Authorized user $u does not exist."
-    if ask "Create $u (no password until you set one)?"; then
+    if ask "Create $u (no password until you set one)? Check the spelling first!" risky; then
       backup /etc/master.passwd; backup /etc/group
       try pw useradd "$u" -m -s /bin/sh -h -
       finding FIXED "Created $u."
@@ -502,8 +547,16 @@ sec_users() {
   fi
 }
 
+without_password() {
+  # Names of the people who need to get in but have no password: you and the authorized admins
+  local p
+  for p in "$ME" $AUTHORIZED_ADMINS; do
+    pw usershow "$p" > /dev/null 2>&1 || continue
+    has_password "$p" || echo "$p"
+  done | sort -u | grep . | tr '\n' ' '
+}
+
 has_password() {
-  [ "$1" = root ] && return 0
   case $(pw usershow "$1" 2>/dev/null | cut -d: -f2) in \$*) return 0 ;; esac
   return 1
 }
@@ -519,6 +572,42 @@ strong() {
 # -----------------------------------------------------------------------------
 # 2. Password policy and PAM
 # -----------------------------------------------------------------------------
+pam_backdoors() {
+  local f hits stock
+  for f in /etc/pam.d/* /usr/local/etc/pam.d/*; do
+    [ -f "$f" ] || continue
+    is_stock "$f" && continue
+    # "session required pam_permit" is normal; letting logins through is not
+    hits=$(grep -nE '^[[:space:]]*(auth|account)[[:space:]].*pam_permit\.so|^[[:space:]]*[a-z]+[[:space:]]+sufficient[[:space:]]+pam_permit\.so|pam_exec\.so' "$f" | grep -vE '^[0-9]+:[[:space:]]*#')
+    case $f in
+      # These must ask for a password somewhere
+      /etc/pam.d/system|/etc/pam.d/login|/etc/pam.d/su|/etc/pam.d/sshd)
+        if ! grep -qE '^[[:space:]]*auth[[:space:]]+(required|requisite|include|binding|sufficient)[[:space:]]+(pam_unix\.so|system)' "$f"; then
+          hits=$(printf '%s\n0:(no active line asks for a password)' "$hits")
+        fi ;;
+    esac
+    [ -n "$hits" ] || continue
+    if [ -n "$(pkg_owner "$f")" ]; then
+      finding WARN "Unusual PAM line(s) in $f (it belongs to a package, so check first):"
+      printf '%s\n' "$hits" | show
+      continue
+    fi
+    finding CRITICAL "Possible PAM backdoor in $f:"
+    printf '%s\n' "$hits" | show
+    stock=/var/db/etcupdate/current$f
+    if [ -f "$stock" ]; then
+      # A changed line may have replaced the real one, so put the whole original back
+      if ask "Put FreeBSD's original $f back? Test a login in a second window before you log out!" risky; then
+        put "$stock" "$f"
+        finding FIXED "$f is FreeBSD's original again."
+      fi
+    elif ask "Comment out these line(s)? Test a login in a second window before you log out!" risky; then
+      comment_hits "$f" "$hits"
+      finding FIXED "Commented out the PAM line(s) in $f."
+    fi
+  done
+}
+
 login_default() { awk -v k="$1" '/^default:/ {d = 1} d && index($0, ":" k "=") {sub(".*:" k "=", ""); sub(/:.*/, ""); print; exit} d && !/\\$/ {exit}' /etc/login.conf; }
 
 sec_auth() {
@@ -527,6 +616,7 @@ sec_auth() {
   unlock_file /etc/login.conf
 
   noexp=""
+  pam_backdoors       # first: this can restore files that are hardened below
   while IFS=: read -r u hash uid _ _ chg _ _ _ sh <&3; do
     case $u in ''|\#*) continue ;; esac
     case ${hash#\*LOCKED\*} in
@@ -547,9 +637,13 @@ sec_auth() {
     if ask "Set SHA-512 hashes, umask 027 and a 90-day password limit in /etc/login.conf?"; then
       awk '
         /^default:/ { d = 1; print; print "\t:passwd_format=sha512:\\"; print "\t:passwordtime=90d:\\"; print "\t:umask=027:\\"; next }
-        d && /:(passwd_format|passwordtime|umask)=[^:]*:\\$/ { next }
-        d && /:(passwd_format|passwordtime|umask)=[^:]*:$/ { print "\t:priority=0:"; d = 0; next }
-        d && !/\\$/ { d = 0 }
+        d {
+          more = ($0 ~ /\\$/)
+          # keep other settings on the same line
+          gsub(/:(passwd_format|passwordtime|umask)=[^:]*/, "")
+          if ($0 ~ /^[ \t]*:?\\?$/) { if (more) next; $0 = "\t:priority=0:" }
+          if (!more) d = 0
+        }
         { print }' /etc/login.conf > "$TMP/lc"
       if cap_mkdb -f "$TMP/lc" "$TMP/lc" > /dev/null 2>&1; then
         put "$TMP/lc" /etc/login.conf
@@ -585,38 +679,21 @@ sec_auth() {
   hits=$(grep -nE '^auth[[:space:]].*pam_unix.*nullok' /etc/pam.d/system)
   if [ -n "$hits" ]; then
     finding WARN "/etc/pam.d/system lets accounts with an empty password log in (nullok, FreeBSD's default)."
-    if ask "Remove nullok from the auth line?"; then
+    if [ -n "$(without_password)" ] || ! has_password root; then
+      finding WARN "Not changed: these accounts could not log in any more: $(without_password)$(has_password root || echo root). Set passwords first."
+    elif ask "Remove nullok from the auth line?"; then
       sed -E '/^auth[[:space:]].*pam_unix/ s/[[:space:]]+nullok//' /etc/pam.d/system > "$TMP/ps" && put "$TMP/ps" /etc/pam.d/system
       grep -qE '^auth[[:space:]].*nullok' /etc/pam.d/system && EDIT_ERR=1
       finding FIXED "Removed nullok from /etc/pam.d/system."
     fi
   fi
-
-  for f in /etc/pam.d/* /usr/local/etc/pam.d/*; do
-    [ -f "$f" ] || continue
-    is_stock "$f" && continue
-    # "session required pam_permit" is normal; letting logins through is not
-    hits=$(grep -nE '^(auth|account)[[:space:]].*pam_permit\.so|^[a-z]+[[:space:]]+sufficient[[:space:]]+pam_permit\.so|pam_exec\.so' "$f" | grep -vE '^[0-9]+:[[:space:]]*#')
-    [ -n "$hits" ] || continue
-    if [ -n "$(pkg_owner "$f")" ]; then
-      finding WARN "Unusual PAM line(s) in $f (it belongs to a package, so check first):"
-      printf '%s\n' "$hits" | show
-      continue
-    fi
-    finding CRITICAL "Possible PAM backdoor in $f:"
-    printf '%s\n' "$hits" | show
-    if ask "Comment out these line(s)? Test a login in a second window before you log out!" risky; then
-      comment_hits "$f" "$hits"
-      finding FIXED "Commented out the PAM line(s) in $f."
-    fi
-  done
 }
 
 # -----------------------------------------------------------------------------
 # 3. sudo and doas
 # -----------------------------------------------------------------------------
 sec_sudo() {
-  local d f hits line notcomment who
+  local d f hits line nopw notcomment who
   banner "sudo and doas"
   if command -v visudo > /dev/null 2>&1; then
     # "#1001 ALL=" is a rule for UID 1001, not a comment
@@ -632,8 +709,9 @@ sec_sudo() {
       if [ -n "$hits" ]; then
         finding HIGH "Risky sudo rule(s) in $f:"
         printf '%s\n' "$hits" | show
-        if ! has_password "$ME"; then
-          finding WARN "Not changed: $ME has no password, so sudo would stop working. Set one first: passwd $ME"
+        nopw=$(without_password)
+        if [ -n "$nopw" ]; then
+          finding WARN "Not changed: without a password sudo would stop working for: $nopw(set one with 'passwd NAME')"
         elif ask "Remove NOPASSWD and disable the risky Defaults in $f?"; then
           sed -E -e '/^[[:space:]]*#([^0-9-]|$)/! s/NOPASSWD[[:space:]]*:[[:space:]]*//g' \
                  -e '/^[[:space:]]*Defaults.*(!authenticate|!env_reset|env_keep.*LD_|timestamp_timeout[[:space:]]*=[[:space:]]*-)/ s/^/# DISABLED-BY-CCP: /' "$f" > "$TMP/su"
@@ -644,18 +722,19 @@ sec_sudo() {
       cp "$f" "$TMP/sbody"
       while IFS= read -r line <&3; do
         printf '1:%s\n' "$line" | grep -qE "$notcomment" && continue
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//')     # rules may be indented
         case $line in
-          ''|[[:space:]]*|@*|Defaults*|User_Alias*|Runas_Alias*|Host_Alias*|Cmnd_Alias*|Cmd_Alias*) continue ;;
+          ''|@*|Defaults*|User_Alias*|Runas_Alias*|Host_Alias*|Cmnd_Alias*|Cmd_Alias*) continue ;;
         esac
         who=${line%%[[:space:]]*}
         case $who in
-          root|%wheel|%sudo) continue ;;
+          root|%wheel) continue ;;       # members of wheel are checked in the users section
           \#[0-9]*) who=$(id -un "${who#\#}" 2>/dev/null || echo "$who") ;;
         esac
         in_list "$who" "$AUTHORIZED_ADMINS" && continue
         finding HIGH "sudo rule for '$who', who is not an authorized admin, in $f: $line"
         if ask "Disable this rule?" risky; then
-          LINE=$line awk '$0 == ENVIRON["LINE"] { print "# DISABLED-BY-CCP: " $0; next } { print }' "$f" > "$TMP/su"
+          LINE=$line awk '{ x = $0; sub(/^[ \t]+/, "", x) } x == ENVIRON["LINE"] { print "# DISABLED-BY-CCP: " $0; next } { print }' "$f" > "$TMP/su"
           sudo_put "$TMP/su" "$f" "Disabled the sudo rule for '$who'."
         fi
       done 3< "$TMP/sbody"
@@ -670,8 +749,9 @@ sec_sudo() {
     if [ -n "$hits" ]; then
       finding HIGH "doas works without a password:"
       printf '%s\n' "$hits" | show
-      if ! has_password "$ME"; then
-        finding WARN "Not changed: $ME has no password, so doas would stop working. Set one first: passwd $ME"
+      nopw=$(without_password)
+      if [ -n "$nopw" ]; then
+        finding WARN "Not changed: without a password doas would stop working for: $nopw(set one with 'passwd NAME')"
       elif ask "Remove nopass from $d?"; then
         sed -E '/^[[:space:]]*permit/ s/[[:space:]]nopass([[:space:]]|$)/\1/' "$d" > "$TMP/doas"
         if ! command -v doas > /dev/null || doas -C "$TMP/doas" > /dev/null 2>&1; then
@@ -747,17 +827,27 @@ sec_permissions() {
   while IFS=: read -r u _ uid _ _ home sh <&3; do
     is_human "$uid" "$sh" && [ -d "$home" ] || continue
     [ "$(stat -f %Su "$home")" = "$u" ] || finding HIGH "$home belongs to $(stat -f %Su "$home"), not to $u."
+    case $home in
+      /|/tmp|/var|/var/*|/usr|/usr/bin*|/usr/sbin*|/usr/local*|/etc*|/bin*|/sbin*|/lib*|/boot*|/root|/dev*|/opt|/srv|/home|/usr/home)
+        finding HIGH "$u has the system directory $home as home directory."
+        continue ;;
+    esac
+    [ "$(stat -f %Su "$home")" = "$u" ] || continue
     if [ $(( 0$(stat -f %OLp "$home") & 07 )) -ne 0 ]; then
       finding WARN "$home can be read by everyone ($(stat -f %OLp "$home"))."
       if ask "Close $home to other users?"; then note_mode "$home"; try chmod o-rwx "$home"; finding FIXED "$home is closed to others."; fi
     fi
   done 3< /etc/passwd
 
-  # One walk over the disk for all file checks
-  find -x / \( -path /proc -o -path /dev -o -path /tmp -o -path /var/tmp -o -path "$WORK" -o -name "*[$NL$TAB]*" \) -prune -o \
+  # One walk over every local disk or ZFS dataset for all file checks
+  : > "$TMP/walk"
+  mount -p | awk '$3 == "ufs" || $3 == "zfs" {print $2}' > "$TMP/mnt"
+  while read -r d <&3; do
+  find -x "$d" \( -path /proc -o -path /dev -o -path /tmp -o -path /var/tmp -o -path "$WORK" -o -name "*[$NL$TAB]*" \) -prune -o \
     \( -type f \( -perm -4000 -o -perm -2000 \) -exec printf 'S\t%s\n' {} \; \) -o \
     \( -type f -perm -0002 -exec printf 'W\t%s\n' {} \; \) -o \
-    \( -type d -perm -0002 ! -perm -1000 -exec printf 'D\t%s\n' {} \; \) 2>/dev/null > "$TMP/walk"
+    \( -type d -perm -0002 ! -perm -1000 -exec printf 'D\t%s\n' {} \; \) 2>/dev/null >> "$TMP/walk"
+  done 3< "$TMP/mnt"
   # SUID files are not wanted in temporary directories either
   find -x /tmp /var/tmp -type f \( -perm -4000 -o -perm -2000 \) -exec printf 'S\t%s\n' {} \; 2>/dev/null >> "$TMP/walk"
   while IFS="$TAB" read -r kind f <&3; do
@@ -804,11 +894,11 @@ wanted_ports() {
   done 3< "$TMP/cat2"
   for p in $EXTRA_PORTS; do echo "$p"; done
   # Never cut off the SSH session this script runs in
-  if [ -n "${SSH_CONNECTION:-}" ]; then echo "${SSH_CONNECTION##* }/tcp"; fi
+  if [ $IN_SSH -eq 1 ]; then sshd -T 2>/dev/null | awk '$1 == "port" {print $2 "/tcp"}'; fi
 }
 
 sec_firewall() {
-  local p pf_block pf_on ports
+  local hits p pf_block pf_on ports
   banner "Firewall (pf)"
   if [ "$(sysrc -n firewall_enable 2>/dev/null)" = YES ] && sysctl -n net.inet.ip.fw.enable > /dev/null 2>&1; then
     finding INFO "ipfw is in use instead of pf. Rules (check them by hand):"
@@ -823,6 +913,12 @@ sec_firewall() {
   pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && pf_on=1
   pf_block=0
   pfctl -s rules 2>/dev/null | grep -qE '^block (drop|return) (in |log )*(all|in all|log all)' && pf_block=1
+  hits=$(pfctl -s rules 2>/dev/null | grep -E '^pass (in )?(log )?(quick )?(on [^ ]+ )?(inet6? )?all( |$)' | grep -vE '^pass out|^pass quick on lo')
+  if [ -n "$hits" ]; then
+    finding HIGH "pf has a rule that lets everything in:"
+    printf '%s\n' "$hits" | show
+    pf_block=0
+  fi
   if [ $pf_on -eq 1 ] && [ $pf_block -eq 1 ] && [ "$(sysrc -n pf_enable 2>/dev/null)" = YES ]; then
     finding INFO "pf is on and blocks by default. Rules that let traffic in:"
     pfctl -s rules 2>/dev/null | grep -E '^pass in|^pass all|^pass quick' | show
@@ -830,7 +926,7 @@ sec_firewall() {
   fi
   [ $pf_on -eq 1 ] || finding HIGH "No firewall is running."
   [ $pf_on -eq 1 ] && [ $pf_block -eq 0 ] && finding HIGH "pf is on but does not block incoming traffic by default."
-  if [ -z "${SSH_CONNECTION:-}" ] && ! critical sshd && svc_running sshd; then
+  if [ $IN_SSH -eq 0 ] && ! critical sshd && svc_running sshd; then
     finding WARN "sshd is running but is not in your critical services: the firewall would close it."
   fi
   if [ -s /etc/pf.conf ]; then finding WARN "/etc/pf.conf already exists. It would be replaced (a copy is kept)."; fi
@@ -855,12 +951,19 @@ sec_firewall() {
       finding WARN "pf rejected the rules, so nothing was changed: $(pfctl -nf "$TMP/pf" 2>&1 | head -n 1)"
       return 0
     fi
+    if [ $pf_on -eq 1 ]; then printf 'PF\ton\n' >> "$MANIFEST"; else printf 'PF\toff\n' >> "$MANIFEST"; fi
     created /etc/pf.conf
     put "$TMP/pf" /etc/pf.conf
     chmod 644 /etc/pf.conf
     rc_set pf_enable YES
     rc_set pflog_enable YES
-    if [ $pf_on -eq 1 ]; then try pfctl -f /etc/pf.conf; else try pfctl -ef /etc/pf.conf; fi
+    if [ $pf_on -eq 1 ]; then
+      try pfctl -f /etc/pf.conf
+    else
+      # Connection records from an earlier time pf was on are out of date and would cut live connections
+      pfctl -F states > /dev/null 2>&1
+      try pfctl -ef /etc/pf.conf
+    fi
     service pflog status > /dev/null 2>&1 || service pflog start > /dev/null 2>&1
     pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' || EDIT_ERR=1
     finding FIXED "pf is on. Open ports: ${ports:-none}"
@@ -878,7 +981,7 @@ sec_ssh() {
   unlock_file $conf
   if ! critical sshd && { svc_on sshd || svc_running sshd; }; then
     finding WARN "sshd is on but is not in your list of critical services."
-    if [ -n "${SSH_CONNECTION:-}" ]; then
+    if [ $IN_SSH -eq 1 ]; then
       finding INFO "You are connected through SSH, so it is left on."
     elif ask "Stop and disable sshd?" risky; then
       svc_off sshd
@@ -919,7 +1022,7 @@ LogLevel VERBOSE'
   m=$(awk -F'[ \t=]+' '{sub(/^[ \t]+/, "")} tolower($1) == "match" {b = 1; next} b && tolower($1) ~ /^(permitrootlogin|permitemptypasswords)$/ && tolower($2) == "yes" {print $1 " " $2}' $conf | tr '\n' ';')
   [ -n "$m" ] && finding HIGH "A Match block overrides the safe settings (edit $conf by hand): $m"
 
-  if [ "$ME" = root ] && [ -n "${SSH_CONNECTION:-}" ]; then
+  if [ "$ME" = root ] && [ $IN_SSH -eq 1 ]; then
     finding WARN "You are logged in as root through SSH. After this change only other users can log in: make sure an admin account works first."
   fi
   if ask "Harden $conf? Keep this session open and test a new login afterwards!" risky; then
@@ -945,7 +1048,16 @@ LogLevel VERBOSE'
     done 3< "$TMP/want"
     if sshd -t -f "$TMP/sshd_config" > /dev/null 2>&1; then
       put "$TMP/sshd_config" $conf
-      sshd -T 2>/dev/null | grep -qx 'permitrootlogin no' || EDIT_ERR=1
+      sshd -T > "$TMP/sshT" 2>/dev/null
+      other=""
+      while read -r k v <&3; do
+        cur=$(awk -v k="$(lower "$k")" '$1 == k {print $2; exit}' "$TMP/sshT")
+        [ -z "$cur" ] || [ "$(lower "$cur")" = "$(lower "$v")" ] || other="$other $k=$cur"
+      done 3< "$TMP/want"
+      if [ -n "$other" ]; then
+        finding HIGH "Another file sets these before $conf does (look at its Include lines):$other"
+        EDIT_ERR=1
+      fi
       if svc_running sshd; then try service sshd reload; fi
       finding FIXED "Hardened $conf (checked with sshd -t)."
     else
@@ -957,9 +1069,23 @@ LogLevel VERBOSE'
 # -----------------------------------------------------------------------------
 # 7. Services
 # -----------------------------------------------------------------------------
+inetd_needed() {
+  # Names of inetd services (first column) that match a critical service
+  local names rc s want
+  [ -f /etc/inetd.conf ] || return 0
+  for s in $(awk '!/^[ \t]*(#|$)/ {print $1}' /etc/inetd.conf | sort -u); do
+    echo "$CATALOG" > "$TMP/cat4"
+    while IFS='|' read -r names rc _ <&3; do
+      in_list "$s" "$names $rc" || continue
+      for want in $CRITICAL_SERVICES; do in_list "$(lower "$want")" "$names $rc" && echo "$s"; done
+    done 3< "$TMP/cat4"
+  done | sort -u | tr '\n' ' '
+}
+
 sec_services() {
-  local hits names rc var
+  local hits names need rc var
   banner "Services"
+  need=$(inetd_needed)
   finding INFO "Programs that listen on the network:"
   sockstat -46l 2>/dev/null | show
   echo "$CATALOG" > "$TMP/cat3"
@@ -970,10 +1096,10 @@ sec_services() {
         finding INFO "Critical service $rc is on."
       else
         # Several programs can match one word ("web"): only start one that was set up
-        svc_on "$rc" || [ "$rc" = sshd ] || { finding INFO "$rc matches your critical services but is not enabled (start it with: sysrc ${rc}_enable=YES; service $rc start)."; continue; }
+        svc_on "$rc" || [ "$rc" = sshd ] || { finding INFO "$rc matches your critical services but is not enabled (start it with: sysrc $(rcvar_of "$rc")=YES; service $rc start)."; continue; }
         finding WARN "Critical service $rc is not running or does not start at boot."
         if ask "Enable and start $rc?"; then
-          var=$(service "$rc" rcvar 2>/dev/null | sed -n 's/^\([A-Za-z0-9_]*\)=.*/\1/p' | head -n 1)
+          var=$(rcvar_of "$rc")
           [ -n "$var" ] && rc_set "$var" YES
           try service "$rc" start
           svc_running "$rc" || EDIT_ERR=1
@@ -983,6 +1109,7 @@ sec_services() {
       continue
     fi
     [ "$rc" = sshd ] && continue        # handled in the ssh section
+    if [ "$rc" = inetd ] && [ -n "$need" ]; then finding INFO "inetd stays on: it starts $need"; continue; fi
     if svc_on "$rc" || svc_running "$rc"; then
       finding HIGH "$rc is on but is not in your list of critical services (known as: $names)."
       if ask "Stop and disable $rc?" risky; then
@@ -994,13 +1121,14 @@ sec_services() {
 
   if [ -f /etc/inetd.conf ]; then
     hits=$(active_hits '[^[:space:]]' /etc/inetd.conf)
+    for rc in $need; do hits=$(printf '%s\n' "$hits" | grep -vE "^[0-9]+:[[:space:]]*${rc}[[:space:]]"); done
     if [ -n "$hits" ]; then
       finding HIGH "inetd.conf starts these services:"
       printf '%s\n' "$hits" | show
       if ask "Comment them out?" risky; then
         comment_hits /etc/inetd.conf "$hits"
         svc_running inetd && try service inetd onereload
-        finding FIXED "inetd starts nothing."
+        finding FIXED "inetd starts nothing else${need:+ than $need}."
       fi
     fi
   fi
@@ -1069,6 +1197,7 @@ EOF
     while read -r k v <&3; do
       sysctl -n "$k" > /dev/null 2>&1 || continue
       set_kv /etc/sysctl.conf "$k" = "$v"
+      printf 'SYSCTL\t%s\t%s\n' "$k" "$(sysctl -n "$k")" >> "$MANIFEST"
       sysctl "$k=$v" > /dev/null 2>&1
       cur=$(sysctl -n "$k")
       [ "$k" = kern.randompid ] && [ "$cur" -gt 1 ] && cur=1
@@ -1094,7 +1223,7 @@ sec_software() {
   while IFS='|' read -r name origin <&3; do
     printf '%s' "$name" | grep -qE "$SCORING" && continue
     in_list "$name" "$(lower "$CRITICAL_SERVICES")" && continue
-    if printf '%s' "$name" | grep -qE "$HACK"; then kind="hacking tool"
+    if printf '%s' "$name" | sed -E 's/^(py|rubygem|p5|php|lua)[0-9]*-//' | grep -qE "$HACK"; then kind="hacking tool"
     elif printf '%s' "$name" | grep -qE "$REMOTE"; then kind="remote access"
     else
       case $origin in
@@ -1208,6 +1337,9 @@ sec_backdoors() {
         [ -n "$(pkg_owner "$f")" ] || finding HIGH "Runs by itself but belongs to no package: $f" ;;
       /etc/rc.d/*|/etc/periodic/*|/etc/cron.d/*)
         [ -d /var/db/etcupdate/current ] && finding HIGH "Changed or added system file: $f" ;;
+      /etc/crontab)
+        hits=$(diff "/var/db/etcupdate/current$f" "$f" 2>/dev/null | sed -n 's/^> //p' | grep -vE '^[[:space:]]*(#|$)|freebsd-update cron')
+        [ -n "$hits" ] && { finding WARN "Jobs in /etc/crontab that FreeBSD does not ship (check every line):"; printf '%s\n' "$hits" | show; } ;;
       /etc/rc.local) finding WARN "/etc/rc.local runs at every boot (check it)." ;;
       /etc/rc.conf*)
         hits=$(active_hits '\$\(|`|;' "$f")
@@ -1237,12 +1369,26 @@ sec_backdoors() {
   for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys2; do
     [ -s "$f" ] || continue
     finding WARN "SSH keys that can log in ($(grep -cvE '^[[:space:]]*(#|$)' "$f")): $f"
-    if [ -n "${SSH_CONNECTION:-}" ]; then
+    if [ $IN_SSH -eq 1 ]; then
       finding INFO "You are connected through SSH, so check this file by hand."
     else
       quarantine "$f" "SSH keys"
     fi
   done
+
+  # Old trust files, mail aliases that start programs, and terminals that log in by themselves
+  for f in /etc/hosts.equiv /root/.rhosts /home/*/.rhosts; do
+    [ -f "$f" ] && [ -n "$(active_hits '[^[:space:]]' "$f")" ] && { finding CRITICAL "$f lets other computers in without a password."; quarantine "$f" "trust file"; }
+  done
+  hits=$(active_hits '\|' /etc/mail/aliases)
+  [ -n "$hits" ] && { finding HIGH "Mail aliases that start a program:"; printf '%s\n' "$hits" | show; }
+  for f in /etc/ttys /etc/gettytab /etc/inittab; do
+    [ -f "/var/db/etcupdate/current$f" ] && ! is_stock "$f" || continue
+    finding HIGH "$f was changed (a terminal could log in by itself). New lines:"
+    diff "/var/db/etcupdate/current$f" "$f" | sed -n 's/^> //p' | show
+  done
+  hits=$(active_hits '[^[:space:]]' /etc/exports)
+  [ -n "$hits" ] && { finding WARN "Directories shared over NFS:"; printf '%s\n' "$hits" | show; }
 
   me=$(hostname); mes=$(hostname -s)
   hits=$(awk -v h="$me" -v s="$mes" '!/^[ \t]*(#|$)/ {for (i = 2; i <= NF; i++) {if ($i ~ /^#/) break; if ($i !~ /^localhost(\..*)?$/ && $i != h && $i != h "." && $i != s) {print NR ":" $0; next}}}' /etc/hosts)
@@ -1291,9 +1437,7 @@ sec_updates() {
   if ! grep -vE '^[[:space:]]*#' /etc/crontab | grep -q 'freebsd-update.* cron'; then
     finding WARN "Security updates are not downloaded automatically."
     if ask "Check for them every day (freebsd-update cron)?"; then
-      cp /etc/crontab "$TMP/ct"
-      printf '# Added by ccp-freebsd.sh\n0\t3\t*\t*\t*\troot\tfreebsd-update cron\n' >> "$TMP/ct"
-      put "$TMP/ct" /etc/crontab
+      add_line /etc/crontab "$(printf '# Added by ccp-freebsd.sh\n0\t3\t*\t*\t*\troot\tfreebsd-update cron')"
       finding FIXED "freebsd-update runs every night and mails root when updates are ready."
     fi
   fi
@@ -1354,8 +1498,14 @@ undo() {
     exit 1
   fi
   accounts=0
+  # Modes last: restoring a file also sets its mode
+  { grep -v '^MODE' "$dir/manifest"; grep '^MODE' "$dir/manifest"; } > "$dir/undo"
   while IFS="$TAB" read -r kind f what <&3; do
-    if [ "$kind" = MODE ]; then
+    if [ "$kind" = PF ]; then
+      continue                       # after all files are back, see below
+    elif [ "$kind" = SYSCTL ]; then
+      sysctl "$f=$what" > /dev/null 2>&1 || echo "  NOT restored until a reboot: $f"
+    elif [ "$kind" = MODE ]; then
       if [ -e "$f" ] && chown "${what#* }" "$f" && chmod "${what% *}" "$f"; then echo "  restored mode: $f"; else echo "  NOT restored (mode ${what% *}): $f"; fi
     elif [ "$kind" = NEW ]; then
       rm -f "$f" && echo "  removed: $f"
@@ -1366,13 +1516,17 @@ undo() {
       cp -p "$dir$f" "$f" && echo "  restored: $f"
     fi
     case $kind:$f in FILE:/etc/master.passwd|FILE:/etc/passwd) accounts=1 ;; esac
-  done 3< "$dir/manifest"
+  done 3< "$dir/undo"
+  rm -f "$dir/undo"
   [ $accounts -eq 1 ] && pwd_mkdb -p /etc/master.passwd     # rebuild the databases behind it
   cap_mkdb /etc/login.conf 2>/dev/null
-  grep -q '/etc/pf.conf' "$dir/manifest" && {
-    if [ -s /etc/pf.conf ]; then pfctl -f /etc/pf.conf 2>/dev/null; else pfctl -d 2>/dev/null; fi
-  }
-  echo "Undo finished. Restart changed services or reboot. Not undone: removed packages, passwords of deleted users, cleared file flags."
+  if grep -q "^PF${TAB}off" "$dir/manifest"; then
+    pfctl -d 2>/dev/null; echo "  pf is off again"
+  elif grep -q "^PF${TAB}on" "$dir/manifest"; then
+    pfctl -f /etc/pf.conf 2>/dev/null && echo "  pf uses the old rules again"
+  fi
+  echo "Undo finished. Reboot, so that services start and stop as before."
+  echo "Not undone: removed packages, installed updates, cleared file flags and at jobs."
 }
 
 load_config() {
@@ -1382,7 +1536,8 @@ load_config() {
   while IFS= read -r line <&3 || [ -n "$line" ]; do
     case $line in ''|\#*) continue ;; esac
     key=$(printf '%s' "${line%%=*}" | tr -d '[:space:]')
-    val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*"\{0,1\}//' -e 's/"\{0,1\}[[:space:]]*$//')
+    # The value ends at the closing quote, or at a comment
+    val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e '/^"/!s/[[:space:]]#.*$//' -e 's/^"\([^"]*\)".*/\1/' -e 's/^"//' -e 's/[[:space:]]*$//')
     case $key in
       AUTHORIZED_ADMINS) AUTHORIZED_ADMINS=$(echo "$val" | tr ',' ' ') ;;
       AUTHORIZED_USERS) AUTHORIZED_USERS=$(echo "$val" | tr ',' ' ') ;;
@@ -1391,6 +1546,18 @@ load_config() {
       NEW_PASSWORD) NEW_PASSWORD=$val ;;
     esac
   done 3< "$1"
+}
+
+check_names() {
+  # A typing mistake here would turn a real admin into an "unauthorized user"
+  local u
+  set -f
+  for u in $AUTHORIZED_ADMINS $AUTHORIZED_USERS; do
+    printf '%s' "$u" | grep -qE '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$' && continue
+    echo "This is not a user name: '$u'. Correct the lists and start again." >&2
+    exit 1
+  done
+  set +f
 }
 
 ask_lists() {
@@ -1402,8 +1569,10 @@ ask_lists() {
     echo "$CATALOG" | awk -F'|' -v s="$s" '{n = split($1, a, " "); for (i = 1; i <= n; i++) if (a[i] == s) f = 1; if ($2 == s) f = 1} END {exit !f}' ||
       case $s in router|vpn) ;; *) finding WARN "Critical service '$s' is not known to this script, so it cannot protect it." ;; esac
   done
-  [ "$MODE" = apply ] || return 0
+  [ "$MODE" = apply ] || { check_names; return 0; }
   if [ -n "$CONFIG" ]; then
+    check_names
+    [ "$YES" -eq 1 ] && return 0
     printf 'Is this correct? [Y/n]: '
     { read -r answer < /dev/tty; } 2>/dev/null || answer=n
     case $answer in [Nn]*) echo "Edit $CONFIG and start again."; exit 1 ;; esac
@@ -1413,6 +1582,10 @@ ask_lists() {
   printf '  Authorized admins: '; read -r AUTHORIZED_ADMINS < /dev/tty
   printf '  Authorized users: '; read -r AUTHORIZED_USERS < /dev/tty
   printf '  Critical services: '; read -r CRITICAL_SERVICES < /dev/tty
+  AUTHORIZED_ADMINS=$(echo "$AUTHORIZED_ADMINS" | tr ',' ' ')
+  AUTHORIZED_USERS=$(echo "$AUTHORIZED_USERS" | tr ',' ' ')
+  CRITICAL_SERVICES=$(echo "$CRITICAL_SERVICES" | tr ',' ' ')
+  check_names
 }
 
 main() {
@@ -1451,6 +1624,8 @@ main() {
   trap 'rm -rf "$TMP"' EXIT
   trap 'echo; echo "Stopped. To undo what was done: sh $0 --undo $RUN_ID"; exit 130' INT TERM
   ME=${SUDO_USER:-${DOAS_USER:-$(logname 2>/dev/null || echo root)}}
+
+  in_ssh && IN_SSH=1
 
   [ -n "$CONFIG" ] && load_config "$CONFIG"
   ask_lists

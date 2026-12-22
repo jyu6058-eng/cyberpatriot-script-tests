@@ -334,6 +334,12 @@ backup_file() {
   exit 1
 }
 
+end_line() {
+  # Before adding to a file: make sure its last line is finished
+  [[ -s "$1" && -n "$(tail -c1 "$1")" ]] && echo >> "$1"
+  return 0
+}
+
 make_dirs() {
   # mkdir -p that --undo can take back (it removes these directories if they are empty again)
   local d parent new
@@ -530,9 +536,16 @@ comment_exact() {
 }
 
 admin_has_password() {
-  # False if the person running this could not answer a sudo password prompt
-  [[ -z "$CURRENT_ADMIN" || "$CURRENT_ADMIN" == "root" ]] && return 0
-  [[ "$(passwd -S "$CURRENT_ADMIN" 2>/dev/null | awk '{print $2}')" == P* ]]
+  # False if you, or an authorized admin, could not answer a sudo password prompt (names in NOPW).
+  # "admin_has_password me" only looks at you.
+  local a others="$AUTHORIZED_ADMINS"
+  [[ "${1:-}" == "me" ]] && others=""
+  NOPW=""
+  for a in "$CURRENT_ADMIN" $others; do
+    [[ -n "$a" && "$a" != "root" ]] && id "$a" >/dev/null 2>&1 || continue
+    [[ "$(passwd -S "$a" 2>/dev/null | awk '{print $2}')" == P* ]] || in_list "$a" "$NOPW" || NOPW+=" $a"
+  done
+  [[ -z "$NOPW" ]]
 }
 
 is_human_account() {
@@ -871,6 +884,17 @@ restart_or_rollback() {
     fi
   fi
   return 1
+}
+
+in_ssh() {
+  # sudo and su drop SSH_CONNECTION, so also look at the parent processes and open connections
+  local p=$$
+  [[ -n "${SSH_CONNECTION:-}" ]] && return 0
+  while [[ "$p" =~ ^[0-9]+$ ]] && (( p > 1 )); do
+    [[ "$(ps -o comm= -p "$p" 2>/dev/null)" == sshd* ]] && return 0
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  ss -tnpH state established 2>/dev/null | grep -q '"sshd'
 }
 
 restart_active() {
@@ -1647,7 +1671,8 @@ load_config_file() {
   while IFS='=' read -r key val || [[ -n "$key" ]]; do   # also a last line without a newline
     key="$(echo "$key" | xargs 2>/dev/null || true)"
     [[ -z "$key" || "$key" == \#* ]] && continue
-    val="$(echo "$val" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+    # The value ends at the closing quote, or at a comment
+    val="$(printf '%s' "$val" | tr -d '\r' | sed -E 's/^[[:space:]]+//; /^"/!s/[[:space:]]#.*$//; s/^"([^"]*)".*/\1/; s/^"//; s/[[:space:]]+$//')"
     case "$key" in
       AUTHORIZED_ADMINS)   AUTHORIZED_ADMINS="$(normalize_list "$val")" ;;
       AUTHORIZED_USERS)    AUTHORIZED_USERS="$(normalize_list "$val")" ;;
@@ -1789,6 +1814,17 @@ confirm_scenario_inputs() {
     [[ -n "$AUTHORIZED_ADMINS" ]] && README_LOADED=1
   fi
 
+  # A typing mistake would turn a real admin into an "unauthorized user"
+  local nm
+  set -f
+  for nm in $AUTHORIZED_ADMINS $AUTHORIZED_USERS; do
+    if [[ ! "$nm" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}\$?$ ]]; then
+      echo "This is not a user name: '$nm'. Correct the lists and start again." >&2
+      exit 1
+    fi
+  done
+  set +f
+
   # Always ensure current admin is protected
   if [[ -n "$CURRENT_ADMIN" && -n "$AUTHORIZED_ADMINS" ]] && ! in_list "$CURRENT_ADMIN" "$AUTHORIZED_ADMINS"; then
     AUTHORIZED_ADMINS="$AUTHORIZED_ADMINS $CURRENT_ADMIN"
@@ -1899,7 +1935,7 @@ sec_users() {
   for u in $all_auth; do
     if ! id "$u" >/dev/null 2>&1; then
       finding WARN "Authorized user '$u' from README does not exist on the system."
-      if ask_yes_no "Create missing authorized user '$u'?"; then
+      if ask_yes_no "Create missing authorized user '$u'? Check the spelling first!" destructive; then
         backup_file /etc/passwd; backup_file /etc/shadow; backup_file /etc/group
         adduser --disabled-password --gecos "" "$u" >/dev/null 2>&1 && finding FIXED "Created user $u."
       fi
@@ -2123,8 +2159,8 @@ sec_users() {
       finding SKIP "Refusing to lock root because script was not run via sudo."
     elif ! grep -qxE 'sudo|admin|wheel' < <(id -nG "$SUDO_USER" 2>/dev/null | tr ' ' '\n'); then
       finding SKIP "Refusing to lock root because $SUDO_USER is not in sudo/admin/wheel."
-    elif ! admin_has_password; then
-      finding SKIP "Not locking root: $SUDO_USER has no password, so you could be locked out. Set one with 'passwd $SUDO_USER' first."
+    elif ! admin_has_password me; then
+      finding SKIP "Not locking root: no password is set for:$NOPW. They could be locked out. Set one with 'passwd NAME' first."
     elif ask_yes_no "Lock the root password (passwd -l root)?"; then
       backup_file /etc/shadow
       passwd -l root >/dev/null 2>&1 && finding FIXED "Locked root password."
@@ -2203,12 +2239,14 @@ configure_lockout() {
     ' "$ca" > "$tmp" && cat "$tmp" > "$ca" || EDIT_ERR=1
     rm -f "$tmp"
 
+    end_line "$cacct"
     grep -q 'pam_faillock\.so' "$cacct" || printf 'account\trequired\t\t\tpam_faillock.so\n' >> "$cacct"
     finding FIXED "Configured pam_faillock (deny=5, unlock_time=900) in faillock.conf, common-auth, common-account."
   elif find_pam_module pam_tally2.so; then
     backup_file "$ca"
     backup_file "$cacct"
     sed_i '0,/^[[:space:]]*auth[[:space:]]/s//auth\trequired\t\t\tpam_tally2.so onerr=fail audit deny=5 unlock_time=900\n&/' "$ca"
+    end_line "$cacct"
     grep -q 'pam_tally2\.so' "$cacct" || printf 'account\trequired\t\t\tpam_tally2.so\n' >> "$cacct"
     finding FIXED "Configured pam_tally2 (deny=5, unlock_time=900) in common-auth and common-account."
   else
@@ -2484,7 +2522,7 @@ sec_sudoers() {
       finding HIGH "Risky sudoers rules in $f:"
       printf '%s\n' "$bad_lines" | sed 's/^/    /' | tee -a "$REPORT_FILE"
       if ! admin_has_password && [[ "$bad_lines" == *NOPASSWD* || "$bad_lines" == *!authenticate* ]]; then
-        finding SKIP "Not changing $f: $CURRENT_ADMIN has no password, so sudo would stop working. Set one with 'passwd $CURRENT_ADMIN' first."
+        finding SKIP "Not changing $f: no password is set for:$NOPW. sudo would stop working for them. Set one with 'passwd NAME' first."
       elif ask_yes_no "Sanitize risky sudoers lines in $f (strip NOPASSWD, comment out !authenticate/LD_PRELOAD/!env_reset)?"; then
         tmp="$(mktemp)"
         cp -a "$f" "$tmp"
@@ -2842,9 +2880,9 @@ sec_firewall() {
   allow_ports+=" $EXTRA_PORTS"
   # Closing SSH while somebody works through it locks them out
   local fw_risk=""
-  if [[ -n "${SSH_CONNECTION:-}" ]]; then
-    allow_ports+=" ${SSH_CONNECTION##* }/tcp"
-    finding INFO "You are connected through SSH: port ${SSH_CONNECTION##* } stays open."
+  if in_ssh; then
+    allow_ports+=" $(sshd_ports)"
+    finding INFO "Somebody is connected through SSH (probably you): its port stays open."
   elif ! is_critical_service ssh && { pgrep -x sshd >/dev/null 2>&1 || unit_active ssh || unit_active ssh.socket; }; then
     finding WARN "SSH is running but is not in your critical services: the firewall would close it."
     fw_risk="destructive"
@@ -2978,7 +3016,9 @@ sec_ssh() {
   if ! is_critical_service ssh; then
     if unit_active ssh || unit_active sshd || unit_enabled ssh || unit_enabled sshd; then
       finding WARN "SSH service is active/enabled, but NOT listed in Critical Services."
-      if ask_yes_no "Stop and disable SSH service (ssh, sshd, ssh.socket)?" destructive; then
+      if in_ssh; then
+        finding SKIP "Not offering to turn SSH off: somebody is connected through it (probably you)."
+      elif ask_yes_no "Stop and disable SSH service (ssh, sshd, ssh.socket)?" destructive; then
         stop_units ssh.socket ssh sshd
         finding FIXED "Stopped and disabled SSH."
         return 0
@@ -3071,6 +3111,19 @@ EOF
         finding INFO "ssh.socket is active — changes apply on new SSH connections (run 'systemctl daemon-reload && systemctl restart ssh.socket' if Port changed)."
       else
         systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      fi
+      local ssh_left=""
+      SSHD_T="$(sshd -T 2>/dev/null || echo unavailable)"
+      if [[ "$SSHD_T" != "unavailable" ]]; then
+        for d in "${directives[@]}"; do
+          k="${d%% *}"; v="${d#* }"
+          v="${v,,}"; [[ "$k" == "Protocol" ]] && continue
+          [[ -z "$(sshd_value "$k")" || "$(sshd_value "$k")" == "$v" ]] || ssh_left+=" $k=$(sshd_value "$k")"
+        done
+      fi
+      if [[ -n "$ssh_left" ]]; then
+        finding HIGH "Another file still overrides these SSH settings (look at the Include lines):$ssh_left"
+        EDIT_ERR=1
       fi
       finding FIXED "Hardened /etc/ssh/sshd_config (validated with sshd -t)."
     else
@@ -3930,6 +3983,7 @@ sec_kernel() {
     # Disable core dumps in limits.conf, limits.d, and systemd coredump.conf
     if [[ -f /etc/security/limits.conf ]]; then
       backup_file /etc/security/limits.conf
+      end_line /etc/security/limits.conf
       grep -qE '^[[:space:]]*\*[[:space:]]+hard[[:space:]]+core[[:space:]]+0' /etc/security/limits.conf \
         || printf '* hard core 0\n' >> /etc/security/limits.conf
     fi
@@ -4851,6 +4905,7 @@ sec_updates() {
             sed_i 's|^[[:space:]]*(deb[[:space:]]+cdrom:.*)|# DISABLED-BY-CCP: \1|' /etc/apt/sources.list
           fi
           local rline
+          end_line /etc/apt/sources.list
           for rline in "${missing_repos[@]}"; do
             printf '%s\n' "$rline" >> /etc/apt/sources.list || EDIT_ERR=1
           done
@@ -4878,6 +4933,7 @@ sec_updates() {
               sed_i 's|^[[:space:]]*(deb[[:space:]]+cdrom:.*)|# DISABLED-BY-CCP: \1|' /etc/apt/sources.list
             fi
             local rline
+            end_line /etc/apt/sources.list
             for rline in "${u_missing[@]}"; do
               printf '%s\n' "$rline" >> /etc/apt/sources.list || EDIT_ERR=1
             done

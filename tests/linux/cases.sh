@@ -188,6 +188,10 @@ truth)
   run NOPE --audit --only ssh
   check "sshd_config with Key=value is understood" out 'root login'
   check "...in Match blocks too" out 'Match block'
+  printf 'Include /etc/ssh/extra.conf\nUsePAM yes\n' > /etc/ssh/sshd_config; echo 'PermitEmptyPasswords yes' > /etc/ssh/extra.conf; mkdir -p /run/sshd
+  run 'Harden /etc/ssh' --apply --only ssh
+  check "a setting from another included file is not called FIXED" out '^\[HIGH\].*PermitEmptyPasswords=yes'
+  check "...no FIXED" no out '^\[FIXED\].*Hardened'
   for i in $(seq 70); do : > "/home/bob/w$i"; done; chmod 666 /home/bob/w*
   run 'world-writable bit' --apply --only permissions
   check "all 70 world-writable files are fixed" test "$(find /home/bob -perm -0002 -type f | wc -l)" = 0
@@ -213,7 +217,9 @@ lockout)
   echo 'Defaults:carol !authenticate' > /etc/sudoers.d/91-x; chmod 440 /etc/sudoers.d/91-x; sed -i 's/NOPASSWD://' /etc/sudoers.d/90-cloud
   run NOPE --apply --yes --only sudoers; check "...also when the rule is !authenticate" su carol -c 'sudo -n true'
   rm /etc/sudoers.d/91-x; echo 'carol ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-cloud
-  echo 'carol:Good!Pass2026x' | chpasswd -c SHA512; run NOPE --apply --yes --only users,sudoers
+  echo 'carol:Good!Pass2026x' | chpasswd -c SHA512
+  run NOPE --apply --yes --only sudoers; check "...and while another admin (alice) has none" out 'no password is set for: alice'
+  echo 'alice:Good!Pass2026x' | chpasswd -c SHA512; run NOPE --apply --yes --only users,sudoers
   check "with a password, NOPASSWD is removed" no grep -qE '^[^#]*NOPASSWD' /etc/sudoers.d/90-cloud
   unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\n' > /root/t.conf
   run NOPE --apply --yes --only firewall
@@ -306,6 +312,12 @@ H
   HAS_SYSTEMD=1
   systemctl() { case "$1" in is-active) [[ "$3" == mysql ]] ;; restart) echo "$2" >> /tmp/restarted ;; esac; }
   restart_active /tmp/x mariadb mysql
+  check "no SSH connection here" is "$(env -u SSH_CONNECTION bash -c 'source "$1"; in_ssh || echo none' x "$S")" none
+  cp /bin/bash /tmp/sshd; check "SSH is noticed without SSH_CONNECTION (sudo, su)" is "$(env -u SSH_CONNECTION /tmp/sshd -c 'source "$1"; in_ssh && echo found' x "$S")" found
+  printf 'AUTHORIZED_ADMINS="alice"   # the captain\r\nAUTHORIZED_USERS=bob # member\nCRITICAL_SERVICES="ssh, apache2"' > /tmp/c.conf
+  load_config_file /tmp/c.conf; check "comments after config values are ignored" is "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS|$CRITICAL_SERVICES" "alice|bob|ssh apache2"
+  printf 'AUTHORIZED_ADMINS="ali;ce"\n' > /tmp/c.conf; bash "$S" --audit --config /tmp/c.conf --only users > /tmp/out 2>&1; check "a name that cannot be right stops the run" out 'not a user name'
+  printf 'last line' > /tmp/l; end_line /tmp/l; echo new >> /tmp/l; check "adding to a file without a final newline" test "$(wc -l < /tmp/l)" = 2
   systemctl() { [[ "$1" == is-enabled ]] && echo alias; }
   check "an alias unit does not count as enabled" no unit_enabled nfs-kernel-server
   check "MySQL is restarted when MariaDB is absent" grep -qx mysql /tmp/restarted
