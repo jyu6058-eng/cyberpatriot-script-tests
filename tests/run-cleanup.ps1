@@ -18,6 +18,8 @@ function Save-State([string]$out) {
     foreach ($f in $files) { $L.Add("file $f " + $(if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f).Hash } else { 'missing' })) }
     $L.Add("videos $(@(Get-ChildItem C:\Users\Public\Videos -Filter clip*.mp4 -ErrorAction SilentlyContinue).Count)")
     $L.Add("ftp anonymous $((Get-ItemProperty 'IIS:\Sites\CI FTP' -Name ftpServer.security.authentication.anonymousAuthentication.enabled).Value)")
+    foreach ($c in 'controlChannelPolicy', 'dataChannelPolicy') { $L.Add("ftp $c $(Get-ItemProperty 'IIS:\Sites\CI FTP' -Name "ftpServer.security.ssl.$c")") }
+    $L.Add("ftp logging $((Get-ItemProperty 'IIS:\Sites\CI FTP' -Name ftpServer.logFile.enabled).Value)")
     Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization/add' | ForEach-Object { $L.Add("ftp rule $($_.accessType) $($_.users) $($_.permissions)") }
     foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') { Get-ChildItem $r | Sort-Object PSChildName | ForEach-Object { $L.Add("program $($_.PSChildName) $($_.GetValue('DisplayName',''))") } }
     $L | Set-Content -LiteralPath $out -Encoding UTF8

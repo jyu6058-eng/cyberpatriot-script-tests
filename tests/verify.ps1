@@ -399,6 +399,8 @@ if ($ran) {
         ,@('cleanup-startup', 'Startup folder script moved', '^file .*update\.bat (?!missing)')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
         ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
+        ,@('ftp-ssl-optional', 'FTP encryption required', '^ftp (control|data)ChannelPolicy SslAllow')
+        ,@('ftp-ssl-optional', 'FTP logging on', '^ftp logging False')
     )
     foreach ($g in $gone) {
         if (-not (Planted $g[0])) { Rec $K $g[1] $null "not planted ($($g[0]))"; continue }
@@ -420,11 +422,11 @@ if ($ran) {
     Rec $K 'Scoring engines never offered' (-not (Has ($cp + $ca) '\[[!?]\].*(phocus|CSSClient|magistrate)'))
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp (anonymous|rule)' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })
-    Rec $K 'UNDO.txt puts everything back (except uninstalled software)' ($d.Count -eq 0 -and -not (Has $cu 'UNDO ERROR')) (Short $d)
+    Rec $K 'UNDO.txt puts everything back (except uninstalled software)' ($d.Count -eq 0 -and -not (Has $cu 'UNDO ERROR')) "$(Short $d) $((@($cu | Where-Object { $_ -match 'UNDO ERROR' }) | Select-Object -First 2) -join ' | ')"
 }
 
 # ---------------------------------------------------------------- report
