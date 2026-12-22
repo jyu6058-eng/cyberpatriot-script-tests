@@ -589,7 +589,7 @@ if (Want 'ftp') {
             if (-not @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'ftp' }).Count) { continue }
             $sp = "IIS:\Sites\$($site.Name)"
             if (Get-IisValue $sp $auth) { $list += New-Entry "$($site.Name): anonymous login is ON   (will be turned off)" $true @{ Fix = 'anon'; Site = $site.Name } }
-            foreach ($rule in Get-FtpWriteRules $site.Name) { $list += New-Entry "$($site.Name): '$($rule.users)' may WRITE   (will become read-only)" $true @{ Fix = 'write'; Site = $site.Name; User = "$($rule.users)" } }
+            foreach ($rule in Get-FtpWriteRules $site.Name) { $list += New-Entry "$($site.Name): '$($rule.users)' may WRITE   (will become read-only)" $true @{ Fix = 'write'; Site = $site.Name; User = "$($rule.users)"; Old = "$($rule.permissions)" } }
             if ("$(Get-IisValue $sp $ssl)" -notin 'SslRequire', '1') {
                 if (Get-IisValue $sp 'ftpServer.security.ssl.serverCertHash') { $list += New-Entry "$($site.Name): encryption is optional   (will be required; old FTP clients stop working)" $false @{ Fix = 'ssl'; Site = $site.Name } }
                 else { Say "    $($site.Name): encryption is not required, and the site has no certificate yet. Add one first: IIS Manager > the site > FTP SSL Settings" 'Yellow' }
@@ -599,14 +599,18 @@ if (Want 'ftp') {
         $picked = @(Pick $list 'Fix')
         $config = "$env:windir\System32\inetsrv\config\applicationHost.config"
         if ($picked.Count) { Copy-Item -LiteralPath $config -Destination (Join-Path $backup 'applicationHost.config') -Force }
-        $undo = "Copy-Item -LiteralPath $(Q (Join-Path $backup 'applicationHost.config')) -Destination $(Q $config) -Force   # puts ALL IIS and FTP settings back"
+        # Each undo reverses only its own setting. The copy of applicationHost.config is a last resort: it would also undo later IIS fixes.
+        $load = 'Import-Module WebAdministration; '
+        $sslNumber = @{ 'SslAllow' = 0; 'SslRequire' = 1; 'SslRequireCredentialsOnly' = 2; 'SslDeny' = 2 }
         foreach ($it in $picked) {
             $sn = $it.Data.Site; $sp = "IIS:\Sites\$sn"
             switch ($it.Data.Fix) {
-                'anon'  { Do-It "${sn}: anonymous login off" { Set-ItemProperty $sp -Name $auth -Value $false -ErrorAction Stop } { -not (Get-IisValue $sp $auth) } $undo }
-                'ssl'   { Do-It "${sn}: encryption required" { Set-ItemProperty $sp -Name $ssl -Value 1 -ErrorAction Stop; Set-ItemProperty $sp -Name $sslData -Value 1 -ErrorAction Stop } { "$(Get-IisValue $sp $ssl)" -in 'SslRequire', '1' } $undo }
-                'log'   { Do-It "${sn}: logging on" { Set-ItemProperty $sp -Name ftpServer.logFile.enabled -Value $true -ErrorAction Stop } { "$(Get-IisValue $sp 'ftpServer.logFile.enabled')" -eq 'True' } $undo }
-                'write' { $fu = $it.Data.User; Do-It "${sn}: '$fu' is read-only" { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $sn -Filter "system.ftpServer/security/authorization/add[@users='$fu']" -Name permissions -Value 'Read' -ErrorAction Stop } { @(Get-FtpWriteRules $sn).Count -eq 0 } $undo }
+                'anon'  { Do-It "${sn}: anonymous login off" { Set-ItemProperty $sp -Name $auth -Value $false -ErrorAction Stop } { -not (Get-IisValue $sp $auth) } "${load}Set-ItemProperty $(Q $sp) -Name $auth -Value `$true" }
+                'ssl'   { $c0 = "$(Get-IisValue $sp $ssl)"; $d0 = "$(Get-IisValue $sp $sslData)"; if ($sslNumber.ContainsKey($c0)) { $c0 = $sslNumber[$c0] }; if ($sslNumber.ContainsKey($d0)) { $d0 = $sslNumber[$d0] }
+                          Do-It "${sn}: encryption required" { Set-ItemProperty $sp -Name $ssl -Value 1 -ErrorAction Stop; Set-ItemProperty $sp -Name $sslData -Value 1 -ErrorAction Stop } { "$(Get-IisValue $sp $ssl)" -in 'SslRequire', '1' } "${load}Set-ItemProperty $(Q $sp) -Name $ssl -Value $c0; Set-ItemProperty $(Q $sp) -Name $sslData -Value $d0" }
+                'log'   { Do-It "${sn}: logging on" { Set-ItemProperty $sp -Name ftpServer.logFile.enabled -Value $true -ErrorAction Stop } { "$(Get-IisValue $sp 'ftpServer.logFile.enabled')" -eq 'True' } "${load}Set-ItemProperty $(Q $sp) -Name ftpServer.logFile.enabled -Value `$false" }
+                'write' { $fu = $it.Data.User; $ff = "system.ftpServer/security/authorization/add[@users='$fu']"
+                          Do-It "${sn}: '$fu' is read-only" { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $sn -Filter $ff -Name permissions -Value 'Read' -ErrorAction Stop } { @(Get-FtpWriteRules $sn | Where-Object { "$($_.users)" -eq $fu }).Count -eq 0 } "${load}Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $(Q $sn) -Filter $(Q $ff) -Name permissions -Value $(Q $it.Data.Old)" }
             }
         }
     }

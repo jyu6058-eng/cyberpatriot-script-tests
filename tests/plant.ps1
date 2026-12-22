@@ -412,6 +412,16 @@ Plant 'ftp-anyone-write' {
 }
 
 # ---------- for Cleanup.ps1
+Plant 'ftp-ssl-optional' {
+    # A certificate is there, but encryption is optional: Cleanup offers to require it
+    Import-Module WebAdministration
+    $cert = New-SelfSignedCertificate -DnsName 'ci.test' -CertStoreLocation Cert:\LocalMachine\My
+    $s = 'IIS:\Sites\CI FTP'
+    Set-ItemProperty $s -Name ftpServer.security.ssl.serverCertHash -Value $cert.GetCertHashString()
+    foreach ($c in 'controlChannelPolicy', 'dataChannelPolicy') { Set-ItemProperty $s -Name "ftpServer.security.ssl.$c" -Value 0 }
+    Set-ItemProperty $s -Name ftpServer.logFile.enabled -Value $false
+    if ("$(Get-ItemProperty $s -Name ftpServer.security.ssl.controlChannelPolicy)" -notmatch 'SslAllow|^0$') { throw 'SSL policy did not stick' }
+}
 Plant 'cleanup-software' {
     # Fake entries whose "uninstaller" removes the entry. One needs clicking, one is silent.
     $u = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
