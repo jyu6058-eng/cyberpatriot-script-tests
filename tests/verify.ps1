@@ -442,7 +442,7 @@ if ($ran) {
     if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
     if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
     if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
-    Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'run Harden\.ps1 once more')
+    Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
     $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })

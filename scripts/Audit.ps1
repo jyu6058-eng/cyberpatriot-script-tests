@@ -204,6 +204,7 @@ if (-not $isDC) {
         @{n='PwdExpires';e={ if ($_.PasswordExpires) { $_.PasswordExpires.ToString('yyyy-MM-dd') } else { 'NEVER' } }},
         @{n='LastLogon';e={ if ($_.LastLogon) { $_.LastLogon.ToString('yyyy-MM-dd') } else { '' } }},
         Description)
+    $flag = @{}; foreach ($w in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE') { $flag["$($w.SID)"] = $w }
     foreach ($u in $users) {
         $rid = $u.SID.Value.Split('-')[-1]
         if ($u.Name -match $engineUserRx) { Info "User '$($u.Name)': scoring engine account - leave it alone"; continue }
@@ -211,7 +212,8 @@ if (-not $isDC) {
         if ($rid -eq '501' -and $u.Enabled)        { Flag "Guest account (renamed or not: '$($u.Name)') is ENABLED" }
         if ($rid -eq '500' -and $u.Enabled -and $me.User.Value -notlike '*-500') { Check "Built-in Administrator '$($u.Name)' is enabled (disable it unless README says otherwise)" }
         if ($u.Enabled -and -not $u.PasswordRequired) { Flag "User '$($u.Name)' does not require a password" }
-        if ($u.Enabled -and -not $u.PasswordExpires -and $rid -notin '500','501','503','504') { Check "User '$($u.Name)' password never expires" }
+        $w = $flag[$u.SID.Value]   # Get-LocalUser shows no expiry date for a blank password, so ask Windows for the flag itself
+        if ($u.Enabled -and -not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -and $rid -notin '500','501','503','504') { Check "User '$($u.Name)' password never expires" }
         if ($u.Enabled -and -not $u.UserMayChangePassword -and $rid -notin '501','503','504') { Check "User '$($u.Name)' cannot change their password" }
     }
 

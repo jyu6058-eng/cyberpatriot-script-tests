@@ -212,9 +212,12 @@ if ($missingTools.Count) {
 # Windows refuses to change the flags of an account with a BLANK password once a minimum password length is set (System
 # Hardening 9: 20 of 25 users failed). So local users are done first, and tried again near the end.
 function Set-LocalUserFlags([switch]$Last) {
+    # The flags come from Win32_UserAccount: Get-LocalUser shows no expiry DATE for a blank password, even when the flag is right
+    $flag = @{}; foreach ($w in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE' -ErrorAction SilentlyContinue) { $flag["$($w.SID)"] = $w }
     foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
         if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
-        if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
+        $w = $flag[$u.SID.Value]
+        if (-not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -or -not $u.UserMayChangePassword) {
             $what = "user $($u.Name): password expires, user may change password"
             if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
             else {
