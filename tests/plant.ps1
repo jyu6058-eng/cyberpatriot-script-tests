@@ -77,6 +77,8 @@ Plant 'guest-enabled'       { Get-LocalUser | Where-Object { $_.SID.Value -like 
 # ---------- account policy + user rights (secedit)
 Plant 'weak-policy' {
     $hackerSid = (Get-LocalUser hacker).SID.Value
+    $engine = Get-LocalUser magistrate -ErrorAction SilentlyContinue
+    $engineEntry = if ($engine) { ",*$($engine.SID.Value)" } else { '' }   # a scoring engine's account may hold rights: never flag it
     $inf = @"
 [Unicode]
 Unicode=yes
@@ -95,6 +97,8 @@ ClearTextPassword = 1
 [Privilege Rights]
 SeTcbPrivilege = *$hackerSid
 SeDebugPrivilege = *S-1-5-32-544,*S-1-1-0
+SeTakeOwnershipPrivilege = *S-1-5-32-544,*$hackerSid
+SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-551,*S-1-5-32-559,*S-1-5-32-568$engineEntry
 "@
     $inf | Set-Content -Path "$env:TEMP\plant.inf" -Encoding Unicode
     secedit /configure /db "$env:TEMP\plant.sdb" /cfg "$env:TEMP\plant.inf" /areas SECURITYPOLICY USER_RIGHTS /quiet | Out-Null

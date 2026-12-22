@@ -27,6 +27,7 @@ $detect = @(
     ,@('weak-policy','Reversible encryption on','ClearTextPassword\s+= 1',$true,'b')
     ,@('weak-policy','Act as OS given to a user','SeTcbPrivilege should be assigned to NO ONE',$true,'b')
     ,@('weak-policy','Debug programs given to Everyone','^\[!\] SeDebugPrivilege',$true,'b')
+    ,@('weak-policy','Take ownership given to a local user (exported by name)','^\[!\] SeTakeOwnershipPrivilege\s.*\bhacker\b',$true,'b')
     ,@('audit-cleared','Auditing turned off','audit subcategories have No Auditing',$true,'b')
     ,@('reg-lsa','Anonymous enumeration allowed','anonymous enumeration of SAM accounts and shares\s+= 0',$true,'b')
     ,@('reg-lsa','LM auth level 2','LAN Manager auth level.*= 2',$true,'b')
