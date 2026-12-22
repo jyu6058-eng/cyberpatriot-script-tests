@@ -210,6 +210,9 @@ lockout)
   check "root is not locked then" grep -q '^root:\$' /etc/shadow
   check "admin with a low UID keeps the shell" grep -qE '^carol:.*:/bin/bash$' /etc/passwd
   check "last config line without a newline is read" out 'Critical Services: +ssh'
+  echo 'Defaults:carol !authenticate' > /etc/sudoers.d/91-x; chmod 440 /etc/sudoers.d/91-x; sed -i 's/NOPASSWD://' /etc/sudoers.d/90-cloud
+  run NOPE --apply --yes --only sudoers; check "...also when the rule is !authenticate" su carol -c 'sudo -n true'
+  rm /etc/sudoers.d/91-x; echo 'carol ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-cloud
   echo 'carol:Good!Pass2026x' | chpasswd -c SHA512; run NOPE --apply --yes --only users,sudoers
   check "with a password, NOPASSWD is removed" no grep -qE '^[^#]*NOPASSWD' /etc/sudoers.d/90-cloud
   unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\n' > /root/t.conf
@@ -245,6 +248,27 @@ distro)
   check "$ID: stock sudoers files are left alone" test "$b" = "$(cat /etc/sudoers.d/* | md5sum)"
   check "$ID: no HIGH or CRITICAL there" no out '^\[(HIGH|CRITICAL)'
   ;;
+purge)
+  conf ssh; echo mine > /etc/apache2/sites-available/shop.conf; F="$(find /etc/dovecot -type f | wc -l)"
+  n() { find /etc/apache2 /etc/dovecot 2>/dev/null | wc -l; }; b="$(n)"
+  load; MODE=apply; ask_yes_no() { return 0; }; remove_packages apache2 dovecot-core > /tmp/out
+  check "(plant) the packages are gone" no pkg_installed apache2
+  check "(plant) their configuration is gone" test "$(n)" -lt "$b"
+  ( run_undo "$RUN_ID" ) > /tmp/undo 2>&1
+  check "--undo brings back /etc/apache2, also next to a file of your own" test "$(find /etc/apache2 -name apache2.conf | wc -l)" = 1
+  check "--undo brings back /etc/dovecot" test "$(find /etc/dovecot -type f 2>/dev/null | wc -l)" = "$F"
+  check "nothing is missing" test "$(n)" = "$b"
+  ;;
+firewall)
+  conf ssh; check "(before) UFW is off" grep -q '^ENABLED=no' /etc/ufw/ufw.conf
+  run 'Enforce UFW' --apply --only firewall
+  check "UFW is on" grep -q 'Status: active' < <(ufw status)
+  check "incoming traffic is blocked" grep -q 'Default: deny (incoming)' < <(ufw status verbose)
+  check "SSH stays open" grep -qE '^22/tcp +ALLOW' < <(ufw status)
+  bash "$S" --undo "$(last_run)" --no-color </dev/null > /tmp/undo
+  check "--undo turns UFW off again" grep -q 'Status: inactive' < <(ufw status)
+  check "--undo removes the rules" no grep -q '22/tcp' < <(ufw show added)
+  ;;
 unit)
   load; MODE=apply
   is() { [[ "$1" == "$2" ]]; }
@@ -274,10 +298,16 @@ H
 H
   parse_readme_file /tmp/t.html
   check "README tables" is "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS" "jim pam|dwight"
+  printf '<h3>Authorized Administrators</h3>\n<table>\n<tr>\n <th>\n  Name</th>\n <th>Password</th>\n</tr>\n<tr>\n <td><p>jim</p></td>\n <td>hunter2</td>\n</tr>\n</table>\n<h3>Critical Services</h3><ul>\n<li>Domain Name Service</li>\n<li>File sharing</li></ul>' > /tmp/m.html
+  parse_readme_file /tmp/m.html; check "README tables over several lines: no passwords as users" is "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS" "jim|"
+  printf '<table><tr><td>\n<h3>Authorized Administrators</h3><pre>\nalice (you)\n\tpassword: abc\ncarol\n</pre>\n<h3>Critical Services</h3><ul>\n<li>Domain Name Service</li>\n<li>File sharing</li></ul></td></tr></table>' > /tmp/l.html
+  parse_readme_file /tmp/l.html; check "README inside a layout table" is "$AUTHORIZED_ADMINS" "alice carol"
   for s in bind9 samba; do check "$s is recognised from a description" is_critical_service $s; done
   HAS_SYSTEMD=1
   systemctl() { case "$1" in is-active) [[ "$3" == mysql ]] ;; restart) echo "$2" >> /tmp/restarted ;; esac; }
   restart_active /tmp/x mariadb mysql
+  systemctl() { [[ "$1" == is-enabled ]] && echo alias; }
+  check "an alias unit does not count as enabled" no unit_enabled nfs-kernel-server
   check "MySQL is restarted when MariaDB is absent" grep -qx mysql /tmp/restarted
   echo one > /tmp/exists; record_created_file /tmp/exists
   check "undo will not delete a file that already existed" no grep -q $'^CREATED\t/tmp/exists' "$MANIFEST"

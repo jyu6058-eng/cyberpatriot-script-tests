@@ -5,7 +5,7 @@
 # Mint's own package repository and base files.
 set -uo pipefail
 V="${1:-ubuntu24}"; REPO="$(cd "$(dirname "$0")/../.." && pwd)"; SCRIPT="$(realpath "${2:-$REPO/scripts/ccp-script.sh}")"
-TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo distro unit)
+TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro unit)
 PKGS="python3 sudo procps iproute2 cron libpam-pwquality cracklib-runtime pamtester openssh-server apache2 nginx samba dovecot-core ufw file gawk vim lightdm lightdm-gtk-greeter hydra netcat-openbsd"
 SETUP=""
 case "$V" in
@@ -25,7 +25,8 @@ $SETUP
 RUN apt-get update -q && apt-get install -y -q --allow-downgrades --no-install-recommends $PKGS
 D
 OUT="$(mktemp -d)"
-printf '%s\n' "${TESTS[@]}" | xargs -P 4 -I{} sh -c 'timeout 150 docker run --rm --network host -v "$1:/repo:ro" -v "$2:/s.sh:ro" -e SCRIPT=/s.sh "$3" bash /repo/tests/linux/cases.sh {} > "$4/{}" 2>&1 || echo "GROUP {} FAILED" >> "$4/{}"' _ "$REPO" "$SCRIPT" "ccp-test:$V" "$OUT"
+# The firewall group may change firewall rules, so it never gets the network of this computer
+printf '%s\n' "${TESTS[@]}" | xargs -P 4 -I{} sh -c 'net="--network host"; [ {} = firewall ] && net="--network none --cap-add NET_ADMIN"; timeout 150 docker run --rm $net -v "$1:/repo:ro" -v "$2:/s.sh:ro" -e SCRIPT=/s.sh "$3" bash /repo/tests/linux/cases.sh {} > "$4/{}" 2>&1 || echo "GROUP {} FAILED" >> "$4/{}"' _ "$REPO" "$SCRIPT" "ccp-test:$V" "$OUT"
 for g in "${TESTS[@]}"; do echo "== $g"; grep -E '^(PASS|FAIL|GROUP)' "$OUT/$g"; done
 P="$(cat "$OUT"/* | grep -c '^PASS')"; F="$(cat "$OUT"/* | grep -cE '^(FAIL|GROUP)')"
 echo "$V: $P passed, $(cat "$OUT"/* | grep -c '^FAIL') failed. Full output: $OUT"

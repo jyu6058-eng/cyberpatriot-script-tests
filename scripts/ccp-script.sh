@@ -311,7 +311,7 @@ ask_yes_no() {
   local ans=""
   if [[ -t 0 ]]; then
     read -r -p "${C_YLW}? ${prompt} [y/N]: ${C_RST}" ans || return 1
-  elif [[ -r /dev/tty ]]; then
+  elif { : </dev/tty; } 2>/dev/null; then
     read -r -p "${C_YLW}? ${prompt} [y/N]: ${C_RST}" ans </dev/tty || return 1
   else
     read -r ans || return 1
@@ -324,6 +324,10 @@ ask_yes_no() {
 # -----------------------------------------------------------------------------
 backup_file() {
   # Without a copy nothing may be changed, so a failed backup stops the run
+  case "$1" in   # files that change together
+    /etc/group) try_backup /etc/gshadow ;;
+    /etc/passwd) try_backup /etc/subuid; try_backup /etc/subgid ;;
+  esac
   try_backup "$1" && return 0
   finding CRITICAL "Could not back up $1 (disk full?). Stopping here; nothing else was changed."
   echo "  Undo what was done so far with: sudo bash $0 --undo $RUN_ID" >&2
@@ -446,20 +450,28 @@ run_undo() {
       echo "  NOT restored (copy is missing): $src"
       continue
     fi
-    if [[ "$kind" == "FILE" && -f "$dst" ]]; then
-      cp -a "$dst" "$src"
-      chmod "$mode" "$src" 2>/dev/null || true
-      chown "$owner" "$src" 2>/dev/null || true
+    if [[ "$kind" == "FILE" ]]; then
+      mkdir -p "$(dirname "$src")" 2>/dev/null
+      if [[ -d "$dst" ]]; then
+        # Also when the directory still exists, e.g. because it held a file of your own
+        mkdir -p "$src" 2>/dev/null
+        cp -a "$dst/." "$src/" 2>/dev/null
+      else
+        cp -a "$dst" "$src" 2>/dev/null
+      fi || { echo "  NOT restored (could not write): $src"; continue; }
+      chown "$owner" "$src" 2>/dev/null
+      chmod "$mode" "$src" 2>/dev/null
       echo "  Restored: $src (mode $mode)"
-    elif [[ "$kind" == "FILE" && -d "$dst" && ! -e "$src" ]]; then
-      cp -a "$dst" "$src"
-      echo "  Restored directory: $src"
     elif [[ "$kind" == "CREATED" && -e "$src" ]]; then
       rm -f "$src"
       echo "  Removed created file: $src"
     fi
   done
   grep -q '/etc/dconf/' "$man" && [[ -d /etc/dconf/db/local.d ]] && command -v dconf >/dev/null 2>&1 && dconf update 2>/dev/null
+  if grep -q $'^FILE\t/etc/ufw/' "$man" && command -v ufw >/dev/null 2>&1; then
+    if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf; then ufw reload >/dev/null 2>&1; else ufw --force disable >/dev/null 2>&1; fi
+    echo "  Firewall (UFW) is back to its earlier state."
+  fi
   echo "Undo complete for $target_id. Reboot, or reload affected services (e.g., ssh, ufw, sysctl)."
   echo "Not undone: removed packages, changed group membership of deleted users, file capabilities and ACLs."
   exit 0
@@ -586,7 +598,8 @@ unit_active() {
 }
 
 unit_enabled() {
-  [[ $HAS_SYSTEMD -eq 1 ]] && systemctl is-enabled --quiet "$1" 2>/dev/null
+  # by name: is-enabled also succeeds for "static" and "alias" units, which cannot be disabled
+  [[ $HAS_SYSTEMD -eq 1 && "$(systemctl is-enabled "$1" 2>/dev/null)" == enabled* ]]
 }
 
 set_kv_file() {
@@ -782,6 +795,14 @@ remove_packages() {
   if (( ${#safe[@]} > 0 )); then
     local conf_f top
     for p in "${safe[@]}"; do
+      # Some packages create their configuration while installing (e.g. dovecot): go by name too
+      for top in "$p" "${p%%-*}" "${p%%[0-9]*}"; do
+        case "$top" in mariadb) top=mysql ;; slapd) top=ldap ;; snmpd) top=snmp ;; isc) top=dhcp ;; esac
+        [[ -n "$top" && "$top" != "ssh" ]] || continue
+        for conf_f in "/etc/$top" "/etc/$top.conf"; do
+          [[ -e "$conf_f" && "$conf_f" != /etc/ ]] && backup_file "$conf_f"
+        done
+      done
       while read -r conf_f; do
         [[ "$conf_f" == /etc/* && -e "$conf_f" ]] || continue
         top="/etc/$(cut -d/ -f3 <<< "$conf_f")"
@@ -1000,7 +1021,7 @@ FTP_ROOT_RE = re.compile(r"(/var/ftp|/srv/ftp[^\s,.;\"']*)", re.I)
 USER_TOK_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9._-]{1,31}$")
 
 
-CELL = "\x1f"
+CELL = "\ue000"   # not \x1f: str.strip() removes that one
 
 
 class ReadmeParser(HTMLParser):
@@ -1010,6 +1031,7 @@ class ReadmeParser(HTMLParser):
         self.in_heading = False
         self.heading_buf = []
         self.line_buf = []
+        self.in_row = False
         self.events = []
 
     def _flush_line(self):
@@ -1034,10 +1056,17 @@ class ReadmeParser(HTMLParser):
             return
         if t in HEADING_TAGS:
             self._flush_line()
+            self.in_row = False      # a heading in a cell: the table is only used for layout
             self.in_heading = True
             self.heading_buf = []
+        elif t == "tr":
+            self._flush_line()
+            self.in_row = True
+        elif self.in_row and t in ("p", "div", "br"):
+            self.line_buf.append(" ")   # still the same row
         elif t in BLOCK_TAGS:
             self._flush_line()
+            self.in_row = False
         elif t in ("td", "th"):
             self.line_buf.append(CELL)   # keep table cells apart
 
@@ -1052,10 +1081,14 @@ class ReadmeParser(HTMLParser):
         if t in HEADING_TAGS:
             self._flush_heading()
             self.in_heading = False
+        elif self.in_row and t in ("p", "div"):
+            self.line_buf.append(" ")
         elif t in END_BLOCK_TAGS:
+            self.in_row = False
             self._flush_line()
             self.events.append(("END_BLOCK", ""))
         elif t in BLOCK_TAGS:
+            self.in_row = False
             self._flush_line()
 
     def handle_data(self, data):
@@ -1063,6 +1096,9 @@ class ReadmeParser(HTMLParser):
             return
         if self.in_heading:
             self.heading_buf.append(data)
+            return
+        if self.in_row:
+            self.line_buf.append(re.sub(r"\s+", " ", data))
             return
         parts = data.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         for i, part in enumerate(parts):
@@ -2447,8 +2483,8 @@ sec_sudoers() {
     if [[ -n "$bad_lines" ]]; then
       finding HIGH "Risky sudoers rules in $f:"
       printf '%s\n' "$bad_lines" | sed 's/^/    /' | tee -a "$REPORT_FILE"
-      if ! admin_has_password && [[ "$bad_lines" == *NOPASSWD* ]]; then
-        finding SKIP "Not removing NOPASSWD: $CURRENT_ADMIN has no password, so sudo would stop working. Set one with 'passwd $CURRENT_ADMIN' first."
+      if ! admin_has_password && [[ "$bad_lines" == *NOPASSWD* || "$bad_lines" == *!authenticate* ]]; then
+        finding SKIP "Not changing $f: $CURRENT_ADMIN has no password, so sudo would stop working. Set one with 'passwd $CURRENT_ADMIN' first."
       elif ask_yes_no "Sanitize risky sudoers lines in $f (strip NOPASSWD, comment out !authenticate/LD_PRELOAD/!env_reset)?"; then
         tmp="$(mktemp)"
         cp -a "$f" "$tmp"
@@ -2753,6 +2789,11 @@ ufw_rule_expected() {
   done
 }
 
+backup_ufw() {
+  local uf
+  for uf in /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw; do backup_file "$uf"; done
+}
+
 review_ufw_rules() {
   local rule
   while IFS= read -r rule; do
@@ -2835,6 +2876,7 @@ sec_firewall() {
 
   if [[ $ufw_active -eq 0 ]] || ! grep -q 'Default: deny (incoming)' <<< "$ufw_out"; then
     if ask_yes_no "Enforce UFW default deny incoming, allow outgoing, and allow critical ports (${allow_ports:-none})?" "$fw_risk"; then
+      backup_ufw
       ufw default deny incoming >/dev/null 2>&1 || true
       ufw default allow outgoing >/dev/null 2>&1 || true
       for p in $allow_ports; do
@@ -2854,6 +2896,7 @@ sec_firewall() {
     if ! grep -q '^Logging: on' <<< "$ufw_out"; then
       finding WARN "UFW logging is disabled."
       if ask_yes_no "Enable UFW logging (ufw logging on)?"; then
+        backup_ufw
         ufw logging on >/dev/null 2>&1 && finding FIXED "Enabled UFW logging."
       fi
     fi
@@ -2862,6 +2905,7 @@ sec_firewall() {
       if ! grep -qE "(^|[[:space:]])${pnum}(/| |\$)" < <(ufw status 2>/dev/null); then
         finding WARN "Critical service port $p may not be allowed in UFW."
         if ask_yes_no "Allow critical port $p in UFW?"; then
+          backup_ufw
           ufw allow "$p" >/dev/null 2>&1 && finding FIXED "Allowed $p in UFW."
         fi
       fi
@@ -2896,7 +2940,8 @@ sshd_value() {
 
 audit_sshd() {
   # Usage: audit_sshd "Key value"...
-  SSHD_T="$(sshd -T 2>/dev/null || echo unavailable)"
+  # Without /run/sshd (SSH not started yet) sshd refuses: give it one in a private namespace
+  SSHD_T="$(sshd -T 2>/dev/null || unshare -m sh -c 'mount -t tmpfs tmpfs /run && mkdir -m 755 /run/sshd && exec sshd -T' 2>/dev/null || echo unavailable)"
   local d k v cur other="" m
   for d in "$@"; do
     k="${d%% *}"; v="${d#* }"
@@ -4349,6 +4394,8 @@ sec_backdoors() {
       is_stock_conffile "$cronf" && continue
       finding WARN "Packaged cron file was modified: $cronf"
       disable_suspicious_lines "$cronf"
+    elif [[ "$cronf" == "/etc/cron.d/popularity-contest" ]] && pkg_installed popularity-contest; then
+      disable_suspicious_lines "$cronf"   # written by its package while installing
     elif [[ "$cronf" != "/etc/crontab" ]] && not_owned "$cronf"; then
       finding HIGH "Non-packaged cron file: $cronf"
       hits="$(grep -nE "$re_susp" "$cronf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
