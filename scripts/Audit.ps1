@@ -273,6 +273,7 @@ foreach ($key in ($sec.Keys | Where-Object { $_ -like 'Privilege Rights|*' } | S
     foreach ($e in $entries) {
         $e = $e.Trim()
         if ($broad.ContainsKey($e)) { $bad += $broad[$e] }
+        elseif ($e -and -not $e.StartsWith('*')) { $bad += $e }   # secedit writes LOCAL accounts as plain names, not *SIDs (SeDebugPrivilege = *S-1-5-32-544,bob)
         elseif ($e -match '-501$') { $bad += 'Guest' }
         elseif ($e -match '-513$') { $bad += 'Domain Users' }
         elseif ($e -match '^\*S-1-5-21-.*-(\d{4,})$') { $bad += (Resolve-Sid $e) }   # RID >= 1000 = an account/group someone created

