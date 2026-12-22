@@ -66,6 +66,9 @@ SCORING='CyberPatriot|cyberpatriot|ccsclient|CCSClient|ScoreReport|aeacus|Scorin
 # Commands that have no business in cron, rc scripts or shell start files
 SUSP='(^|[^[:alnum:]_.-])(nc|ncat|netcat|socat)[[:space:]]|/dev/tcp/|bash -i|sh -i|pty\.spawn|(python|perl|ruby|php)[0-9.]* -[cer] |(curl|wget|fetch)[^|]*\|[[:space:]]*[a-z/]*sh|(b64decode|base64 -(d|D))|chmod[[:space:]]+(\+s|u\+s|[0-7]*[4-7][0-7][0-7][0-7]([[:space:]]|$))|mkfifo|xmrig|minerd|/tmp/\.[[:alnum:]]|pw[[:space:]]+user(add|mod)|LD_PRELOAD'
 
+# The nightly update job, as the whole line
+FBCRON='^[0-9*/,@a-z-]+([[:space:]]+[0-9*/,-]+){0,4}[[:space:]]+root[[:space:]]+(/usr/sbin/)?freebsd-update[[:space:]]+cron[[:space:]]*$'
+
 # "names in the README|rc script|ports"
 CATALOG='ssh sshd openssh|sshd|22/tcp
 apache apache24 httpd web http https|apache24|80/tcp 443/tcp
@@ -408,9 +411,11 @@ sec_users() {
   # root and toor are both stock, but toor has no password
   while IFS=: read -r u hash uid _ <&3; do
     case $u in ''|\#*) continue ;; esac
-    if [ "$uid" = 0 ] && [ "$u" != root ] && [ "$u" != toor ] && [ "$u" != "$ME" ]; then
+    if [ "$uid" = 0 ] && [ "$u" != root ] && [ "$u" != toor ]; then
       finding CRITICAL "Extra account with UID 0 (full root): $u"
-      if ask "Delete $u (its home directory is kept)?" risky; then
+      if [ "$u" = "$ME" ]; then
+        finding INFO "$u is you, so it is not deleted. Use an ordinary account in wheel instead."
+      elif ask "Delete $u (its home directory is kept)?" risky; then
         backup /etc/master.passwd; backup /etc/group
         delete_user "$u"
         finding FIXED "Deleted $u."
@@ -572,6 +577,8 @@ strong() {
 # -----------------------------------------------------------------------------
 # 2. Password policy and PAM
 # -----------------------------------------------------------------------------
+pam_plain() { sed -E -e 's/[[:space:]]+nullok//' -e '/pam_passwdqc/d' -e 's/[[:space:]]+/ /g' -e '/^ ?(#|$)/d' "$1"; }
+
 pam_backdoors() {
   local f hits stock
   for f in /etc/pam.d/* /usr/local/etc/pam.d/*; do
@@ -582,11 +589,22 @@ pam_backdoors() {
     case $f in
       # These must ask for a password somewhere
       /etc/pam.d/system|/etc/pam.d/login|/etc/pam.d/su|/etc/pam.d/sshd)
-        if ! grep -qE '^[[:space:]]*auth[[:space:]]+(required|requisite|include|binding|sufficient)[[:space:]]+(pam_unix\.so|system)' "$f"; then
-          hits=$(printf '%s\n0:(no active line asks for a password)' "$hits")
+        # ("sufficient" is not enough: a wrong password would be ignored)
+        if ! grep -qE '^[[:space:]]*auth[[:space:]]+((required|requisite|binding)[[:space:]]+pam_unix\.so|include[[:space:]]+system)' "$f"; then
+          hits=$(printf '%s\n0:(no active line insists on a correct password)' "$hits")
         fi ;;
     esac
-    [ -n "$hits" ] || continue
+    if [ -z "$hits" ]; then
+      # Changed in another way: show it, but leave out what this script changes itself
+      if [ -f "/var/db/etcupdate/current$f" ]; then
+        pam_plain "/var/db/etcupdate/current$f" > "$TMP/pam1"; pam_plain "$f" > "$TMP/pam2"
+        if ! cmp -s "$TMP/pam1" "$TMP/pam2"; then
+          finding HIGH "$f differs from FreeBSD's original (< original, > now):"
+          diff "$TMP/pam1" "$TMP/pam2" | grep '^[<>]' | show
+        fi
+      fi
+      continue
+    fi
     if [ -n "$(pkg_owner "$f")" ]; then
       finding WARN "Unusual PAM line(s) in $f (it belongs to a package, so check first):"
       printf '%s\n' "$hits" | show
@@ -692,19 +710,37 @@ sec_auth() {
 # -----------------------------------------------------------------------------
 # 3. sudo and doas
 # -----------------------------------------------------------------------------
+rule_members() {
+  # rule_members WHO FILE: the people behind "%group" or a User_Alias
+  local gid
+  case $1 in
+    %*) pw groupshow "${1#%}" 2>/dev/null | cut -d: -f4 | tr ',' ' '
+        gid=$(pw groupshow "${1#%}" 2>/dev/null | cut -d: -f3)
+        [ -n "$gid" ] && awk -F: -v g="$gid" '$4 == g {print $1}' /etc/passwd ;;
+    *) cat /usr/local/etc/sudoers "$2" /usr/local/etc/sudoers.d/* 2>/dev/null |
+         sed -nE "s/^[[:space:]]*User_Alias[[:space:]]+$1[[:space:]]*=//p" | tr ',' ' ' ;;
+  esac
+}
+
 sec_sudo() {
-  local d f hits line nopw notcomment who
+  local bad d f good hits line m members nopw notcomment who
   banner "sudo and doas"
   if command -v visudo > /dev/null 2>&1; then
     # "#1001 ALL=" is a rule for UID 1001, not a comment
     notcomment='^[0-9]+:[[:space:]]*#([^0-9-]|-[^0-9]|$)'
-    visudo -c 2>/dev/null | sed -n 's/^\(\/.*\): parsed OK$/\1/p' > "$TMP/sf"
-    [ -s "$TMP/sf" ] || finding CRITICAL "visudo -c reports an error: run it to see where."
+    # visudo names a file with the wrong mode or owner differently, but sudo still obeys it
+    visudo -c > "$TMP/visudo" 2>&1 || finding HIGH "visudo -c complains: $(grep -v 'parsed OK' "$TMP/visudo" | head -n 1)"
+    {
+      echo /usr/local/etc/sudoers
+      sed -nE 's/^(\/[^:]*): (parsed OK|bad permissions.*|wrong owner.*)$/\1/p' "$TMP/visudo"
+      for f in /usr/local/etc/sudoers.d/*; do case ${f##*/} in *.*|*~) ;; *) [ -f "$f" ] && echo "$f" ;; esac; done
+    } | sort -u > "$TMP/sf"
     while read -r f <&3; do
       case $f in
         /usr/local/etc/sudoers|/usr/local/etc/sudoers.d/*) ;;
         *) finding HIGH "sudoers includes a file from an unusual place: $f" ;;
       esac
+      perm "$f" 440
       hits=$(grep -nE 'NOPASSWD[[:space:]]*:|!authenticate|!env_reset|env_keep.*LD_|timestamp_timeout[[:space:]]*=[[:space:]]*-' "$f" | grep -vE "$notcomment")
       if [ -n "$hits" ]; then
         finding HIGH "Risky sudo rule(s) in $f:"
@@ -732,6 +768,16 @@ sec_sudo() {
           \#[0-9]*) who=$(id -un "${who#\#}" 2>/dev/null || echo "$who") ;;
         esac
         in_list "$who" "$AUTHORIZED_ADMINS" && continue
+        # A group or alias can contain authorized admins, who would lose sudo with it
+        members=$(rule_members "$who" "$f")
+        bad=""; good=""
+        for m in $members; do
+          if [ "$m" = root ] || in_list "$m" "$AUTHORIZED_ADMINS"; then good="$good $m"; else bad="$bad $m"; fi
+        done
+        if [ -n "$good" ]; then
+          [ -n "$bad" ] && finding HIGH "'$who' in $f gives sudo to$bad, not authorized. It also covers$good, so take them out by hand: $line"
+          continue
+        fi
         finding HIGH "sudo rule for '$who', who is not an authorized admin, in $f: $line"
         if ask "Disable this rule?" risky; then
           LINE=$line awk '{ x = $0; sub(/^[ \t]+/, "", x) } x == ENVIRON["LINE"] { print "# DISABLED-BY-CCP: " $0; next } { print }' "$f" > "$TMP/su"
@@ -881,20 +927,34 @@ sec_permissions() {
 # -----------------------------------------------------------------------------
 # 5. Firewall (pf)
 # -----------------------------------------------------------------------------
+ssh_ports() {
+  # Where sshd really listens can differ from its configuration file
+  {
+    [ -n "${SSH_CONNECTION:-}" ] && echo "${SSH_CONNECTION##* }"
+    sockstat -46lq 2>/dev/null | awk '$2 ~ /^sshd/ {sub(/.*:/, "", $6); print $6}'
+    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+  } | grep -E '^[0-9]+$' | sort -u > "$TMP/sshp"
+  if [ -s "$TMP/sshp" ]; then sed 's/$/\/tcp/' "$TMP/sshp"; else echo 22/tcp; fi
+}
+
 wanted_ports() {
   local p ports rc
   echo "$CATALOG" > "$TMP/cat2"
   while IFS='|' read -r _ rc ports <&3; do
     svc_exists "$rc" && critical "$rc" || continue
     if [ "$rc" = sshd ]; then
-      sshd -T 2>/dev/null | awk '$1 == "port" {print $2 "/tcp"}'
+      ssh_ports
     else
       for p in $ports; do echo "$p"; done
     fi
   done 3< "$TMP/cat2"
   for p in $EXTRA_PORTS; do echo "$p"; done
   # Never cut off the SSH session this script runs in
-  if [ $IN_SSH -eq 1 ]; then sshd -T 2>/dev/null | awk '$1 == "port" {print $2 "/tcp"}'; fi
+  if [ $IN_SSH -eq 1 ]; then ssh_ports; fi
+  # Critical services that inetd starts have no start script of their own
+  for p in $(inetd_needed); do
+    awk -F'|' -v s="$p" '{n = split($1 " " $2, a, " "); for (i = 1; i <= n; i++) if (a[i] == s) {print $3; next}}' "$TMP/cat2" | tr ' ' '\n'
+  done
 }
 
 sec_firewall() {
@@ -913,7 +973,12 @@ sec_firewall() {
   pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && pf_on=1
   pf_block=0
   pfctl -s rules 2>/dev/null | grep -qE '^block (drop|return) (in |log )*(all|in all|log all)' && pf_block=1
-  hits=$(pfctl -s rules 2>/dev/null | grep -E '^pass (in )?(log )?(quick )?(on [^ ]+ )?(inet6? )?all( |$)' | grep -vE '^pass out|^pass quick on lo')
+  # In pf the last matching rule wins, unless a rule says "quick"
+  hits=$(pfctl -s rules 2>/dev/null | awk '
+    / on lo[0-9]*/ || / out / { next }
+    /^block / && / all( |$)/ && !/ (proto|port|on) / { if (/ quick /) exit; open = ""; next }
+    /^pass / && !/ port / && !/ icmp/ && !/ipv6-icmp/ && (/ all( |$)/ || / from any to any( |$)/) { open = open $0 "\n"; if (/ quick /) exit }
+    END { printf "%s", open }')
   if [ -n "$hits" ]; then
     finding HIGH "pf has a rule that lets everything in:"
     printf '%s\n' "$hits" | show
@@ -1332,7 +1397,7 @@ sec_backdoors() {
       /etc/rc.d/*|/etc/periodic/*|/etc/cron.d/*)
         [ -d /var/db/etcupdate/current ] && finding HIGH "Changed or added system file: $f" ;;
       /etc/crontab)
-        hits=$(diff "/var/db/etcupdate/current$f" "$f" 2>/dev/null | sed -n 's/^> //p' | grep -vE '^[[:space:]]*(#|$)|freebsd-update cron')
+        hits=$(diff "/var/db/etcupdate/current$f" "$f" 2>/dev/null | sed -n 's/^> //p' | grep -vE "^[[:space:]]*(#|\$)|$FBCRON")
         [ -n "$hits" ] && { finding WARN "Jobs in /etc/crontab that FreeBSD does not ship (check every line):"; printf '%s\n' "$hits" | show; } ;;
       /etc/rc.local) finding WARN "/etc/rc.local runs at every boot (check it)." ;;
       /etc/rc.conf*)
@@ -1428,7 +1493,7 @@ sec_updates() {
     if grep -vE '^[[:space:]]*#' "$f" | grep -qiE 'signature_type:[[:space:]]*"?none'; then finding HIGH "$f accepts packages without a signature."; fi
     if grep -vE '^[[:space:]]*#' "$f" | grep -iE 'url:' | grep -qviE 'freebsd\.org'; then finding WARN "$f uses a package server that is not FreeBSD's: check it."; fi
   done
-  if ! grep -vE '^[[:space:]]*#' /etc/crontab | grep -q 'freebsd-update.* cron'; then
+  if ! grep -qE "$FBCRON" /etc/crontab; then
     finding WARN "Security updates are not downloaded automatically."
     if ask "Check for them every day (freebsd-update cron)?"; then
       add_line /etc/crontab "$(printf '# Added by ccp-freebsd.sh\n0\t3\t*\t*\t*\troot\tfreebsd-update cron')"
@@ -1532,6 +1597,8 @@ load_config() {
     key=$(printf '%s' "${line%%=*}" | tr -d '[:space:]')
     # The value ends at the closing quote, or at a comment
     val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e '/^"/!s/[[:space:]]#.*$//' -e 's/^"\([^"]*\)".*/\1/' -e 's/^"//' -e 's/[[:space:]]*$//')
+    # A password can contain quotes and # signs: it ends at the last quote
+    [ "$key" = NEW_PASSWORD ] && val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"[^"]*$/\1/')
     case $key in
       AUTHORIZED_ADMINS) AUTHORIZED_ADMINS=$(echo "$val" | tr ',' ' ') ;;
       AUTHORIZED_USERS) AUTHORIZED_USERS=$(echo "$val" | tr ',' ' ') ;;
@@ -1547,7 +1614,7 @@ check_names() {
   local u
   set -f
   for u in $AUTHORIZED_ADMINS $AUTHORIZED_USERS; do
-    printf '%s' "$u" | grep -qE '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$' && continue
+    printf '%s' "$u" | grep -qE '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$' && continue
     echo "This is not a user name: '$u'. Correct the lists and start again." >&2
     exit 1
   done

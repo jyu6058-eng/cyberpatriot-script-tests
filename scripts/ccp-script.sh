@@ -1667,12 +1667,15 @@ load_config_file() {
     exit 1
   fi
   # Parse safe KEY=VALUE lines only (never source untrusted shell code)
-  local key val
+  local key val raw
   while IFS='=' read -r key val || [[ -n "$key" ]]; do   # also a last line without a newline
     key="$(echo "$key" | xargs 2>/dev/null || true)"
     [[ -z "$key" || "$key" == \#* ]] && continue
+    raw="$val"
     # The value ends at the closing quote, or at a comment
     val="$(printf '%s' "$val" | tr -d '\r' | sed -E 's/^[[:space:]]+//; /^"/!s/[[:space:]]#.*$//; s/^"([^"]*)".*/\1/; s/^"//; s/[[:space:]]+$//')"
+    # A password can contain quotes and # signs: it ends at the last quote
+    [[ "$key" == "NEW_PASSWORD" ]] && val="$(printf '%s' "$raw" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"(.*)"[^"]*$/\1/')"
     case "$key" in
       AUTHORIZED_ADMINS)   AUTHORIZED_ADMINS="$(normalize_list "$val")" ;;
       AUTHORIZED_USERS)    AUTHORIZED_USERS="$(normalize_list "$val")" ;;
@@ -1818,7 +1821,7 @@ confirm_scenario_inputs() {
   local nm
   set -f
   for nm in $AUTHORIZED_ADMINS $AUTHORIZED_USERS; do
-    if [[ ! "$nm" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}\$?$ ]]; then
+    if [[ ! "$nm" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\$?$ ]]; then
       echo "This is not a user name: '$nm'. Correct the lists and start again." >&2
       exit 1
     fi
@@ -1848,7 +1851,9 @@ sec_users() {
   while IFS=: read -r u _ uid _; do
     if [[ "$uid" == "0" && "$u" != "root" && ! "$u" =~ $SCORING_REGEX ]]; then
       finding CRITICAL "Non-root UID 0 account detected: $u"
-      if ask_yes_no "Delete hidden UID-0 account '$u' (keeps /home/$u for forensics)?" destructive; then
+      if [[ "$u" == "$CURRENT_ADMIN" ]]; then
+        finding SKIP "$u is you, so it is not deleted. Use an ordinary account in sudo instead."
+      elif ask_yes_no "Delete hidden UID-0 account '$u' (keeps /home/$u for forensics)?" destructive; then
         backup_file /etc/passwd; backup_file /etc/shadow; backup_file /etc/group
         delete_user_keep_home "$u" && finding FIXED "Deleted UID-0 account $u."
       fi
@@ -2313,6 +2318,12 @@ sec_passwords() {
     done < <(grep -rnE '(nullok_secure|nullok|pam_permit\.so|pam_exec\.so|pam_succeed_if\.so)' /etc/pam.d/ 2>/dev/null || true)
   fi
 
+  # Without pam_deny a wrong password can count as success ("sufficient pam_unix.so" as only check)
+  if [[ -f /etc/pam.d/common-auth ]] && grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so' /etc/pam.d/common-auth \
+     && ! grep -qE '^[[:space:]]*auth[[:space:]]+(requisite|required|\[[^]]*default=die[^]]*\])[[:space:]]+(pam_deny|pam_unix|pam_faillock)\.so' /etc/pam.d/common-auth; then
+    finding CRITICAL "/etc/pam.d/common-auth does not insist on a correct password (no pam_deny.so line). Repair it with: pam-auth-update --force"
+  fi
+
   # Check for unowned .so modules in PAM security directories
   local pam_dir so
   for pam_dir in /lib/x86_64-linux-gnu/security /usr/lib/x86_64-linux-gnu/security /lib/security; do
@@ -2507,7 +2518,7 @@ sec_sudoers() {
     in_list "$f" "${files[*]}" && continue
     files+=("$f")
     [[ "$f" == /etc/sudoers.d/* ]] || finding HIGH "sudoers includes a file from an unusual place: $f"
-  done < <(visudo -c 2>/dev/null | sed -nE 's/^(\/.*): parsed OK$/\1/p')
+  done < <(visudo -c 2>/dev/null | sed -nE 's/^(\/[^:]*): (parsed OK|bad permissions.*|wrong owner.*)$/\1/p')
 
   local tmp bad_lines line who who_uid body
   # In sudoers "#1002 ALL=..." is a rule for UID 1002, not a comment
@@ -2559,6 +2570,20 @@ sec_sudoers() {
         esac
         [[ "$who" =~ $SCORING_REGEX ]] && continue
         if [[ "$who" != %* ]] && in_list "$who" "$AUTHORIZED_ADMINS"; then
+          continue
+        fi
+        # A group or alias can contain authorized admins, who would lose sudo with it
+        local members="" mb mb_ok="" mb_bad=""
+        if [[ "$who" == %* ]]; then
+          members="$(getent group "${who#%}" | cut -d: -f4 | tr ',' ' ')"
+        else
+          members="$(cat "${files[@]}" 2>/dev/null | sed -nE "s/^[[:space:]]*User_Alias[[:space:]]+${who//[^A-Za-z0-9_]/}[[:space:]]*=//p" | tr ',' ' ')"
+        fi
+        for mb in $members; do
+          if [[ "$mb" == "root" ]] || in_list "$mb" "$AUTHORIZED_ADMINS"; then mb_ok+=" $mb"; else mb_bad+=" $mb"; fi
+        done
+        if [[ -n "$mb_ok" ]]; then
+          [[ -n "$mb_bad" ]] && finding HIGH "'$who' in $f gives sudo to$mb_bad, not authorized. It also covers$mb_ok, so take them out by hand: $line"
           continue
         fi
         finding HIGH "Unexpected sudoers rule in $f: $line"
@@ -2799,7 +2824,11 @@ sshd_ports() {
   out="$(sshd -T 2>/dev/null || true)"
   ports="$(awk '$1 == "port" {printf "%s/tcp ", $2}' <<< "$out")"
   [[ -n "$ports" ]] || ports="$(awk -F'[ \t=]+' '{sub(/^[ \t]+/, "")} tolower($1) == "port" {printf "%s/tcp ", $2}' /etc/ssh/sshd_config 2>/dev/null)"
-  printf '%s' "${ports:-22/tcp}"
+  # Where sshd really listens can differ from its configuration file
+  ports+=" $(ss -tlnpH 2>/dev/null | awk '/"sshd"/ {sub(/.*:/, "", $4); printf "%s/tcp ", $4}')"
+  [[ -n "${SSH_CONNECTION:-}" ]] && ports+=" ${SSH_CONNECTION##* }/tcp"
+  [[ -n "${ports// /}" ]] || ports="22/tcp"
+  printf '%s' "$(tr ' ' '\n' <<< "$ports" | grep . | sort -u | tr '\n' ' ')"
 }
 
 ufw_rule_expected() {

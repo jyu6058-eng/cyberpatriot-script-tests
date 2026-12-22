@@ -284,8 +284,54 @@ review() {
   fi
 }
 
+# Runs a function of the script: lib 'CODE' (after setting the usual variables)
+# shellcheck disable=SC1090,SC2034
+lib() { ( CCP_LIB=1; . "$S"; TMP=$(mktemp -d); BK=$TMP/bk; MANIFEST=$TMP/man; REPORT=$TMP/rep; ME=root; MODE=audit; : > "$MANIFEST"; eval "$1"; rm -rf "$TMP" ); }
+
+review2() {
+  # The findings of the second look by the same reviewer
+  conf ssh; echo 'Root!Pass2026x' | pw usermod root -h 0
+  printf 'auth sufficient pam_unix.so no_warn try_first_pass\n' > /root/s; grep -v '^auth' /etc/pam.d/system >> /root/s; cat /root/s > /etc/pam.d/system
+  audit auth; check "'sufficient' as the only password check is reported" out 'CRITICAL.*pam.d/system'
+  apply auth; check "...and repaired" grep -qE '^auth.*required.*pam_unix' /etc/pam.d/system
+  audit auth; check "the script's own PAM changes are not reported" no out 'differs|backdoor'
+  echo 'session optional pam_exec2.so' >> /etc/pam.d/system; audit auth; check "other changes to a PAM file are shown" out "HIGH.*pam.d/system differs"
+  sed -i '' '/pam_exec2/d' /etc/pam.d/system
+
+  echo 'Port 2022' >> /etc/ssh/sshd_config
+  check "the port where sshd really listens stays open" sh -c "echo '$(lib ssh_ports | tr '\n' ' ')' | grep -q 22/tcp"
+  check "...also without SSH_CONNECTION" sh -c "echo '$(unset SSH_CONNECTION; lib ssh_ports | tr '\n' ' ')' | grep -q ' *22/tcp'"
+  sed -i '' '/^Port 2022/d' /etc/ssh/sshd_config
+  echo 'telnet stream tcp nowait root /usr/local/libexec/telnetd telnetd' >> /etc/inetd.conf
+  check "the port of a critical service in inetd is opened" sh -c "echo '$(lib 'CRITICAL_SERVICES="ssh telnet"; wanted_ports' | tr '\n' ' ')' | grep -q 23/tcp"
+  sed -i '' '/^telnet/d' /etc/inetd.conf
+
+  kldload pf 2> /dev/null      # rules are only loaded, pf itself stays off
+  pfr() { printf "$1" | pfctl -f - 2> /dev/null; audit firewall; }
+  pfr 'block in all\npass in quick on lo0 all\npass out all\n'; check "pf: rules for lo0 give no alarm" no out 'lets everything in'
+  pfr 'pass all\nblock in all\npass in proto tcp to port 22\n'; check "pf: an early 'pass all' that is blocked later gives no alarm" no out 'lets everything in'
+  pfr 'block in all\npass in proto tcp all\npass in proto udp all\n'; check "pf: everything open by protocol is reported" out 'lets everything in'
+  pfr 'block in all\npass in all\n'; check "pf: a late 'pass in all' is reported" out 'lets everything in'
+
+  pw useradd me0 -o -u 0 -g 0 -d /root -s /bin/sh
+  SUDO_USER=me0 sh "$S" --audit --config "$CONF" --only users > "$OUT" 2>&1; check "UID 0 is reported even if it is you" out 'CRITICAL.*me0'; pw userdel me0
+  printf 'NEW_PASSWORD="Str0ng!Pa"ss#9x"\nAUTHORIZED_USERS="4dmin"\n' > /root/q.conf
+  check "a password with a quote and # is read whole" test "$(lib 'load_config /root/q.conf; echo "$NEW_PASSWORD"')" = 'Str0ng!Pa"ss#9x'
+  check "a name can start with a digit" test "$(lib 'load_config /root/q.conf; check_names; echo ok')" = ok
+  printf '* * * * *\troot\t/usr/bin/updatectl; : freebsd-update cron\n' >> /etc/crontab
+  audit backdoors,updates; check "a job cannot hide behind the update command" out 'updatectl'; check "...nor count as automatic updates" out 'not downloaded automatically'
+
+  command -v visudo > /dev/null || { echo "SKIP sudo (not installed)"; return; }
+  echo 'Good!Pass2026x' | pw usermod alice -h 0; X=/usr/local/etc/sudoers.d/x
+  echo 'bob ALL=(ALL) NOPASSWD: ALL' > $X; chmod 644 $X; check "(plant) sudo obeys a file with mode 644" sh -c 'su bob -c "sudo -n id -u" | grep -qx 0'
+  apply sudo; check "a sudoers file with the wrong mode is checked" sh -c 'sudo -l -U bob | grep -q "not allowed"'
+  printf 'User_Alias ADMINS = root, alice\nUser_Alias MIX = alice, bob\nADMINS ALL=(ALL) ALL\nMIX ALL=(ALL) ALL\n' > $X; chmod 440 $X
+  apply sudo; check "an alias with authorized admins keeps working" sh -c 'sudo -l -U alice | grep -q "(ALL) ALL"'
+  check "...and an unauthorized member is reported" out "HIGH.*'MIX'.*bob"; check "...but not the clean alias" no out "'ADMINS'"
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]

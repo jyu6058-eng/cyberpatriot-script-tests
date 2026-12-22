@@ -80,6 +80,11 @@ sudoers)
   check "outside include is reported" out 'unusual place: /opt/x/inc'
   run 'Comment out unexpected' --apply --only sudoers
   check "bob has no sudo rights" grep -q 'not allowed to run sudo' < <(sudo -l -U bob)
+  printf 'User_Alias ADMINS = root, alice\nUser_Alias MIX = alice, bob\nADMINS ALL=(ALL) ALL\nMIX ALL=(ALL) ALL\n' > /etc/sudoers.d/e_alias; chmod 440 /etc/sudoers.d/e_alias
+  cp /tmp/out /tmp/out1; run 'Comment out unexpected' --apply --only sudoers
+  check "an alias with authorized admins keeps working" grep -q '^ADMINS' /etc/sudoers.d/e_alias
+  check "...and an unauthorized member is reported" out "HIGH.*'MIX'.*bob"
+  rm /etc/sudoers.d/e_alias; mv /tmp/out1 /tmp/out
   check "no made-up rules" test "$(grep -c "^\[FIXED\].*rule for 'bob'" /tmp/out)" = 4
   check "visudo accepts the result" visudo -c
   ;;
@@ -116,10 +121,14 @@ users)
 passwords)
   conf ssh; echo 'alice:Good!Pass2026x' | chpasswd -c SHA512
   run 'NOPE' --audit --only passwords
+  check "stock common-auth is accepted" no out 'does not insist'
   check "stock PAM files give no backdoor alarm" no out 'possible backdoor|review for backdoor'
   sed -i '1i auth sufficient pam_permit.so' /etc/pam.d/lightdm
   run 'NOPE' --audit --only passwords
   check "a real pam_permit backdoor is still found" out 'possible backdoor.*lightdm'
+  cp /etc/pam.d/common-auth /tmp/ca; echo 'auth sufficient pam_unix.so' > /etc/pam.d/common-auth
+  run 'NOPE' --audit --only passwords; check "'sufficient' as the only password check is reported" out 'CRITICAL.*does not insist'
+  cat /tmp/ca > /etc/pam.d/common-auth
   run 'Install|Harden|Configure|nullok|chage' --apply --only passwords
   cp /etc/pam.d/common-auth /etc/pam.d/zz
   login() { printf '%s\n' "$1" | pamtester zz alice authenticate; }
@@ -318,6 +327,7 @@ H
   printf 'AUTHORIZED_ADMINS="alice"   # the captain\r\nAUTHORIZED_USERS=bob # member\nCRITICAL_SERVICES="ssh, apache2"' > /tmp/c.conf
   load_config_file /tmp/c.conf; check "comments after config values are ignored" is "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS|$CRITICAL_SERVICES" "alice|bob|ssh apache2"
   printf 'AUTHORIZED_ADMINS="ali;ce"\n' > /tmp/c.conf; bash "$S" --audit --config /tmp/c.conf --only users > /tmp/out 2>&1; check "a name that cannot be right stops the run" out 'not a user name'
+  printf 'NEW_PASSWORD="Str0ng!Pa"ss#9x"\n' > /tmp/c.conf; load_config_file /tmp/c.conf; check "a password with a quote and # is read whole" is "$NEW_PASSWORD" 'Str0ng!Pa"ss#9x'
   printf 'last line' > /tmp/l; end_line /tmp/l; echo new >> /tmp/l; check "adding to a file without a final newline" test "$(wc -l < /tmp/l)" = 2
   systemctl() { [[ "$1" == is-enabled ]] && echo alias; }
   check "an alias unit does not count as enabled" no unit_enabled nfs-kernel-server
