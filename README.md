@@ -17,7 +17,7 @@ pretend Defender whose service is stopped (`tests/defender-block.ps1`).
 ## Linux: `scripts/ccp-script.sh`
 
 A bug-fixed copy of [property-of-the-ccp](https://github.com/AtiqAhmedAhmedAhmedAhmedAhmed/property-of-the-ccp)
-(commit 30c06dc, MIT, see `scripts/ccp-script.LICENSE`), for Ubuntu 22.04/24.04 and Mint 21.
+(commit 30c06dc, MIT, see `scripts/ccp-script.LICENSE`) for Linux Mint 21, Debian 12 and Ubuntu 22.04/24.04.
 
 **Practice only.** The fixes were written with AI assistance and the original is by someone else.
 The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in competition rounds.
@@ -26,9 +26,22 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
     sudo bash scripts/ccp-script.sh --apply     # asks before each change
     sudo bash scripts/ccp-script.sh --undo RUN_ID
 
-`tests/linux/run.sh [22.04|24.04] [script]` plants each vulnerability in throwaway Docker containers and
-checks the result. Not covered: running services (containers have no systemd), a real desktop session,
-Mint itself and `dist-upgrade`.
+`tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
+Docker containers and checks the result. Not covered: running services (containers have no systemd), a real
+desktop session and `dist-upgrade`.
+
+## FreeBSD 14: `scripts/ccp-freebsd.sh`
+
+The same idea for FreeBSD, written from scratch in plain `sh` for FreeBSD's own tools (pw, pf, sysrc,
+login.conf, pkg). The Linux script does not run there. **Practice only**, for the same reason.
+
+    sh scripts/ccp-freebsd.sh --audit           # as root; changes nothing, start here
+    sh scripts/ccp-freebsd.sh --apply           # asks before each change
+    sh scripts/ccp-freebsd.sh --undo RUN_ID
+
+It does not read README web pages: type the user and service lists when asked, or use `--config FILE`
+(see the top of the script). It has no desktop or browser section.
+`tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
 
 ## License
 
