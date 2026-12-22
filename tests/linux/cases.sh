@@ -65,6 +65,7 @@ backdoors-mawk|backdoors-gawk)
   ;;
 sudoers)
   rm -f /etc/sudoers.d/mint*   # Mint's own rules are allowed to stay (see "distro"), but would confuse this test
+  echo 'alice:Good!Pass2026x' | chpasswd -c SHA512   # without one NOPASSWD would stay (see "lockout")
   conf ssh; mkdir /opt/x
   echo "#$(id -u bob) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/a_uid
   echo 'bob ALL=(ALL) NOPASSWD: /usr/bin/id, NOPASSWD: /usr/bin/vim' > /etc/sudoers.d/b_double
