@@ -28,3 +28,8 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
 `tests/linux/run.sh [22.04|24.04] [script]` plants each vulnerability in throwaway Docker containers and
 checks the result. Not covered: running services (containers have no systemd), a real desktop session,
 Mint itself and `dist-upgrade`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `scripts/ccp-script.sh` is based on someone else's MIT-licensed work and
+keeps the original author's copyright notice in [scripts/ccp-script.LICENSE](scripts/ccp-script.LICENSE).
