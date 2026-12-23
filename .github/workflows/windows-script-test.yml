@@ -32,6 +32,23 @@ jobs:
           name: update-reports-${{ matrix.os }}
           path: out/
 
+  ssh:
+    # A real SSH server must still let the right people in after Harden and Cleanup.
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in over SSH before and after the scripts
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\run-ssh.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ssh-reports
+          path: out/
+
   test:
     # Windows Server 2022 with Windows PowerShell 5.1, like CyberPatriot images.
     runs-on: windows-2022

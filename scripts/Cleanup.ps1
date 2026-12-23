@@ -4,13 +4,17 @@
   Harden.ps1 leaves alone. Preview by default: it changes nothing without -Apply.
 
 .DESCRIPTION
-  Goes through seven areas and shows ONE numbered list for each:
+  Goes through eleven areas and shows ONE numbered list for each:
     software   installed programs and Store apps
     files      hacking tools, media, archives, password lists, copied databases
-    startup    Run keys, Startup folders, Winlogon Shell / Userinit
+    startup    Run keys, Startup folders, PowerShell profiles, Winlogon Shell / Userinit
     tasks      scheduled tasks
     services   services that only the README can justify, and suspicious ones
     shares     shared folders, and shares that everyone can write to
+    hosts      names the hosts file blocks or sends somewhere else
+    firewall   rules somebody added that let other computers in
+    web        IIS web sites: folders everyone can write to, HTTPS
+    ssh        OpenSSH keys and unsafe settings
     ftp        IIS FTP sites: anonymous login, write access, SSL, logging
 
   [!] = probably unwanted.   [?] = check it against the README.
@@ -62,7 +66,7 @@ if ([int]$osInfo.ProductType -eq 1 -and -not $Force) {
     exit 1
 }
 
-$areas = 'software', 'files', 'startup', 'tasks', 'services', 'shares', 'ftp'
+$areas = 'software', 'files', 'startup', 'tasks', 'services', 'shares', 'hosts', 'firewall', 'web', 'ssh', 'ftp'
 $Keep  = @($Keep -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Only  = @($Only -split '[,;\s]+' | Where-Object { $_ })
 $wrong = @($Only | Where-Object { $_ -notin $areas })
@@ -443,8 +447,14 @@ if (Want 'startup') {
             $list += New-Entry "$($f.FullName) -> $target" $bad @{ Kind = 'file'; Path = $f.FullName; Cmd = $target }
         }
     }
+    # PowerShell profiles run every time somebody opens PowerShell
+    foreach ($f in @(Get-Item "$env:windir\System32\WindowsPowerShell\v1.0\*profile.ps1", "$env:windir\SysWOW64\WindowsPowerShell\v1.0\*profile.ps1", 'C:\Users\*\Documents\WindowsPowerShell\*profile.ps1', 'C:\Users\*\Documents\PowerShell\*profile.ps1' -Force -ErrorAction SilentlyContinue)) {
+        $txt = [string](Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue)
+        $bad = $f.FullName -like "$env:windir\*" -or $txt -match '(?i)\b(iex|invoke-expression|start-process|downloadstring|downloadfile|new-localuser|add-localgroupmember|schtasks|register-scheduledtask|set-mppreference|add-mppreference|frombase64string|reg(\.exe)?\s+add|net1?(\.exe)?\s+(user|localgroup))\b|function\s+(global:)?(get|set|new|remove|stop|start)-'
+        $list += New-Entry "PowerShell profile (runs whenever PowerShell opens): $($f.FullName)" $bad @{ Kind = 'file'; Path = $f.FullName; Cmd = $f.FullName; Show = $true }
+    }
     $r = 0
-    foreach ($it in $list) { if ($it.Bad) { Show-Script $it.Data.Cmd } }
+    foreach ($it in $list) { if ($it.Bad -or $it.Data.Show) { Show-Script $it.Data.Cmd } }
     foreach ($it in @(Pick $list 'Remove')) {
         $e = $it.Data; $before = $script:done
         if ($e.Kind -eq 'file') { Remove-PickedFiles (New-Entry $it.Text $it.Bad $e.Path); if ($script:done -gt $before) { Add-Leftover $e.Cmd }; continue }
@@ -551,6 +561,7 @@ if (Want 'services') {
     Step 'SERVICES: keep only what the README needs'
     $list = @(); $idle = @()
     $inRdp = "$env:SESSIONNAME" -like 'RDP-*'
+    $sharesPrinter = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue | Where-Object { ([int]$_.GetValue('Attributes', 0) -band 0x8) -ne 0 }).Count -gt 0
     foreach ($svc in @(Get-CimInstance Win32_Service)) {
         if ($neverStop -contains $svc.Name) {
             if ($coreWords.ContainsKey($svc.Name)) { $word = Get-KeepWord @() $coreWords[$svc.Name]; if ($word) { Say "    keep: $($svc.Name)  (never offered, with or without -Keep $word)" 'DarkGray' } }
@@ -570,7 +581,7 @@ if (Want 'services') {
         if ($svc.Name -eq 'TermService' -and $inRdp) { Say '    TermService (Remote Desktop) not offered: you are connected through it right now' 'DarkGray'; continue }
         if (-not $why -and -not $entry[2] -and $svc.State -ne 'Running' -and $svc.StartMode -ne 'Auto') { $idle += $svc.Name; continue }
         $deps = @((Get-Service -Name $svc.Name -ErrorAction SilentlyContinue).DependentServices | Where-Object { $_ -and $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
-        $list += New-Entry ("{0} ({1})  [{2}, {3}]{4}{5}" -f $svc.Name, $label, $svc.State, $svc.StartMode, $(if ($why) { "   ($why): $($svc.PathName)" }), $(if ($deps.Count) { "   also stops: $($deps -join ', ')" })) ([bool]$why -or ($entry -and $svc.Name -in 'TlntSvr', 'simptcp', 'RemoteRegistry', 'TeamViewer', 'AnyDesk', 'tvnserver', 'uvnc_service', 'vncserver')) $svc
+        $list += New-Entry ("{0} ({1})  [{2}, {3}]{4}{5}" -f $svc.Name, $label, $svc.State, $svc.StartMode, $(if ($why) { "   ($why): $($svc.PathName)" }), $(if ($deps.Count) { "   also stops: $($deps -join ', ')" })) ([bool]$why -or ($svc.Name -eq 'Spooler' -and -not $sharesPrinter) -or ($entry -and $svc.Name -in 'TlntSvr', 'simptcp', 'RemoteRegistry', 'TeamViewer', 'AnyDesk', 'tvnserver', 'uvnc_service', 'vncserver')) $svc
     }
     if ($idle.Count) { Say "    not running and not automatic, so not listed: $($idle -join ', ')" 'DarkGray' }
     foreach ($it in @(Pick $list 'Stop and disable')) {
@@ -632,6 +643,175 @@ if (Want 'shares') {
             if (-not (Get-ShareAllow $shn | Where-Object { $_.AccountName -eq $reader })) { Grant-SmbShareAccess -Name $shn -AccountName $reader -AccessRight Read -Force -ErrorAction Stop | Out-Null }
         } { -not (Get-ShareAllow $shn | Where-Object { $_.AccountName -eq $who -and "$($_.AccessRight)" -ne 'Read' }) -and @(Get-ShareAllow $shn).Count -gt 0 } "Grant-SmbShareAccess -Name $(Q $shn) -AccountName $(Q $who) -AccessRight $($it.Data.Right) -Force"
     }
+}
+
+# ---------------------------------------------------------------- hosts file
+if (Want 'hosts') {
+    Step 'HOSTS FILE: names this computer answers by itself instead of asking DNS'
+    $hostsFile = "$env:windir\System32\drivers\etc\hosts"
+    $dom = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Domain
+    $ownRx = '(?i)^(localhost|.+\.localhost|' + [regex]::Escape($env:COMPUTERNAME) + '|' + [regex]::Escape($env:COMPUTERNAME) + '\..+)$'
+    $insideRx = '(?i)\.(local|lan|internal|corp|home|test|intranet)$' + $(if ($dom -match '\.') { '|\.' + [regex]::Escape($dom) + '$' })
+    # Blocking these keeps updates, antivirus or browser warnings from working
+    $vendorRx = '(?i)(^|\.)(microsoft|windowsupdate|windows|msftncsi|msftconnecttest|office|live|bing|google|googleapis|gstatic|mozilla|firefox|mozilla\.net|virustotal|malwarebytes|avast|avg|kaspersky|eset|sophos|symantec|norton|mcafee|bitdefender|github|adobe|opera|brave|wireshark|7-zip|notepad-plus-plus|uscyberpatriot)\.'
+    $list = @()
+    foreach ($line in @(Get-Content -LiteralPath $hostsFile -ErrorAction SilentlyContinue)) {
+        if ($line -notmatch '^\s*([0-9A-Fa-f:.%]+)\s+([^#]+)') { continue }
+        $ip = $Matches[1]; $names = @($Matches[2].Trim() -split '\s+' | Where-Object { $_ }); $loop = $ip -match '^(127\.|0\.0\.0\.0$|::1?$)'
+        $odd = @($names | Where-Object { $_ -notmatch $ownRx })
+        if (-not $odd.Count -and $loop) { continue }   # localhost, and names like mail.localhost that a program added for itself
+        $word = Get-KeepWord $names
+        if ($word) { Say "    keep: $($line.Trim())  (-Keep $word)" 'DarkGray'; continue }
+        $public = @($odd | Where-Object { $_ -match '\.' -and $_ -notmatch $insideRx })
+        $bad = [bool](@($names | Where-Object { $_ -match $vendorRx }).Count -or (-not $loop -and $public.Count) -or (-not $loop -and $names -contains 'localhost'))
+        $list += New-Entry "$ip  $($names -join ' ')   ($(if ($loop) { 'this computer cannot reach it' } else { "sends you to $ip instead of the real address" }))" $bad @($line)
+    }
+    if ($list.Count -gt 25) { $rest = @($list | Where-Object { -not $_.Bad }); $list = @($list | Where-Object { $_.Bad }); if ($rest.Count) { $list += New-Entry "ALL $($rest.Count) other entries, such as $($rest[0].Text)   (a long list is often a blocklist against ads, which is fine)" $false @($rest | ForEach-Object { $_.Data }) } }
+    $picked = @(Pick $list 'Remove')
+    if ($picked.Count) { Copy-Item -LiteralPath $hostsFile -Destination (Join-Path $backup 'hosts') -Force }
+    foreach ($it in $picked) {
+        $drop = @($it.Data); $short = ($it.Text -split '   ')[0]
+        Do-It "removed from the hosts file: $short" {
+            $fi = New-Object IO.FileInfo $hostsFile; $was = $fi.Attributes; $fi.Attributes = 'Normal'   # a planted read-only or hidden flag would block the change
+            try { [IO.File]::WriteAllLines($hostsFile, [string[]]@(Get-Content -LiteralPath $hostsFile | Where-Object { $drop -notcontains $_ })) } finally { $fi.Attributes = $was }
+            Clear-DnsClientCache -ErrorAction SilentlyContinue
+        } { @(Get-Content -LiteralPath $hostsFile | Where-Object { $drop -contains $_ }).Count -eq 0 } "Add-Content -Force -LiteralPath $(Q $hostsFile) -Value $(($drop | ForEach-Object { Q $_ }) -join ',')"
+    }
+}
+
+# ---------------------------------------------------------------- firewall rules
+if (Want 'firewall') {
+    Step 'FIREWALL: rules somebody added that let other computers in'
+    if ("$((Get-Service MpsSvc -ErrorAction SilentlyContinue).Status)" -ne 'Running') { Say '    the firewall is not running: run Harden.ps1, restart, then come back with -Only firewall' 'Yellow' }
+    else {
+        $portWords = @{ '3389' = @('rdp', 'remote desktop'); '22' = @('ssh', 'sftp'); '21' = @('ftp'); '80' = @('web', 'http', 'iis'); '443' = @('web', 'https', 'iis'); '53' = @('dns'); '25' = @('smtp', 'mail'); '445' = @('smb', 'file sharing'); '3306' = @('mysql', 'sql'); '1433' = @('sql', 'mssql'); '5900' = @('vnc'); '389' = @('ldap', 'ad', 'active directory') }
+        $list = @(); $normal = 0
+        foreach ($fr in @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object { -not $_.Group -or $_.Group -notlike '@*' })) {
+            $path = [Environment]::ExpandEnvironmentVariables([string]($fr | Get-NetFirewallApplicationFilter).Program); $noProg = $path -in '', 'Any', 'System'
+            $pf = $fr | Get-NetFirewallPortFilter; $ports = @($pf.LocalPort | ForEach-Object { "$_" }); $anyPort = -not $ports.Count -or $ports -contains 'Any'
+            $sv = [string]($fr | Get-NetFirewallServiceFilter).Service; $from = @(($fr | Get-NetFirewallAddressFilter).RemoteAddress) -join ','
+            if ($path -match $engineRx) { continue }
+            $why = ''; $note = ''
+            if ($noProg -and $sv -in '', 'Any' -and $anyPort -and "$($pf.Protocol)" -in 'Any', 'TCP', 'UDP') { if ($from -in '', 'Any') { $why = 'opens EVERY port to everyone' } else { $note = "opens every port to $from" } }
+            elseif (@($ports | Where-Object { $_ -in '23', '1337', '4444', '4445', '5555', '6666', '6667', '12345', '31337' }).Count) { $why = 'a port that Telnet or backdoors use' }
+            elseif (-not $noProg -and ($path -match $shellRx -or $path -match $badDirRx)) { $why = 'for a shell, or a program in a public or temporary folder' }
+            elseif (-not $noProg -and -not (Test-Path -LiteralPath $path)) { $note = 'the program does not exist any more' }
+            elseif (-not $noProg -and (Test-Signed $path)) { $normal++; continue }
+            $words = @($ports | Where-Object { $portWords.ContainsKey($_) } | ForEach-Object { $portWords[$_] })
+            $word = if ($why) { if ($Keep -contains $fr.DisplayName) { $script:keepUsed[$fr.DisplayName] = $true; $fr.DisplayName } } else { Get-KeepWord @($fr.DisplayName, $path) $words }   # a rule called "DNS helper" that opens everything is not DNS
+            if ($word) { Say "    keep: $($fr.DisplayName)  (-Keep $word)" 'DarkGray'; continue }
+            $list += New-Entry "$($fr.DisplayName)  [$($pf.Protocol) port $($ports -join ','), profile $($fr.Profile)]$(if (-not $noProg) { " $path" })$(if ($why -or $note) { "   ($why$note)" })" ([bool]$why) $fr
+        }
+        if ($normal) { Say "    $normal rule(s) for signed Microsoft, Google, Mozilla or VMware programs not listed" 'DarkGray' }
+        foreach ($it in @(Pick $list 'Turn off')) {
+            $rn = $it.Data.Name
+            Do-It "firewall rule off: $($it.Data.DisplayName)" { Disable-NetFirewallRule -Name $rn -ErrorAction Stop } { "$((Get-NetFirewallRule -Name $rn).Enabled)" -eq 'False' } "Enable-NetFirewallRule -Name $(Q $rn)"
+        }
+    }
+}
+
+# ---------------------------------------------------------------- web sites
+# What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
+function Get-WebAnswer([string]$url, [string]$hostName) {
+    try {
+        $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
+        $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
+    } catch {
+        $we = $_.Exception; while ($we -and $we -isnot [Net.WebException]) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]([Net.HttpWebResponse]$we.Response).StatusCode; $we.Response.Close(); return @{ Code = $code; Text = "$code" } }
+        return @{ Code = 0; Text = "no answer ($($_.Exception.GetBaseException().Message))" }
+    }
+}
+function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.0.5:8080:www.example.com
+    foreach ($bd in @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })) {
+        if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
+    }
+}
+function Get-BroadWrite([string]$p) {   # rules set on this folder itself that let ordinary users or guests change files
+    $broad = 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-11', 'S-1-5-32-546', 'S-1-5-7', 'S-1-5-4', 'S-1-5-17'
+    return @((Get-Item -LiteralPath $p -Force).GetAccessControl('Access').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
+        "$($_.AccessControlType)" -eq 'Allow' -and $broad -contains $_.IdentityReference.Value -and ((([int64]$_.FileSystemRights) -band 0x116) -eq 0x116 -or (([int64]$_.FileSystemRights) -band 0x50000000) -ne 0) })   # Write, or generic write / all
+}
+function Get-SitesUp { $up = @(); foreach ($s in @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue)) { foreach ($ad in Get-SiteAddresses $s) { $an = Get-WebAnswer $ad.Url $ad.HostName; if ($an.Code -ge 200 -and $an.Code -lt 400) { $up += "$($s.Name) $($ad.Url) $($ad.HostName)".Trim() } } }; return $up }
+function Test-Tls([int]$port) {
+    try { $tc = New-Object Net.Sockets.TcpClient 'localhost', $port
+          try { $ss = New-Object Net.Security.SslStream $tc.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { $true }); $ss.AuthenticateAsClient('localhost'); return $ss.IsAuthenticated } finally { $tc.Close() } } catch { return $false }
+}
+$certName = "CP-Cleanup $stamp"
+function New-OwnCert { $c = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME, 'localhost' -CertStoreLocation Cert:\LocalMachine\My -ErrorAction Stop; $c.FriendlyName = $certName; return $c }
+if (Want 'web') {
+    Step 'WEB SITES: who can change the files, and HTTPS'
+    if ("$((Get-Service W3SVC -ErrorAction SilentlyContinue).Status)" -ne 'Running') { Say '    IIS is not running here' 'Green' }
+    else {
+        Import-Module WebAdministration -ErrorAction SilentlyContinue
+        $sites = @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue); $list = @(); $folders = [ordered]@{}
+        if (Test-Path C:\inetpub) { $folders['C:\inetpub'] = $true }
+        foreach ($s in $sites) {
+            $root = [Environment]::ExpandEnvironmentVariables([string]$s.PhysicalPath).TrimEnd('\'); $http = [bool]@($s.Bindings.Collection | Where-Object { $_.protocol -like 'http*' }).Count
+            if ($root -and (Test-Path -LiteralPath $root) -and $root -notmatch '^[A-Za-z]:$') { $folders[$root] = [bool]($folders[$root]) -or $http }
+        }
+        foreach ($p in $folders.Keys) {
+            $rules = @(Get-BroadWrite $p); if (-not $rules.Count) { continue }
+            $word = Get-KeepWord @($p); if ($word) { Say "    keep: $p  (-Keep $word)" 'DarkGray'; continue }
+            $who = @($rules | ForEach-Object { try { $_.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { $_.IdentityReference.Value } } | Select-Object -Unique) -join ', '
+            $list += New-Entry "${p}: $who may change the files   (they can only read afterwards$(if (-not $folders[$p]) { '; FTP uploads stop' }))" $folders[$p] @{ Fix = 'acl'; Path = $p }
+        }
+        $busy443 = [bool]@($sites | ForEach-Object { $_.Bindings.Collection } | Where-Object { $_.protocol -eq 'https' }).Count -or [bool]@(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).Count
+        # Port 443 can go to one site only, so the main site (the one on port 80) comes first.
+        $mainFirst = @($sites | Sort-Object @{ Expression = { if (@($_.Bindings.Collection | Where-Object { $_.protocol -eq 'http' -and [string]$_.bindingInformation -match ':80:$' }).Count) { 0 } else { 1 } } }, @{ Expression = { [int]$_.Id } }); $to443 = ''
+        foreach ($s in $mainFirst) {
+            $hb = @($s.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })
+            if (-not $hb.Count -or [string]$s.State -ne 'Started' -or @($s.Bindings.Collection | Where-Object { $_.protocol -eq 'https' }).Count) { continue }
+            if ($busy443 -or @($hb | Where-Object { [string]$_.bindingInformation -match ':$' }).Count -eq 0) { Say "    $($s.Name): no HTTPS. Add it by hand: IIS Manager > the site > Bindings ($(if ($to443) { "port 443 goes to $to443" } else { 'port 443 is taken, or the site needs its own host name' }))" 'Yellow'; continue }
+            $list += New-Entry "$($s.Name): no HTTPS   (adds port 443 with a self-signed certificate; http keeps working)" $false @{ Fix = 'https'; Site = $s.Name }; $busy443 = $true; $to443 = $s.Name
+        }
+        $picked = @(Pick $list 'Fix'); $up = @(if ($picked.Count) { Get-SitesUp })
+        foreach ($it in $picked) {
+            if ($it.Data.Fix -eq 'acl') {
+                $p = $it.Data.Path; $old = (Get-Item -LiteralPath $p -Force).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access')
+                Do-It "$p can no longer be changed by everyone" {
+                    $item = Get-Item -LiteralPath $p -Force; $acl = $item.GetAccessControl('Access')
+                    foreach ($r in Get-BroadWrite $p) { $acl.RemoveAccessRuleSpecific($r); $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($r.IdentityReference, [Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize', $r.InheritanceFlags, $r.PropagationFlags, 'Allow'))) }
+                    $item.SetAccessControl($acl)
+                    $down = @($up | Where-Object { (Get-SitesUp) -notcontains $_ })
+                    if ($down.Count) { $a0 = New-Object Security.AccessControl.DirectorySecurity; $a0.SetSecurityDescriptorSddlForm($old, 'Access'); $item.SetAccessControl($a0); throw "the web site $($down[0]) stopped answering, so the old permissions were put back" }
+                } { @(Get-BroadWrite $p).Count -eq 0 } "`$a = New-Object Security.AccessControl.DirectorySecurity; `$a.SetSecurityDescriptorSddlForm($(Q $old), 'Access'); (Get-Item -LiteralPath $(Q $p) -Force).SetAccessControl(`$a)"
+            } else {
+                $sn = $it.Data.Site
+                Do-It "${sn}: HTTPS on port 443" { $c = New-OwnCert; New-WebBinding -Name $sn -Protocol https -Port 443 -ErrorAction Stop; (Get-WebBinding -Name $sn -Protocol https -Port 443).AddSslCertificate($c.Thumbprint, 'My'); Start-Sleep -Seconds 2 } { Test-Tls 443 } `
+                      "Import-Module WebAdministration; Remove-WebBinding -Name $(Q $sn) -Protocol https -Port 443; Get-ChildItem Cert:\LocalMachine\My | Where-Object { `$_.FriendlyName -eq $(Q $certName) } | Remove-Item"
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- ssh
+if (Want 'ssh') {
+    Step 'SSH: keys that sign in without a password, and unsafe settings'
+    $sshCfg = "$env:ProgramData\ssh\sshd_config"; $list = @()
+    foreach ($kf in @(Get-Item "$env:ProgramData\ssh\administrators_authorized_keys", 'C:\Users\*\.ssh\authorized_keys' -Force -ErrorAction SilentlyContinue)) {
+        $whoKey = if ($kf.FullName -match '(?i)^C:\\Users\\([^\\]+)\\') { "the user $($Matches[1])" } else { 'ANY administrator' }
+        foreach ($line in @(Get-Content -LiteralPath $kf.FullName -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' })) {
+            $label = if ($line -match '(ssh-\S+|ecdsa-\S+|sk-\S+)\s+\S+\s+(.+)$') { $Matches[2].Trim() } else { 'a key without a name' }
+            $list += New-Entry "key '$label' signs in as $whoKey   ($($kf.FullName))" $false @{ Fix = 'key'; File = $kf.FullName; Line = $line; Label = $label }
+        }
+    }
+    if (Test-Path -LiteralPath $sshCfg) {
+        foreach ($rule in @('PermitRootLogin', 'yes', 'no'), @('PermitEmptyPasswords', 'yes', 'no'), @('StrictModes', 'no', 'yes'), @('LogLevel', 'QUIET', 'INFO'), @('HostbasedAuthentication', 'yes', 'no')) {
+            foreach ($line in @(Get-Content -LiteralPath $sshCfg | Where-Object { $_ -match "^\s*$($rule[0])\s+$($rule[1])\s*$" } | Select-Object -Unique)) { $list += New-Entry "$($line.Trim())   (will be: $($rule[0]) $($rule[2]))" $true @{ Fix = 'cfg'; File = $sshCfg; Line = $line; New = "$($rule[0]) $($rule[2])" } }
+        }
+    } elseif (-not $list.Count) { Say '    no OpenSSH server settings here' 'Green' }
+    $picked = @(Pick $list 'Fix')
+    foreach ($it in $picked) {
+        $f = $it.Data.File; $old = $it.Data.Line
+        if ($it.Data.Fix -eq 'key') {
+            Do-It "removed the SSH key '$($it.Data.Label)'" { [IO.File]::WriteAllLines($f, [string[]]@(Get-Content -LiteralPath $f | Where-Object { $_ -ne $old })) } { @(Get-Content -LiteralPath $f | Where-Object { $_ -eq $old }).Count -eq 0 } "Add-Content -LiteralPath $(Q $f) -Value $(Q $old)"
+        } else {
+            $nw = $it.Data.New
+            Do-It "sshd_config: $nw" { [IO.File]::WriteAllLines($f, [string[]]@(Get-Content -LiteralPath $f | ForEach-Object { if ($_ -eq $old) { $nw } else { $_ } })) } { $t = @(Get-Content -LiteralPath $f); $t -contains $nw -and $t -notcontains $old } "[IO.File]::WriteAllLines($(Q $f), [string[]]@(Get-Content -LiteralPath $(Q $f) | ForEach-Object { if (`$_ -ceq $(Q $nw)) { $(Q $old) } else { `$_ } }))"
+        }
+    }
+    if (@($picked | Where-Object { $_.Data.Fix -eq 'cfg' }).Count -and "$((Get-Service sshd -ErrorAction SilentlyContinue).Status)" -eq 'Running') { Do-It 'restarted the SSH server with the new settings' { Restart-Service sshd -ErrorAction Stop } { "$((Get-Service sshd).Status)" -eq 'Running' } 'Restart-Service sshd' }
 }
 
 # ---------------------------------------------------------------- ftp

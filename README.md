@@ -23,6 +23,9 @@ A second job runs `tests/run-update.ps1`: it installs old Firefox and Thunderbir
 `Update.ps1` finds, installs, keeps and refuses, on Server 2022 and Windows 11. Of the Windows updates it installs only
 Defender's own, because the others need a restart.
 
+A third job runs `tests/run-ssh.ps1`: a real OpenSSH server with unsafe settings and an unknown key. After Harden and
+Cleanup the right people must still be able to sign in with their keys, and the unknown key must be gone.
+
 Not covered here: the domain-controller paths, because the VM cannot be promoted and rebooted.
 Those run on real practice-image domain controllers instead (below).
 

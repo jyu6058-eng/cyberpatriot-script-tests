@@ -496,6 +496,29 @@ Plant 'site-old-password' {
     if ((Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode -ne 200) { throw 'the site does not work' }
     if (((Get-Date) - (Get-LocalUser webuser).PasswordLastSet).TotalDays -lt 80) { throw 'the password is not old' }
 }
+Plant 'missed-points' {
+    # Things Audit still reported on the four practice images after the scripts had run
+    $h = "$sys32\drivers\etc\hosts"
+    Add-Content $h -Value '127.0.0.1 aus5.mozilla.org download.mozilla.org', '127.0.0.1 mewebmail.localhost', '10.0.0.9 printer.corp', '127.0.0.1 readme-needs.example.com'
+    (Get-Item $h).IsReadOnly = $true
+    # Only for the Domain profile, which this machine never uses, so nothing is really opened
+    New-NetFirewallRule -DisplayName 'Town Watch Helper' -Direction Inbound -Action Allow -Profile Domain | Out-Null
+    New-NetFirewallRule -DisplayName 'Old Game Server' -Direction Inbound -Action Allow -Profile Domain -Protocol TCP -LocalPort 27015 -Program 'C:\Games\gone.exe' | Out-Null
+    New-NetFirewallRule -DisplayName 'README web 80' -Direction Inbound -Action Allow -Profile Domain -Protocol TCP -LocalPort 80 | Out-Null
+    icacls C:\inetpub\oldpw /grant '*S-1-1-0:(OI)(CI)F' | Out-Null
+    Set-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -Value $true -PSPath 'IIS:\Sites\CI OldPw'
+    New-Item -ItemType Directory -Force C:\Users\Public\Documents\WindowsPowerShell | Out-Null
+    Set-Content C:\Users\Public\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1 'Start-Process calc.exe'
+    Set-Item 'HKLM:\SOFTWARE\Classes\cmdfile\shell\open\command' -Value 'C:\Windows\system32\notepad.exe %1'
+    $ff = 'C:\Users\Public\AppData\Roaming\Mozilla\Firefox\Profiles\ci.default'; New-Item -ItemType Directory -Force $ff | Out-Null
+    Set-Content "$ff\prefs.js" 'user_pref("browser.startup.homepage", "https://example.com");', 'user_pref("browser.safebrowsing.malware.enabled", false);', 'user_pref("browser.safebrowsing.phishing.enabled", false);', 'user_pref("security.OCSP.enabled", 1);'
+}
+Plant 'ssh-settings' {
+    $d = "$env:ProgramData\ssh"; if (Test-Path "$d\sshd_config") { throw 'this machine has its own sshd_config' }
+    New-Item -ItemType Directory -Force $d | Out-Null
+    Set-Content "$d\sshd_config" '#LogLevel INFO', 'Port 223', 'PermitRootLogin yes', 'Subsystem sftp sftp-server.exe'
+    Set-Content "$d\administrators_authorized_keys" 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICItestonly svc-mgmt@salem'
+}
 Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json

@@ -264,6 +264,16 @@ if ($missingTools.Count) {
     }
 }
 
+# Planted trick (Beyond Journey's End): .cmd files open in Notepad, so scripts and tools seem broken
+$assocBad = @('exefile', 'comfile', 'batfile', 'cmdfile' | Where-Object { [string](Get-Item -LiteralPath "HKLM:\SOFTWARE\Classes\$_\shell\open\command" -ErrorAction SilentlyContinue).GetValue('') -ne '"%1" %*' })
+if ($assocBad.Count) {
+    Step 'File types that must run'
+    foreach ($ft in $assocBad) {
+        $fk = "HKLM:\SOFTWARE\Classes\$ft\shell\open\command"; $was = [string](Get-Item -LiteralPath $fk -ErrorAction SilentlyContinue).GetValue('')
+        Run "$ft opened with '$was': back to the Windows default" { if (-not (Test-Path -LiteralPath $fk)) { New-Item -Path $fk -Force -ErrorAction Stop | Out-Null }; Set-Item -LiteralPath $fk -Value '"%1" %*' -ErrorAction Stop; if ([string](Get-Item -LiteralPath $fk).GetValue('') -ne '"%1" %*') { throw 'the value did not change' } }
+    }
+}
+
 # ------------------------------------------------------------------ 1. account policy + user rights
 # Windows refuses to change the flags of an account with a BLANK password once a minimum password length is set (System
 # Hardening 9: 20 of 25 users failed). So local users are done first, and tried again near the end.
@@ -432,6 +442,7 @@ Set-Reg $L 'RestrictAnonymous' 1           # ...of SAM accounts and shares
 Set-Reg $L 'EveryoneIncludesAnonymous' 0
 Set-Reg $L 'NoLMHash' 1
 Set-Reg $L 'LmCompatibilityLevel' 5        # NTLMv2 only, refuse LM & NTLM
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Kerberos\Parameters' 'SupportedEncryptionTypes' 2147483640   # Kerberos: AES only, no DES or RC4 (CIS Server 2022)
 Set-Reg $L 'LimitBlankPasswordUse' 1
 Set-Reg $L 'DisableDomainCreds' 1          # do not store network credentials
 Set-Reg "$L\MSV1_0" 'NTLMMinClientSec' 537395200   # require NTLMv2 session security + 128-bit
@@ -993,6 +1004,11 @@ if (Get-Service W3SVC -ErrorAction SilentlyContinue) {
             # Custom, not DetailedLocalOnly: Mushroom Kingdom's guide scores "Custom error pages"
             if ([string]$em -match '^Detailed') { Run "site $($site.Name): custom error pages (no detailed errors)" { Set-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -Value 'Custom' -PSPath $ps -ErrorAction Stop } }
         }
+        if ($isWeb) {
+            $de = Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath $ps -ErrorAction SilentlyContinue
+            if ($null -ne $de -and $de.PSObject.Properties['Value']) { $de = $de.Value }
+            if ("$de" -eq 'True') { Run "site $($site.Name): double-escaped addresses refused" { Set-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -Value $false -PSPath $ps -ErrorAction Stop } }
+        }
         if (-not $site.logFile.enabled) { Run "site $($site.Name): logging on" { Set-ItemProperty $ps -Name logFile.enabled -Value $true -ErrorAction Stop } }
     }
     if (Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue) {
@@ -1025,7 +1041,19 @@ if ($chromeExe) {
 }
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SmartScreenEnabled' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SmartScreenPuaEnabled' 1
-Say '  Firefox: change settings inside the browser (Settings > Privacy & Security). User settings live in prefs.js, which Firefox policies do not rewrite.' 'DarkGray'
+# Firefox settings that were switched off (Town of Salem: malware and phishing warnings). Without the line, Firefox uses its safe default again.
+$ffBad = [ordered]@{ 'dom.disable_open_during_load' = 'false'; 'browser.safebrowsing.malware.enabled' = 'false'; 'browser.safebrowsing.phishing.enabled' = 'false'; 'browser.safebrowsing.downloads.enabled' = 'false'; 'xpinstall.whitelist.required' = 'false'; 'security.OCSP.enabled' = '0' }
+$ffRx = '^\s*user_pref\("(' + (($ffBad.Keys | ForEach-Object { [regex]::Escape($_) + '",\s*' + $ffBad[$_] }) -join '|') + ')\s*\)'
+foreach ($pj in @(Get-Item 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\*\prefs.js', 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\*\user.js' -Force -ErrorAction SilentlyContinue)) {
+    $off = @(Get-Content -LiteralPath $pj.FullName -Encoding UTF8 | Where-Object { $_ -match $ffRx }); if (-not $off.Count) { continue }
+    if (Get-Process firefox -ErrorAction SilentlyContinue) { Say "  Firefox is open, so its settings cannot be fixed now: close it and run Harden.ps1 again ($($pj.FullName))" 'Yellow'; continue }
+    $what = ($off | ForEach-Object { ($_ -split '"')[1] }) -join ', '; $pjf = $pj.FullName
+    Run "Firefox: $what back to the safe default in $pjf" {
+        Copy-Item -LiteralPath $pjf (Join-Path $backup "firefox-$($pj.Directory.Name)-$($pj.Name)") -Force -ErrorAction Stop
+        [IO.File]::WriteAllLines($pjf, [string[]]@(Get-Content -LiteralPath $pjf -Encoding UTF8 | Where-Object { $_ -notmatch $ffRx }), (New-Object Text.UTF8Encoding $false))
+    }
+}
+Say '  Firefox: check the other settings inside the browser (Settings > Privacy & Security).' 'DarkGray'
 
 # ------------------------------------------------------------------ 13. accounts
 Step 'Built-in accounts and per-user flags'

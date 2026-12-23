@@ -1295,7 +1295,7 @@ foreach ($c in Get-NetTCPConnection -State Established -ErrorAction SilentlyCont
 }
 
 $hosts = Get-Content "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_ -match '^\s*[^#\s]' }
-if ($hosts) { foreach ($h in $hosts) { Flag "hosts file entry: $h" } } else { Good 'hosts file has no active entries' }
+if ($hosts) { foreach ($h in $hosts) { if ($h -match '^\s*(127\.[\d.]+|::1)(\s+(localhost|\S+\.localhost))+\s*(#.*)?$') { Info "hosts file entry: $h   (normal: a program's own name for this computer)" } else { Flag "hosts file entry: $h   (Cleanup.ps1 -Only hosts removes it)" } } } else { Good 'hosts file has no active entries' }
 
 Info 'Shares:'
 foreach ($sh in Get-SmbShare) {
