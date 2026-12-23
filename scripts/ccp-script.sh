@@ -74,6 +74,8 @@ README_LOADED=0
 README_NEW_USERS=""   # accounts the README text seems to ask for; only used after a yes
 README_NEW_ADMINS=""
 README_ODD=""         # README lines about accounts that were not understood
+README_SVC_ODD=""     # README lines that name a service, but not clearly as a critical one
+README_SVC_NONE=0     # 1 = README, config file or user say that there are no critical services
 
 # OS detection state (Mint 20-22, Debian 11-12, Ubuntu 20.04-24.04)
 OS_ID="unknown"
@@ -1077,6 +1079,26 @@ is_critical_service() {
 # -----------------------------------------------------------------------------
 # Scenario README Discovery, Parsing & Config Loader
 # -----------------------------------------------------------------------------
+# Nobody has said yet which services are critical. Not the same as "there are none".
+services_unknown() { [[ -z "$CRITICAL_SERVICES" && $README_SVC_NONE -eq 0 ]]; }
+
+# Without python3: the known services at the start of a README line, before its description
+readme_service() {
+  local head w entry kw pkgs _ specific="" generic=""
+  head="$(sed -E 's/(\. |: | - | – | — ).*//; s/[.:!?]+$//' <<< "$1")"
+  grep -qwiE 'not|no|never' <<< "$head" && return
+  for w in $(tr -c 'A-Za-z0-9._-' ' ' <<< "$head"); do
+    for entry in "${SERVICE_CATALOG[@]}"; do
+      IFS='|' read -r kw pkgs _ <<< "$entry"
+      in_list "${w,,}" "$kw $pkgs" || continue
+      if in_list "${w,,}" "web http https ftp mail smtp sql db database dns dhcp proxy fileshare print printer imap pop3"; then generic+=" $w"; else specific+=" $w"; fi
+      break
+    done
+  done
+  [[ -n "$specific$generic" ]] || specific="$(awk 'NF<=4 {print $1}' <<< "$head" | tr -d ':,;*()')"
+  echo "${specific:-$generic}"
+}
+
 parse_readme_file() {
   local file="$1"
   [[ -r "$file" ]] || return 1
@@ -1085,9 +1107,9 @@ parse_readme_file() {
 
   if command -v python3 >/dev/null 2>&1; then
     local parsed=""
-    local catalog_kw="" centry
-    for centry in "${SERVICE_CATALOG[@]}"; do catalog_kw+=" ${centry%%|*}"; done
-    if parsed="$(CATALOG_KW="$catalog_kw" python3 - "$file" <<'PYEOF'
+    local catalog="" ckw cpkgs _
+    while IFS='|' read -r ckw cpkgs _; do catalog+="$ckw $cpkgs|"; done < <(printf '%s\n' "${SERVICE_CATALOG[@]}")
+    if parsed="$(CATALOG="$catalog" python3 - "$file" <<'PYEOF'
 import os
 import re
 import sys
@@ -1102,7 +1124,13 @@ SERVICE_PHRASES = [
     ("domain name", "dns"), ("name server", "dns"), ("file shar", "fileshare"), ("file server", "fileshare"),
     ("secure shell", "ssh"), ("remote desktop", "rdp"), ("directory service", "ldap"), ("web server", "web"),
 ]
-CATALOG_KW = set(os.environ.get("CATALOG_KW", "").split())
+CATALOG = [set(e.split()) for e in os.environ.get("CATALOG", "").split("|") if e.strip()]
+CATALOG_KW = set().union(*CATALOG)
+# Service names that are also ordinary words: inside a sentence only "BIND" or "Salt" count, not "bind"
+WORD_KW = {"named", "talk", "bind", "salt", "es", "mc", "elastic", "print", "puppet"}
+SVC_NEG_RE = re.compile(r"\b(?:no|not|never|cannot|neither|nor|remov\w+|disabl\w+|uninstall\w*|prohibited|forbidden|unauthorized|disallowed|instead|replace[sd]?|formerly)\b|n['\u2019]t\b", re.I)
+# "must not be stopped" and "without interruption" say that the service is needed
+SVC_KEEP_RE = re.compile(r"(?:\b(?:not|never|cannot)\b|n['\u2019]t\b)(?:\s+\w+){0,2}?\s+(?:disabl|stop|remov|uninstall|turn|shut|delet|block|interrupt|break|fail)\w*", re.I)
 
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1195,13 +1223,17 @@ class ReadmeParser(HTMLParser):
         self.heading_buf = []
         self.line_buf = []
         self.in_row = False
+        self.lists = 0
+        self.item = ""       # ITEM at the start of a list item, CONT for its further source lines
         self.events = []
 
     def _flush_line(self):
         text = "".join(self.line_buf).strip()
         self.line_buf = []
         if text:
-            self.events.append(("LINE", text))
+            self.events.append((self.item or "LINE", text))
+            if self.item:
+                self.item = "CONT"
 
     def _flush_heading(self):
         text = "".join(self.heading_buf).strip()
@@ -1230,6 +1262,9 @@ class ReadmeParser(HTMLParser):
         elif t in BLOCK_TAGS:
             self._flush_line()
             self.in_row = False
+            self.lists += t in ("ul", "ol")
+            if t not in ("p", "br", "div"):   # these can stand inside an item
+                self.item = "ITEM" if t == "li" else ""
         elif t in ("td", "th"):
             self.line_buf.append(CELL)   # keep table cells apart
 
@@ -1249,10 +1284,15 @@ class ReadmeParser(HTMLParser):
         elif t in END_BLOCK_TAGS:
             self.in_row = False
             self._flush_line()
-            self.events.append(("END_BLOCK", ""))
+            self.item = ""
+            if t in ("ul", "ol"):
+                self.lists = max(0, self.lists - 1)
+            self.events.append(("END_BLOCK", "nested" if t in ("ul", "ol") and self.lists else ""))
         elif t in BLOCK_TAGS:
             self.in_row = False
             self._flush_line()
+            if t not in ("p", "br", "div"):
+                self.item = ""
 
     def handle_data(self, data):
         if self.skip_depth:
@@ -1298,34 +1338,60 @@ def extract_users(text, inline=False):
     return out
 
 
-def extract_services(text, inline=False):
+def service_names(text, sentence=False):
+    """Names of known services in the text. "SSH and FTP" are two parts, "Apache2 Web Server" is one"""
+    if sentence:
+        text = re.sub(r"https?://\S+|(?<![\w)])/[\w./-]+", " ", text)
     out = []
-    items = text.split(",") if (inline and "," in text) else [text]
-    for item in items:
-        s = BULLET_RE.sub("", item.strip()).strip()
-        if not s or s.lower() in ("none", "(none)"):
+    for part in re.split(r"(?:,|;|&|\band\b)(?![^()]*\))", text):
+        toks = [t.strip(".!?\"'\u201c\u201d\u2018\u2019") for t in re.split(r"[\s(),/:;*\u2022]+", part)]
+        known = [t for t in toks if t.lower() in CATALOG_KW and not (sentence and t in WORD_KW)]
+        specific = [t for t in known if t.lower() not in GENERIC_KW]
+        # "Secure Shell (SSH)" means ssh, not "Secure": use any word that names a known
+        # service, else a generic one (ftp, web)
+        out.extend(specific or known or [kw for phrase, kw in SERVICE_PHRASES if phrase in part.lower()])
+    return out
+
+
+svc_list_seen = False    # something like a list was read, so later paragraphs may be about other things
+svc_none = False
+svc_lines = []           # (line, names that it only mentions)
+
+
+def extract_services(text, inline=False, item=False):
+    global svc_list_seen, svc_none
+    out = []
+    for part in re.split(r",(?![^()]*\))", text) if inline else [text]:
+        s = BULLET_RE.sub("", part.strip()).strip()
+        if not s:
             continue
-        if s.endswith((".", "!", "?")):
+        item = item or s != part.strip()
+        if s.lower().strip(".") in ("none", "(none)"):
+            svc_none = svc_list_seen = True
             continue
         words = s.split()
-        if len(words) > 8:
+        if len(words) <= 8 and not s.endswith((".", "!", "?", ":")):
+            got = service_names(s)
+            tok = words[0].strip(":,;*-\u2022()")
+            if not got and SVC_TOKEN_RE.match(tok):
+                got = [tok]
+            svc_list_seen = svc_list_seen or bool(got)
+            out.extend(got)
             continue
-        if s.endswith(":"):
-            continue
-        for phrase, keyword in SERVICE_PHRASES:
-            if phrase in s.lower():
-                s += " " + keyword
-        # "Secure Shell (SSH)" means ssh, not "Secure": use any word that names a known
-        # service, else a generic one (ftp, web), else the first word as before
-        toks = [t for t in re.split(r"[\s(),/:;*\u2022]+", s) if t]
-        known = [t for t in toks if t.lower() in CATALOG_KW]
-        specific = [t for t in known if t.lower() not in GENERIC_KW]
-        if specific or known:
-            out.extend(specific or known)
-            continue
-        tok = words[0].strip(":,;*-\u2022()")
-        if tok.lower() != "none" and SVC_TOKEN_RE.match(tok):
-            out.append(tok)
+        # A description. "OpenSSH server (port 22). All users ...": the name stands in front
+        head = re.split(r":(?:\s|$)|\s-+\s|\s*[\u2013\u2014]\s*|[.!?](?:\s|$)", s, maxsplit=1)[0]
+        core = re.sub(r"\([^)]*\)?", " ", head)
+        got = service_names(head) if len(core.split()) <= 4 and not SVC_NEG_RE.search(SVC_KEEP_RE.sub(" ", core)) else []
+        if got:
+            svc_list_seen = True
+        elif item or not svc_list_seen:
+            # Whole sentences: take the names, but not those of "FTP is not allowed"
+            for sent in re.split(r"(?<=[.!?;])\s+|,\s*(?=(?:but\s+|and\s+)?(?:not|no|never)\b)", s):
+                if not SVC_NEG_RE.search(SVC_KEEP_RE.sub(" ", sent)):
+                    got.extend(service_names(sent, sentence=True))
+        out.extend(got)
+        # Lines to show: other services that it mentions, or an item without any known name
+        svc_lines.append((s, [n for n in service_names(s, sentence=True) if n not in got] or ["?"] * (item and not got)))
     return out
 
 
@@ -1375,6 +1441,8 @@ ftp_mode = ""
 ftp_anon_root = ""
 odd_lines = []
 
+svc_items = []           # [line, is it a list item], read when all source lines of an item are known
+after_services = False   # "Printing (CUPS) is used too.", below the list: only shown
 for kind, text in parser.events:
     # In a table row the first cell holds the name; the others are passwords, roles or notes
     if CELL in text:
@@ -1382,10 +1450,21 @@ for kind, text in parser.events:
         text = (cells[0] if section else " ".join(cells)) if cells else ""
     text = re.sub(r"[ \t]+", " ", text.replace("\xa0", " ")).strip()
     if kind == "END_BLOCK":
+        if text == "nested" and section == "services":
+            continue     # a list in the list of services
+        after_services = after_services or section == "services"
         section = ""
         prose_events.append(("END_BLOCK", "", ""))
         continue
     if not text:
+        continue
+    if kind == "HEADING":
+        after_services = False
+    if after_services and not section:
+        svc_lines.append((text, service_names(text, sentence=True)))
+    if kind == "CONT" and section == "services" and svc_items:
+        svc_items[-1][0] += " " + text
+        prose_events.append(("LINE", text, section))
         continue
 
     m_adm = ADMIN_HDR_RE.match(text)
@@ -1443,15 +1522,18 @@ for kind, text in parser.events:
         if not got:
             odd_lines.append(text)
     elif section == "services":
-        services.extend(extract_services(text))
+        svc_items.append([text, kind == "ITEM"])
     elif section == "prohib":
         prohib.extend(extract_prohib(text))
 
+for line, is_item in svc_items:
+    services.extend(extract_services(line, item=is_item))
 admins = dedupe(admins)
 admin_set = {a.lower() for a in admins}
 users = [u for u in dedupe(users) if u.lower() not in admin_set]
 services = dedupe(services)
 prohib = dedupe(prohib)
+svc_covered = set().union(*[e for e in CATALOG if e & {s.lower() for s in services}])
 
 # Pass 2: README custom groups, multi-user group additions, and negation-safe FTP mode
 known_users = {u.lower(): u for u in admins + users}
@@ -1652,6 +1734,11 @@ print("FTP_MODE=" + ftp_mode)
 print("FTP_ANON_ROOT=" + ftp_anon_root)
 print("NEW_USERS=" + " ".join(new_users))
 print("NEW_ADMINS=" + " ".join(new_admins))
+if svc_none and not services:
+    print("SVC_NONE=1")
+svc_odd = [l for l, names in svc_lines if (not services and not svc_none) or any(n.lower() not in svc_covered for n in names)]
+for line in svc_odd[:12]:
+    print("SVC_ODD=" + re.sub(r"[^\x20-\x7e]", "?", line[:220]))
 for line in odd_lines[:12]:
     if len(line) <= 200 and line.lower() not in STOPWORDS and not (line[-1] in ".!?:" and len(line.split()) > 6 and not NEW_ACCOUNT_RE.search(line)):
         print("ODD=" + re.sub(r"[^\x20-\x7e]", "?", line))
@@ -1671,6 +1758,8 @@ PYEOF
           NEW_USERS)     README_NEW_USERS="$(normalize_list "$v")" ;;
           NEW_ADMINS)    README_NEW_ADMINS="$(normalize_list "$v")" ;;
           ODD)           README_ODD+="$v"$'\n' ;;
+          SVC_ODD)       README_SVC_ODD+="$v"$'\n' ;;
+          SVC_NONE)      README_SVC_NONE=1 ;;
         esac
       done <<< "$parsed"
     fi
@@ -1770,9 +1859,7 @@ PYEOF
           IFS=',' read -ra _items <<< "$after"
           for item in "${_items[@]}"; do
             item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-            [[ -z "$item" || "${item,,}" == "none" || "${item,,}" == "(none)" || "$item" =~ [.!?]$ ]] && continue
-            tok="$(printf '%s\n' "$item" | awk 'NF<=4 {print $1}' | tr -d ':,;*-•()')"
-            [[ "$tok" =~ ^[a-zA-Z0-9._-]{2,32}$ && "${tok,,}" != "none" ]] && services+=" $tok"
+            services+=" $(readme_service "$item")"
           done
         fi
         continue
@@ -1808,9 +1895,7 @@ PYEOF
           ;;
         services)
           item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-          [[ -z "$item" || "${item,,}" == "none" || "${item,,}" == "(none)" || "$item" =~ [.!?]$ ]] && continue
-          tok="$(printf '%s\n' "$item" | awk 'NF<=4 {print $1}' | tr -d ':,;*-•()')"
-          [[ "$tok" =~ ^[a-zA-Z0-9._-]{2,32}$ && "${tok,,}" != "none" ]] && services+=" $tok"
+          services+=" $(readme_service "$item")"
           ;;
         prohib)
           item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
@@ -1826,6 +1911,8 @@ PYEOF
       in_list "$u" "$admins" || filtered_users+=" $u"
     done
     users="$filtered_users"
+    [[ " ${services,,} " == *" none "* ]] && README_SVC_NONE=1
+    services="$(printf '%s\n' $services | grep -vix none | tr '\n' ' ')"
 
     # Lightweight FTP anonymous-only detection when python3 is unavailable
     if grep -qiE '(ftp.{0,120}(only[[:space:]]+as[[:space:]]+anonymous|anonymous[[:space:]]+only)|(log[[:space:]]*(in|on)|login|logon)[[:space:]]+(only[[:space:]]+)?as[[:space:]]+anonymous)' "$txt"; then
@@ -1873,7 +1960,8 @@ load_config_file() {
     case "$key" in
       AUTHORIZED_ADMINS)   AUTHORIZED_ADMINS="$(normalize_list "$val")" ;;
       AUTHORIZED_USERS)    AUTHORIZED_USERS="$(normalize_list "$val")" ;;
-      CRITICAL_SERVICES)   CRITICAL_SERVICES="$(normalize_list "$val")" ;;
+      CRITICAL_SERVICES)   CRITICAL_SERVICES="$(normalize_list "$val")"
+                           [[ "${CRITICAL_SERVICES,,}" == "none" ]] && { CRITICAL_SERVICES=""; README_SVC_NONE=1; } ;;
       PROHIBITED_SOFTWARE) PROHIBITED_SOFTWARE="$(normalize_list "$val")" ;;
       CUSTOM_GROUPS)       CUSTOM_GROUPS="$(normalize_list "$val")" ;;
       CUSTOM_GROUP_ADDS)   CUSTOM_GROUP_ADDS="$(normalize_list "$val")" ;;
@@ -1967,6 +2055,13 @@ confirm_scenario_inputs() {
       service_is_known "$cs" || unknown_svc+=" $cs"
     done
     [[ -n "$unknown_svc" ]] && finding WARN "Critical service name(s) not recognised, so nothing protects them:$unknown_svc (use names like ssh, apache2, samba)"
+    if [[ -n "$README_SVC_ODD" ]]; then
+      finding WARN "Read these README lines about services yourself, and add what is missing to the critical services:"
+      printf '%s' "$README_SVC_ODD" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+    fi
+    if services_unknown; then
+      finding HIGH "No critical services were found. Look in the README and give them: answer n below, or CRITICAL_SERVICES=\"ssh apache2\" in the config file. Write none if the README names none."
+    fi
     echo ""
     if [[ $ASSUME_YES -eq 0 && "$MODE" != "audit" ]]; then
       local ok=""
@@ -1988,7 +2083,7 @@ confirm_scenario_inputs() {
     [[ -n "$inp" ]] && AUTHORIZED_ADMINS="$inp"
     read -r -p "  Authorized Standard Users [${AUTHORIZED_USERS:-none}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && AUTHORIZED_USERS="$inp"
-    read -r -p "  Critical Services [${CRITICAL_SERVICES:-none}]: " inp </dev/tty || true
+    read -r -p "  Critical Services (write none if there are none) [${CRITICAL_SERVICES:-not known}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && CRITICAL_SERVICES="$inp"
     read -r -p "  Extra Prohibited Software (optional — built-in DB already auto-scans) [${PROHIBITED_SOFTWARE:-none}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && PROHIBITED_SOFTWARE="$inp"
@@ -2002,7 +2097,7 @@ confirm_scenario_inputs() {
     fi
 
     [[ "${AUTHORIZED_USERS,,}" == "none" ]] && AUTHORIZED_USERS=""
-    [[ "${CRITICAL_SERVICES,,}" == "none" ]] && CRITICAL_SERVICES=""
+    [[ "${CRITICAL_SERVICES,,}" == "none" ]] && { CRITICAL_SERVICES=""; README_SVC_NONE=1; }
     [[ "${PROHIBITED_SOFTWARE,,}" == "none" ]] && PROHIBITED_SOFTWARE=""
     [[ "${CUSTOM_GROUPS,,}" == "none" ]] && CUSTOM_GROUPS=""
     [[ "${CUSTOM_GROUP_ADDS,,}" == "none" ]] && CUSTOM_GROUP_ADDS=""
@@ -3391,6 +3486,12 @@ sec_firewall() {
   ufw_out="$(ufw status verbose 2>/dev/null || true)"
   [[ "$ufw_out" == *"Status: active"* ]] && ufw_active=1
 
+  if services_unknown && [[ "$MODE" != "audit" ]]; then
+    [[ $ufw_active -eq 1 ]] || finding HIGH "UFW firewall is NOT active."
+    finding WARN "The critical services are not known, so the firewall is not changed: it could cut them off. Give their names and run this section again."
+    return
+  fi
+
   # Always audit & fix defaults, IPv6, logging, and critical ports even if already active!
   if [[ -f /etc/default/ufw ]]; then
     if ! grep -qE '^[[:space:]]*IPV6=yes' /etc/default/ufw; then
@@ -3663,7 +3764,11 @@ sec_services() {
   finding INFO "Listening sockets (ss -tulnp):"
   ss -tulnp 2>/dev/null | sed 's/^/    /' | tee -a "$REPORT_FILE" || true
 
-  local entry kw pkgs units ports tier u active_units bad_pkgs
+  local entry kw pkgs units ports tier u active_units bad_pkgs unknown=0
+  if services_unknown; then
+    unknown=1
+    finding WARN "The critical services are not known, so only services like telnet are offered for stopping. Give their names and run this section again."
+  fi
   for entry in "${SERVICE_CATALOG[@]}"; do
     IFS='|' read -r kw pkgs units ports tier <<< "$entry"
     active_units=""
@@ -3703,7 +3808,7 @@ sec_services() {
       else
         finding HIGH "Non-critical $tier service (${kw%% *}) enabled/active:$active_units"
       fi
-      if ask_yes_no "Stop and disable:$active_units ?" destructive; then
+      if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Stop and disable:$active_units ?" destructive; then
         stop_units $active_units
         finding FIXED "Stopped and disabled:$active_units"
       fi
@@ -3717,7 +3822,7 @@ sec_services() {
       done
       if [[ -n "$bad_pkgs" ]]; then
         finding HIGH "Non-critical $tier service package(s) installed:$bad_pkgs"
-        if ask_yes_no "Safely purge:$bad_pkgs ?" destructive; then
+        if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Safely purge:$bad_pkgs ?" destructive; then
           remove_packages $bad_pkgs
         fi
       fi
