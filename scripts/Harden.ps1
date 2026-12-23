@@ -57,6 +57,7 @@ function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 
 $undo = New-Object System.Collections.Generic.List[object]   # first old value of every registry value this run changes
+$maxAge = 60                                                 # password limit in days; a shorter one that is already set is kept
 $want = [ordered]@{}                                         # the values this script wants, compared again after gpupdate
 function Save-Old($Key, [string]$Path, [string]$Name) {
     foreach ($e in $undo) { if ($e.Path -eq $Path -and $e.Name -eq $Name) { return } }
@@ -130,6 +131,39 @@ function Start-Needed([string]$n, [string]$mode) {
     catch { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -Value 2 -ErrorAction Stop }
     Start-Service $n -ErrorAction Stop
 }
+
+# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
+function Get-IisAccounts {
+    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
+    $where = 'IIS'
+    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
+        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
+        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+    }
+    return $found
+}
+# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services, tasks and IIS use
+function Get-UsedAccounts {
+    $used = @{}
+    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
+    foreach ($st in Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.Principal.LogonType)" -match 'Password' }) { $w = "$($st.Principal.UserId)"; if ($w -and $w -notmatch '^S-1-') { $used[($w -split '\\')[-1]] = "the scheduled task $($st.TaskName)" } }
+    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
+    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
+    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
+    return $used
+}
+function Test-PasswordExpired([string]$n) {   # $null = no such account
+    try {
+        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
+        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
+        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
+    } catch { return $null }
+}
+if ($isDC) { Import-Module ActiveDirectory -ErrorAction SilentlyContinue }
+$usedAccounts = Get-UsedAccounts
+$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
 
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
 Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   User: $meName"
@@ -586,30 +620,15 @@ if (-not $isDC) {
         else { Say "  Built-in Administrator '$($admin.Name)' is enabled. Disable it yourself if the README allows: Disable-LocalUser -Name '$($admin.Name)'" 'Yellow' }
     }
     if (-not $SkipUserFlags) {
-        # Accounts that run a service, a task or an app pool with a saved password: an expired password would stop them
-        $runsAs = @(Get-CimInstance Win32_Service | ForEach-Object { $_.StartName }) +
-                  @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.Principal.LogonType)" -match 'Password' } | ForEach-Object { $_.Principal.UserId })
-        if (Test-Path IIS:\AppPools -ErrorAction SilentlyContinue) { $runsAs += @(Get-ChildItem IIS:\AppPools | Where-Object { "$($_.processModel.identityType)" -eq 'SpecificUser' } | ForEach-Object { $_.processModel.userName }) }
-        $runsAs = @($runsAs | Where-Object { $_ } | ForEach-Object { ($_ -split '\\')[-1] })
-        $myOldPw = $false
         foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' }) {
-            if ($u.SID.Value -eq $meSid -and $u.PasswordLastSet -and $u.PasswordLastSet -lt (Get-Date).AddDays(-$maxAge)) { $myOldPw = $true }
-            if (-not $u.PasswordExpires -and ($runsAs -contains $u.Name -or $runsAs -contains $u.SID.Value)) {
-                Say "  $($u.Name) runs a service, task or app pool, so 'password never expires' stays on. If the README does not need it: Set-LocalUser -Name '$($u.Name)' -PasswordNeverExpires `$false" 'Yellow'
-            } elseif (-not $u.PasswordExpires -and $u.SID.Value -eq $meSid -and $myOldPw -and $env:SESSIONNAME -like 'RDP*') {
-                Say "  Your own 'password never expires' stays on: you are connected over Remote Desktop and could not sign in again. Change your password, then run this again." 'Red'
-                $myOldPw = $false
-            } elseif (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
+            if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
                 Run "user $($u.Name): password expires, user may change password" { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop }
             }
             if (-not $u.PasswordRequired) {
                 Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
             }
         }
-        if ($myOldPw) {
-            Say "  YOUR OWN password is older than $maxAge days, so it counts as expired now. Windows asks for a new one at the next sign-in, but" 'Red'
-            Say "  over Remote Desktop with NLA that sign-in just FAILS. Set a new one now ($minLen+ characters): net user `"$meName`" *" 'Red'
-        }
+        Say "  Note: other users whose password is older than $maxAge days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords)." 'DarkGray'
     }
 } else {
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
@@ -637,6 +656,20 @@ if (-not $DryRun) {
         Run 'enable Success+Failure auditing again after gpupdate' $auditAll
     }
     Repair-AfterPolicy
+    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
+    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
+    # Its password stays the same; only its age starts again today.
+    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
+        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
+        Run "$n ($($usedAccounts[$n])): the password was older than the new $maxAge-day limit, so its $maxAge days start today and it can still sign in" {
+            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
+            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
+            if (Test-PasswordExpired $n) {
+                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
+                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
+            }
+        }
+    }
     $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
     Say "Log and backups: $backup" 'Cyan'
 }

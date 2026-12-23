@@ -15,7 +15,7 @@ $sys32 = "$env:windir\System32"
 
 # ---------- SAFETY FIRST: this VM can be reached from the internet. Block every inbound port a plant opens.
 Plant 'safety-block-inbound' {
-    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985,8099 -Profile Any | Out-Null
+    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985,8086,8099 -Profile Any | Out-Null
     Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
 }
 $activeIsDomain = @(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'DomainAuthenticated' }).Count -gt 0
@@ -47,6 +47,7 @@ signature="`$CHICAGO`$"
 Revision=1
 [System Access]
 MinimumPasswordAge = 0
+MaximumPasswordAge = -1
 MinimumPasswordLength = 0
 PasswordComplexity = 0
 PasswordHistorySize = 0
@@ -238,6 +239,25 @@ Plant 'dns-weak' {
     Add-DnsServerPrimaryZone -Name 'cp.test' -ZoneFile 'cp.test.dns' -DynamicUpdate NonsecureAndSecure
     Set-DnsServerPrimaryZone -Name 'cp.test' -SecureSecondaries TransferAnyServer
     Set-DnsServerCache -PollutionProtection $false
+}
+
+Plant 'site-old-password' {
+    # The New York Times: a web site that signs visitors in as a normal user, whose password is 90 days old. A new 60-day limit expires it at once.
+    Import-Module WebAdministration
+    Set-Date (Get-Date).AddDays(-90) | Out-Null
+    try { New-LocalUser -Name webuser -Password $pw | Out-Null } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member webuser -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force C:\inetpub\oldpw | Out-Null; Set-Content C:\inetpub\oldpw\index.html '<h1>news</h1>'
+    New-WebAppPool CI_OldPw | Out-Null; New-Website -Name 'CI OldPw' -Port 8086 -PhysicalPath C:\inetpub\oldpw -ApplicationPool CI_OldPw | Out-Null
+    $f = 'system.webServer/security/authentication/anonymousAuthentication'
+    foreach ($v in @('userName', 'webuser'), @('password', 'Plant!Passw0rd#2026')) { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI OldPw' -Filter $f -Name $v[0] -Value $v[1] }
+    Start-Sleep 3
+    if ((Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode -ne 200) { throw 'the site does not work' }
+    if (((Get-Date) - (Get-LocalUser webuser).PasswordLastSet).TotalDays -lt 80) { throw 'the password is not old' }
+}
+Plant 'old-password-user' {   # an ordinary user with an old password: this one must expire
+    Set-Date (Get-Date).AddDays(-90) | Out-Null
+    try { New-LocalUser -Name olduser -Password $pw | Out-Null } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
 }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json

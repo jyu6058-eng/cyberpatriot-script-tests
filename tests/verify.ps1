@@ -148,6 +148,20 @@ $left = @($uAgain | Where-Object { $_ -match '^\[[!?]\].*(akim|mlee|zadmin|carol
 Rec 'Users.ps1' 'Nothing left to do on a second run' ($uAgain.Count -gt 5 -and $left.Count -eq 0) (($left | Select-Object -First 3) -join ' | ')
 if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
+$ur = Read-Report out\users-roles.txt
+Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
+Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
+if (Planted 'site-old-password') {
+    Restart-WebAppPool CI_OldPw; Start-Sleep 3
+    $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
+    Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
+    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
+}
+if (Planted 'old-password-user') {
+    Rec 'Harden.ps1' 'Ordinary 90-day-old password does expire' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/olduser,user").PasswordExpired.Value -eq 1)
+}
+Rec 'Harden.ps1' 'Your own account can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$env:USERNAME,user").PasswordExpired.Value -eq 0)
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
 Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
 $pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -264,7 +278,7 @@ if (Planted 'local-gpo') {
 }
 if (Planted 'already-stricter') { Rec 'Harden.ps1' 'Stricter values are kept' (((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity') -eq 2) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'InactivityTimeoutSecs') -eq 300)) }
 if (Planted 'service-account') {
-    Rec 'Harden.ps1' 'Account of a service keeps "password never expires", and it is said' (($null -eq (U 'svcacct').PasswordExpires) -and (Has $h1 'svcacct runs a service'))
+    Rec 'Harden.ps1' 'Account of a service can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/svcacct,user").PasswordExpired.Value -eq 0)
     Rec 'Harden.ps1' 'Normal account loses "password never expires"' ($null -ne (U 'mlee').PasswordExpires)
 }
 if (Planted 'autologon') { Rec 'Harden.ps1' 'Deleted plain-text password is shown first' (Has $h1 'Plain!Text1') }
