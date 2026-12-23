@@ -78,7 +78,7 @@ $b = Update 'update-again' @{ Apply = $true; SkipWindows = $true }
 Rec 'Second run updates Thunderbird once it is closed' ([version](Ver $tb) -gt [version]'150.0') (Ver $tb)
 Rec 'Second run leaves the up-to-date Firefox alone' ((Has $b 'Firefox ESR .* is up to date') -and (Has $b 'DONE: 1 updated, 0 failed'))
 Rec 'One entry each in the installed programs list' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match '^Mozilla Thunderbird' }).Count -eq 1)
-Rec 'No downloads left behind' (@(Get-Item "$env:SystemRoot\Temp\CP-Update-*" -ErrorAction SilentlyContinue).Count -eq 0)
+Rec 'No downloads left behind' (@(Get-Item "$env:SystemRoot\Temp\CP-Update-*" -ErrorAction SilentlyContinue).Count -eq 0) "$(@(Get-ChildItem "$env:SystemRoot\Temp\CP-Update-*" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')"
 
 # A download that Mozilla did not sign must not run: same function, with Notepad in the installer's place
 $src = Get-Content .\scripts\Update.ps1 -Raw; $fn = [regex]::Match($src, '(?s)function Update-MozillaApp.*?\r?\n\}\r?\n').Value

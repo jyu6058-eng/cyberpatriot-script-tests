@@ -106,7 +106,11 @@ function Update-MozillaApp($a, [string]$new) {
         foreach ($i in 1..24) { $now = Get-MozillaVersion $a.Dir $a.Exe; if ((ConvertTo-Ver $now) -ge $want) { break }; Start-Sleep 5 }
         if ((ConvertTo-Ver $now) -ge $want) { Done-It "$name $($a.Version) -> $now   ($($a.Dir))" } else { throw "it still says version $now (installer exit code $($p.ExitCode))" }
     } catch { Failed-It "$name in $($a.Dir): $($_.Exception.Message)" }
-    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    finally {
+        # Windows sometimes still holds the installer for a few seconds after it ends
+        foreach ($i in 1..15) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $tmp)) { break }; Start-Sleep 2 }
+        if (Test-Path -LiteralPath $tmp) { Say "    the download could not be deleted, you can delete it later: $tmp" 'DarkGray' }
+    }
 }
 
 if (-not $SkipApps) {
