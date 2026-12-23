@@ -48,6 +48,14 @@ for d in ('Windows/System32/config/systemprofile/Desktop', 'Users/Public/Desktop
             if n.startswith('CP-Backup-') and os.path.isdir(os.path.join(sp, n)):
                 shutil.copytree(os.path.join(sp, n), os.path.join(OUT, 'harden-backup', n), dirs_exist_ok=True)
 
+# Cleanup folder: log, UNDO.txt and lists, but not the files it moved (they belong to the image)
+for d in ('Windows/System32/config/systemprofile/Desktop', 'Users/Public/Desktop'):
+    sp = ci(d)
+    if sp:
+        for n in os.listdir(sp):
+            if n.startswith('CP-Cleanup-') and os.path.isdir(os.path.join(sp, n)):
+                shutil.copytree(os.path.join(sp, n), os.path.join(OUT, 'cleanup-backup', n), dirs_exist_ok=True, ignore=shutil.ignore_patterns('files'))
+
 # If nothing ran, keep the System event log for diagnosis.
 if not g:
     ev = ci('Windows/System32/winevt/Logs/System.evtx')

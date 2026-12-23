@@ -39,7 +39,7 @@ $sys32 = "$env:windir\System32"
 
 # ---------- SAFETY FIRST: this VM can be reached from the internet. Block every inbound port a plant opens.
 Plant 'safety-block-inbound' {
-    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985 -Profile Any | Out-Null
+    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985,8086 -Profile Any | Out-Null
     Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
 }
 $activeIsDomain = @(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'DomainAuthenticated' }).Count -gt 0
@@ -67,7 +67,7 @@ Plant 'lgpo-planted' {
 $pw = ConvertTo-SecureString 'Plant!Passw0rd#2026' -AsPlainText -Force
 Plant 'user-hacker-admin'   { New-LocalUser -Name hacker -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member hacker }
 Plant 'user-svc$-hidden'    { New-LocalUser -Name 'svc$' -Password $pw -Description 'hidden' | Out-Null }
-Plant 'user-akim-admin'     { New-LocalUser -Name akim -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member akim; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member akim }
+Plant 'user-akim-admin'     { New-LocalUser -Name akim -Password $pw | Out-Null; Remove-LocalGroupMember -SID 'S-1-5-32-545' -Member akim -ErrorAction SilentlyContinue; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member akim }
 Plant 'user-mlee-notadmin'  { New-LocalUser -Name mlee -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member mlee }
 Plant 'user-carol-disabled' { New-LocalUser -Name carol -Password $pw -Disabled | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member carol }
 Plant 'user-lookalike'      { New-LocalUser -Name 'mr.stevenson' -Password $pw -FullName 'Mr. Stevenson' | Out-Null }   # README lists stanley.stevenson
@@ -87,6 +87,7 @@ signature="`$CHICAGO`$"
 Revision=1
 [System Access]
 MinimumPasswordAge = 0
+MaximumPasswordAge = -1
 MinimumPasswordLength = 0
 PasswordComplexity = 0
 PasswordHistorySize = 0
@@ -442,6 +443,60 @@ Plant 'cleanup-files' {
     New-Item -ItemType Directory -Force C:\Users\Public\Videos | Out-Null
     1..30 | ForEach-Object { Set-Content "C:\Users\Public\Videos\clip$_.mp4" "clip $_" }   # more than 25: Cleanup lists the folder once
 }
+
+# ---------- what the practice images taught us (run of 2026-12-22)
+function New-Exe([string]$path, [string]$body, [string]$class = 'Dummy') {   # a small UNSIGNED program
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    Add-Type -TypeDefinition "using System; public class $class { public static int Main(string[] a) { $body } }" -OutputAssembly $path -OutputType ConsoleApplication
+}
+Plant 'engine-custom' {
+    # System Hardening 9: the scoring engine is a service called "Scoring Engine" in C:\Scoring. Cleanup.ps1 used to offer it as suspicious.
+    New-Exe 'C:\Scoring\nssm.exe' 'return 0;' 'Nssm'
+    Set-Content 'C:\Scoring\points_lose.mp3' 'the engine plays this'
+    sc.exe create 'Scoring Engine' binPath= 'C:\Scoring\nssm.exe' start= demand | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc create exit $LASTEXITCODE" }
+}
+Plant 'cleanup-nsis' {
+    # An uninstaller made with NSIS (CCleaner, Nmap, TeamViewer): it only works without clicking when it gets /S
+    $u = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CPFake3'
+    New-Exe 'C:\Program Files\CP Fake CCleaner\uninst.exe' ('if (Array.IndexOf(a, "/S") < 0) return 1; Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64).DeleteSubKeyTree(@"' + $u + '"); return 0;') 'NullsoftInst'
+    SetReg "HKLM:\$u" 'DisplayName' 'CP Fake CCleaner' 'String'
+    SetReg "HKLM:\$u" 'UninstallString' '"C:\Program Files\CP Fake CCleaner\uninst.exe"' 'String'
+}
+Plant 'cleanup-leftover' {
+    # Town of Salem: a task that runs a hidden script every 10 minutes. Deleting the task leaves the script behind.
+    New-Item -ItemType Directory -Force 'C:\ProgramData\cpsvc' | Out-Null
+    Set-Content 'C:\ProgramData\cpsvc\run.bat' 'rem cp-leftover-marker'
+    Register-ScheduledTask -TaskName 'CPLeftover' -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c "C:\ProgramData\cpsvc\run.bat"') -Trigger (New-ScheduledTaskTrigger -Daily -At 5am) | Out-Null
+}
+Plant 'cleanup-keylogger' {
+    # Beyond Journey's End: a keylogger in System32, started by a shortcut in the Startup folder
+    New-Exe "$sys32\rvlkl.exe" 'return 0;' 'Rvlkl'
+    $l = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk"); $l.TargetPath = "$sys32\rvlkl.exe"; $l.Arguments = '-s'; $l.Save()
+}
+Plant 'cleanup-toolzip' { New-Item -ItemType Directory -Force C:\Users\Public\Downloads | Out-Null; Set-Content 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip' 'not really' }
+Plant 'user-blankpw' {
+    # System Hardening 9: a BLANK password. Once a minimum length is set, Windows refuses to change this account's flags.
+    New-LocalUser -Name blankpw -NoPassword | Out-Null
+    net user blankpw /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" }
+    Set-LocalUser -Name blankpw -PasswordNeverExpires $true
+    if ((Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) { throw 'flag did not stick' }
+}
+Plant 'site-old-password' {
+    # The New York Times: a web site that signs visitors in as a normal user, whose password is 90 days old. A new 60-day limit expires it at once.
+    Import-Module WebAdministration
+    Set-Date (Get-Date).AddDays(-90) | Out-Null
+    try { New-LocalUser -Name webuser -Password $pw | Out-Null } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member webuser -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force C:\inetpub\oldpw | Out-Null; Set-Content C:\inetpub\oldpw\index.html '<h1>news</h1>'
+    New-WebAppPool CI_OldPw | Out-Null; New-Website -Name 'CI OldPw' -Port 8086 -PhysicalPath C:\inetpub\oldpw -ApplicationPool CI_OldPw | Out-Null
+    $f = 'system.webServer/security/authentication/anonymousAuthentication'
+    foreach ($v in @('userName', 'webuser'), @('password', 'Plant!Passw0rd#2026')) { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI OldPw' -Filter $f -Name $v[0] -Value $v[1] }
+    Start-Sleep 3
+    if ((Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode -ne 200) { throw 'the site does not work' }
+    if (((Get-Date) - (Get-LocalUser webuser).PasswordLastSet).TotalDays -lt 80) { throw 'the password is not old' }
+}
+Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json
 $ok = @($planted.Values | Where-Object { $_ }).Count

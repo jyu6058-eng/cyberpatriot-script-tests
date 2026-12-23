@@ -5,7 +5,8 @@ $script = "$PSScriptRoot\..\scripts\Cleanup.ps1"
 $desk = [Environment]::GetFolderPath('Desktop')
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $files = 'C:\Users\Public\nc.exe', 'C:\Users\Public\Music\song.mp3', 'C:\passwords.txt', 'C:\Users\Public\ntds.dit', "$desk\AnyDesk.exe", 'C:\inetpub\wwwroot\phpinfo.php', 'C:\inetpub\wwwroot\shell.aspx',
-         "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat", 'C:\Users\Public\Desktop\Forensics passwords.txt', 'C:\Data\keep.txt', 'C:\Shares\Training\lesson.mp3'
+         "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat", 'C:\Users\Public\Desktop\Forensics passwords.txt', 'C:\Data\keep.txt', 'C:\Shares\Training\lesson.mp3',
+         'C:\ProgramData\cpsvc\run.bat', "$env:windir\System32\rvlkl.exe", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk", 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip', 'C:\Scoring\points_lose.mp3'
 function Save-State([string]$out) {
     Import-Module WebAdministration -ErrorAction SilentlyContinue
     $L = New-Object System.Collections.Generic.List[string]
@@ -42,7 +43,7 @@ function global:Read-Host {
         if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
         else {
             # $items is Pick's own list (PowerShell looks variables up through the callers)
-            $mine = 'CP Fake uTorrent|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $mine = 'CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
             $pick = @()
             for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
             $a = $pick -join ','

@@ -49,8 +49,10 @@ function Section([string]$title) {
     Out-Line "  $title" 'Cyan'
     Out-Line ('=' * 78) 'DarkCyan'
 }
-function Flag([string]$text)  { $script:FlagCount++; Out-Line "[!] $text" 'Red' }
-function Check([string]$text) { Out-Line "[?] $text" 'Yellow' }
+# A finding about one scoring engine file or service is turned into "leave it alone" (a line with ; is a list, so it stays)
+function Test-EngineText([string]$text) { return ($engineRx -and $text -match $engineRx -and $text -notmatch ';') }
+function Flag([string]$text)  { if (Test-EngineText $text) { Info "$text   <- scoring engine: leave it alone"; return }; $script:FlagCount++; Out-Line "[!] $text" 'Red' }
+function Check([string]$text) { if (Test-EngineText $text) { Info "$text   <- scoring engine: leave it alone"; return }; Out-Line "[?] $text" 'Yellow' }
 function Info([string]$text)  { Out-Line "    $text" 'Gray' }
 function Good([string]$text)  { Out-Line "[ok] $text" 'Green' }
 function Out-Table($obj) {
@@ -66,11 +68,28 @@ function Get-RegValue([string]$path, [string]$name) {
 
 # The CyberPatriot scoring client and community engines (aeacus) look like malware to a scanner. Never touch them.
 $mimiRx = '(?i)mimikatz|mimidrv|mimilib|gentilkiwi|benjamin delpy'   # survives renaming: it is in the file's version info
-$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # aeacus, the official client, Magistrate
+$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # aeacus, the official client, Magistrate, and engines in C:\Scoring (System Hardening 9)
 function Is-Engine([string]$p) { return ($p -match $engineRx) }
 # One failing check must not cost the whole report (a broken image can make almost any command throw).
 trap { Out-Line "[?] One check stopped with an error and was skipped: $($_.Exception.Message)" 'Yellow'; continue }
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
+
+# What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
+function Get-WebAnswer([string]$url, [string]$hostName) {
+    try {
+        $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
+        $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
+    } catch {
+        $we = $_.Exception; while ($we -and $we -isnot [Net.WebException]) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]([Net.HttpWebResponse]$we.Response).StatusCode; $we.Response.Close(); return @{ Code = $code; Text = "$code" } }
+        return @{ Code = 0; Text = "no answer ($($_.Exception.GetBaseException().Message))" }
+    }
+}
+function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.0.5:8080:www.example.com
+    foreach ($bd in @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })) {
+        if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
+    }
+}
 
 # ---------------------------------------------------------------- preflight
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -202,6 +221,7 @@ if (-not $isDC) {
         @{n='PwdExpires';e={ if ($_.PasswordExpires) { $_.PasswordExpires.ToString('yyyy-MM-dd') } else { 'NEVER' } }},
         @{n='LastLogon';e={ if ($_.LastLogon) { $_.LastLogon.ToString('yyyy-MM-dd') } else { '' } }},
         Description)
+    $flag = @{}; foreach ($w in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE') { $flag["$($w.SID)"] = $w }
     foreach ($u in $users) {
         $rid = $u.SID.Value.Split('-')[-1]
         if ($u.Name -match $engineUserRx) { Info "User '$($u.Name)': scoring engine account - leave it alone"; continue }
@@ -209,7 +229,8 @@ if (-not $isDC) {
         if ($rid -eq '501' -and $u.Enabled)        { Flag "Guest account (renamed or not: '$($u.Name)') is ENABLED" }
         if ($rid -eq '500' -and $u.Enabled -and $me.User.Value -notlike '*-500') { Check "Built-in Administrator '$($u.Name)' is enabled (disable it unless README says otherwise)" }
         if ($u.Enabled -and -not $u.PasswordRequired) { Flag "User '$($u.Name)' does not require a password" }
-        if ($u.Enabled -and -not $u.PasswordExpires -and $rid -notin '500','501','503','504') { Check "User '$($u.Name)' password never expires" }
+        $w = $flag[$u.SID.Value]   # Get-LocalUser shows no expiry date for a blank password, so ask Windows for the flag itself
+        if ($u.Enabled -and -not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -and $rid -notin '500','501','503','504') { Check "User '$($u.Name)' password never expires" }
         if ($u.Enabled -and -not $u.UserMayChangePassword -and $rid -notin '501','503','504') { Check "User '$($u.Name)' cannot change their password" }
     }
 
@@ -746,6 +767,7 @@ if ($lgpScripts) { foreach ($f in $lgpScripts) { Flag "$($f.FullName)"; if ($f.E
 # ---------------------------------------------------------------- DEFENSIVE COUNTERMEASURES
 Section 'DEFENSIVE COUNTERMEASURES (firewall, Defender, SMB, RDP)'
 $mps = Get-Service MpsSvc
+if (-not $mps) { Flag "The firewall service (MpsSvc) cannot be found: its settings under HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc are missing or damaged, so there is no firewall. Harden.ps1 puts them back (then reboot)" }
 if ($mps -and $mps.Status -ne 'Running') { Flag "The firewall service (MpsSvc) is $($mps.Status) / $($mps.StartType) - the firewall is not filtering anything, whatever the profiles say" }
 # Each of these shares a svchost process with services of the same account; a changed account means error 1079 (King Arthur's Castle).
 foreach ($pair in @(@('MpsSvc', 'LocalService'), @('BFE', 'LocalService'), @('EventLog', 'LocalService'), @('WinDefend', 'LocalSystem'), @('Dnscache', 'NetworkService'), @('wuauserv', 'LocalSystem'))) {
@@ -800,7 +822,7 @@ foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-W
 # On Windows Server, Defender is a feature that can be uninstalled outright (then WinDefend and every Mp* cmdlet are gone).
 $wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
 if ($wdFeat -and -not $wdFeat.Installed) { Flag "The Microsoft Defender FEATURE is uninstalled (state: $($wdFeat.InstallState)). Fix: Install-WindowsFeature Windows-Defender, then reboot (Harden.ps1 does this)" }
-$pref = Get-MpPreference
+$pref = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($n in 'ExclusionPath','ExclusionProcess','ExclusionExtension','ExclusionIpAddress') {
     if ($pref.$n) { Check "Defender $n : $($pref.$n -join '; ')   (remove unless it is the scoring engine, e.g. C:\aeacus on some practice images)" }
 }
@@ -1216,6 +1238,7 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })
     elseif (@($t.Actions | Where-Object { $_.Execute -and [Environment]::ExpandEnvironmentVariables($_.Execute).Trim('"') -match $coreRx }).Count) { Flag "$line   (a task should never start a core Windows process; wininit.exe here means a blue screen)" }
     elseif ($t.TaskName -match '^(?i)Microsoft|OneDrive|Google|Adobe' -and @($t.Actions | Where-Object { $_.Execute -match $shellRx }).Count) { Flag "$line   (vendor-looking name, but it runs a shell)" }
     elseif ($acts -match '(?i)(^|\\|\s)(shutdown(\.exe)?\s+.*[/-][srplf]\b|logoff(\.exe)?\b|tsdiscon|Stop-Computer|Restart-Computer)') { Flag "$line   (shuts down, restarts or logs off the PC: a planted trap - Among the Reindeer had one. Run shutdown /a to cancel a countdown)" }
+    elseif ($acts -match '(?i)\.(bat|cmd|ps1|vbs|vbe|js|hta)(["\s]|$)' -and $acts -notmatch '(?i)[A-Z]:\\Program Files') { Flag "$line   (runs a script outside Program Files: read that script. Town of Salem had one that ran every 10 minutes)" }
     else { Check $line }
 }
 Info 'Tasks inside \Microsoft\ that run a shell or script (Microsoft''s own tasks almost never do - malware hides here):'
@@ -1267,7 +1290,7 @@ Get-NetUDPEndpoint | Where-Object { $_.LocalAddress -in '0.0.0.0','::' } | Sort-
     $proc = Get-Process -Id $_.OwningProcess
     Info ("UDP {0,-6} pid {1,-6} {2}" -f $_.LocalPort, $_.OwningProcess, $proc.ProcessName)
 }
-foreach ($c in Get-NetTCPConnection -State Established | Where-Object { $_.RemoteAddress -notmatch '^(127\.|::1|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fe80)' }) {
+foreach ($c in Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -notmatch '^(127\.|::1|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fe80)' }) {
     Check ("Outbound to {0}:{1} from {2}" -f $c.RemoteAddress, $c.RemotePort, (Get-Process -Id $c.OwningProcess).Path)
 }
 
@@ -1511,6 +1534,13 @@ if (Get-Service W3SVC) {
         $n = $site.Name; $ps = "IIS:\Sites\$n"
         $bind = ($site.Bindings.Collection | ForEach-Object { "$($_.protocol) $($_.bindingInformation)" }) -join '; '
         Info "    Site '$n' -> $($site.PhysicalPath)  [$bind]"
+        if ([string]$site.State -eq 'Stopped') { Flag "Site '$n' is STOPPED. If the README needs it, start it: Start-WebSite '$n'" }
+        elseif ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            foreach ($ad in Get-SiteAddresses $site) {
+                $an = Get-WebAnswer $ad.Url $ad.HostName; $line = "Site '$n' answers $($ad.Url)$(if ($ad.HostName) { " ($($ad.HostName))" }): $($an.Text)"
+                if ($an.Code -ge 200 -and $an.Code -lt 400) { Good $line } elseif ($an.Code -in 401, 403, 404) { Check "$line   (is this what visitors should get?)" } else { Flag "$line   The site is DOWN: a critical service that does not answer costs points" }
+            }
+        }
         if ($bind -match 'http') {
             if (Get-IISVal (Get-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -PSPath $ps)) { Flag "Site '$n': directory browsing is ON" }
             if ([string](Get-IISVal (Get-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -PSPath $ps)) -eq 'Detailed') { Flag "Site '$n': detailed error pages are shown to everyone" }
@@ -1519,6 +1549,10 @@ if (Get-Service W3SVC) {
         if (-not (Get-IISVal (Get-ItemProperty $ps -Name logFile.enabled))) { Flag "Site '$n': logging is off" }
         if ($bind -match 'http') {
             $ah = 'MACHINE/WEBROOT/APPHOST'
+            $anon = 'system.webServer/security/authentication/anonymousAuthentication'; $au = [string](Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter $anon -Name userName))
+            if ($au -and $au -ne 'IUSR' -and (Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter $anon -Name enabled))) {
+                Flag "Site '$n' signs every visitor in as the account '$au' (normal: IUSR). A hole in the site then has that user's rights, and the site stops (401) when that password changes or expires. Fix: IIS Manager > the site > Authentication > Anonymous > Edit > Specific user IUSR with an empty password, then open the site to check it"
+            }
             if ((Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter system.webServer/security/authentication/basicAuthentication -Name enabled)) -and $bind -notmatch 'https') { Flag "Site '$n': Basic authentication over plain HTTP (passwords cross the network readable)" }
             if (Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter system.webServer/webdav/authoring -Name enabled)) { Flag "Site '$n': WebDAV authoring is ON (clients can upload files to the site)" }
             $apol = [string](Get-IISVal (Get-WebConfigurationProperty -PSPath $ps -Filter system.webServer/handlers -Name accessPolicy))

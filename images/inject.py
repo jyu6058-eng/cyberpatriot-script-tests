@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline prep of a mounted Windows volume (run as root on the host).
 
-usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE]
+usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE] [--keep WORDS]
 
 1. Discovery: what the image contains (OS, users, desktops, scoring engine,
    README, installed programs) -> <outdir>/discovery.txt, copies of README and
@@ -14,6 +14,7 @@ usage: inject.py <mountpoint> <outdir> <repo> [--scoring-dat FILE]
 import base64, hashlib, html.parser, os, re, shutil, struct, sys, urllib.parse, urllib.request
 
 MNT, OUT, REPO = sys.argv[1], sys.argv[2], sys.argv[3]
+KEEP = sys.argv[sys.argv.index('--keep') + 1] if '--keep' in sys.argv else ''   # the README's critical services, for Cleanup.ps1 -Keep
 SCORING_DAT = sys.argv[sys.argv.index('--scoring-dat') + 1] if '--scoring-dat' in sys.argv else None
 os.makedirs(OUT, exist_ok=True)
 disc = open(os.path.join(OUT, 'discovery.txt'), 'w', encoding='utf-8')
@@ -342,21 +343,28 @@ if readme_text:
     lines = readme_text.splitlines()
     start = next((i for i, l in enumerate(lines) if re.search(r'(?i)authorized\s+admin', l)), None)
     if start is not None:
-        block, seen_users, n_users = [], False, 0
+        block, seen_users, n_users, dense, last_blank = [], False, 0, False, True
         for l in lines[start:]:
             t = l.strip()
             if re.search(r'(?i)authorized\s+users?\b', t) and not re.search(r'(?i)admin', t):
-                seen_users = True
+                seen_users, last_blank = True, True
                 block.append(l)
                 continue
+            if re.match(r'(?i)(critical\s+services?|competition\s+(guidelines?|scenario|info)|forensics?\s+questions?)\s*:?$', t):
+                break              # the next part of the README
             if seen_users:
                 if not t:
-                    if n_users:
-                        break      # first blank line after the users list ends it
-                    continue
+                    if dense:
+                        break      # names on consecutive lines: the first blank line ends the list
+                    last_blank = True
+                    continue       # a blank line between all names (System Hardening 9): goes on to the next heading
+                dense = dense or not last_blank
+                last_blank = False
                 n_users += 1
             block.append(l)
         userlist = '\n'.join(block).strip()
+if os.environ.get('USER_LIST', '').strip():
+    userlist = os.environ['USER_LIST'].strip()      # typed from the README by hand, as a student does when its format is unusual
 say(f'\nREADME found: {"yes" if readme_text else "no"};  user list block: {len(userlist.splitlines())} lines')
 if userlist:
     say(userlist)
@@ -364,9 +372,12 @@ if userlist:
 # ------------------------------------------------------------------ copy scripts
 dst = os.path.join(MNT, 'cptest')
 os.makedirs(dst, exist_ok=True)
-for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1'):
+for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+if os.environ.get('CONTROL', '') == '1':
+    open(os.path.join(dst, 'control.txt'), 'w').write('no scripts, only a restart')
+open(os.path.join(dst, 'keep.txt'), 'w', encoding='utf-8').write(KEEP)
 with open(os.path.join(dst, 'report-candidates.txt'), 'w', encoding='utf-8-sig') as f:
     f.write('\r\n'.join(winpath(c) for c in cands if re.search(r'(?i)\.(html?|txt|json|xml)$', c)))
 if userlist:
@@ -375,6 +386,7 @@ if readme_text:
     open(os.path.join(dst, 'readme.txt'), 'w', encoding='utf-8-sig').write(readme_text.replace('\n', '\r\n'))
 m = re.search(r'(?im)^\s*([^\s(][^(\n]*?)\s*\(you\)', readme_text or '')
 main_user = m.group(1).strip() if m else (default_user if sw else '')
+main_user = re.sub(r'\s*:.*$', '', main_user)   # "frodo:Pa$$w0rd10 (YOU)"
 say(f'Main user (logged-in account in a real round): {main_user or "unknown"}')
 if main_user:
     open(os.path.join(dst, 'mainuser.txt'), 'w', encoding='utf-8').write(main_user)

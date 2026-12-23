@@ -33,6 +33,7 @@
     -KeepServices   do not disable Remote Registry, SSDP, UPnP, Simple TCP/IP or the DC Print Spooler
     -ExploitProtection  also turn on system DEP (OptOut), CFG, SEHOP and ASLR.
                     Test first: very old README apps can crash with these on.
+    -MinPasswordLength 10   when the README gives an exact number (default 14)
     -Force          run on a Windows 10/11 workstation anyway (not what it is tuned for)
 
   Do the Forensics Questions first. Snapshot the VM first when practicing.
@@ -45,6 +46,7 @@ param(
     [switch]$SkipUserFlags,
     [switch]$KeepServices,
     [switch]$ExploitProtection,
+    [ValidateRange(8, 14)][int]$MinPasswordLength = 14,
     [switch]$Force
 )
 
@@ -60,7 +62,7 @@ if ($productType -eq 1 -and -not $Force) {
     Write-Host 'Use the general Windows version for Windows 10/11, or add -Force to run this one anyway.' -ForegroundColor Red
     exit 1
 }
-$engineRx    = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # scoring engines: never touch
+$engineRx    = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # scoring engines: never touch
 $meSid       = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $meName      = $env:USERNAME
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
@@ -164,6 +166,58 @@ function Run([string]$what, [scriptblock]$action) {
     try { & $action; Say "  $what" 'Green' } catch { Say "  FAILED: $what - $($_.Exception.Message)" 'Red' }
 }
 
+# What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
+function Get-WebAnswer([string]$url, [string]$hostName) {
+    try {
+        $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
+        $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
+    } catch {
+        $we = $_.Exception; while ($we -and $we -isnot [Net.WebException]) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]([Net.HttpWebResponse]$we.Response).StatusCode; $we.Response.Close(); return @{ Code = $code; Text = "$code" } }
+        return @{ Code = 0; Text = "no answer ($($_.Exception.GetBaseException().Message))" }
+    }
+}
+function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.0.5:8080:www.example.com
+    foreach ($bd in @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })) {
+        if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
+    }
+}
+# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
+function Get-IisAccounts {
+    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
+    $where = 'IIS'
+    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
+        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
+        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+    }
+    return $found
+}
+# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services and IIS use
+function Get-UsedAccounts {
+    $used = @{}
+    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
+    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
+    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
+    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
+    return $used
+}
+function Test-PasswordExpired([string]$n) {   # $null = no such account
+    try {
+        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
+        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
+        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
+    } catch { return $null }
+}
+function Get-AllWebAnswers {
+    $all = [ordered]@{}
+    if ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -ne 'Running') { return $all }
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    foreach ($site in Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue) { foreach ($ad in Get-SiteAddresses $site) { $all["$($site.Name) $($ad.Url) $($ad.HostName)".Trim()] = Get-WebAnswer $ad.Url $ad.HostName } }
+    return $all
+}
+
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
 Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   OS: $($osInfo.Caption) build $($osInfo.BuildNumber)   User: $meName"
 if ($productType -ne 1 -and [int]$osInfo.BuildNumber -ne 20348) { Say '  Tuned for Server 2022 (build 20348); nearly every step also applies to Server 2016/2019/2025.' 'Yellow' }
@@ -192,6 +246,10 @@ if (-not $DryRun) {
     Say '  To undo a registry key:  reg import "<backup>\<name>.reg"' 'DarkGray'
 } else { Say '  (skipped in dry run)' 'Yellow' }
 
+$webBefore = Get-AllWebAnswers   # compared again at the end: hardening must not take a web site down
+$usedAccounts = Get-UsedAccounts
+$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
+
 # ------------------------------------------------------------------ 0b. missing core tools
 # A "broken" image can delete Windows tools (My Little Pony deleted cmd.exe). sfc restores one file from Windows' own store.
 $missingTools = @('System32\cmd.exe', 'System32\conhost.exe', 'regedit.exe', 'System32\taskmgr.exe', 'System32\mmc.exe', 'System32\sc.exe', 'System32\net.exe', 'System32\reg.exe', 'System32\secedit.exe', 'System32\auditpol.exe', 'System32\gpupdate.exe', 'System32\services.msc', 'System32\eventvwr.msc', 'System32\taskschd.msc' |
@@ -207,13 +265,38 @@ if ($missingTools.Count) {
 }
 
 # ------------------------------------------------------------------ 1. account policy + user rights
+# Windows refuses to change the flags of an account with a BLANK password once a minimum password length is set (System
+# Hardening 9: 20 of 25 users failed). So local users are done first, and tried again near the end.
+function Set-LocalUserFlags([switch]$Last) {
+    # The flags come from Win32_UserAccount: Get-LocalUser shows no expiry DATE for a blank password, even when the flag is right
+    $flag = @{}; foreach ($w in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE' -ErrorAction SilentlyContinue) { $flag["$($w.SID)"] = $w }
+    foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
+        if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
+        $w = $flag[$u.SID.Value]
+        if (-not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -or -not $u.UserMayChangePassword) {
+            $what = "user $($u.Name): password expires, user may change password"
+            if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
+            else {
+                try { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
+                catch { if ($Last) { Say "  FAILED: $what - $("$($_.Exception.Message)".Trim())" 'Red'; $script:blankPw += $u.Name } }
+            }
+        }
+        if ($Last -and -not $u.PasswordRequired) {
+            $n = $u.Name
+            Run "user ${n}: password required" { net user "$n" /passwordreq:yes 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { $script:blankPw += $n; throw "net user exit $LASTEXITCODE" } }
+        }
+    }
+}
+$script:blankPw = @()
+if (-not $isDC -and -not $SkipUserFlags -and -not $DryRun) { Step 'Local users: password expires'; Set-LocalUserFlags }
+
 Step 'Account policy (password + lockout) and dangerous user rights'
 if ($isDC) {
     # The domain's password/lockout/Kerberos policy comes from the Default Domain Policy GPO: its GptTmpl.inf in SYSVOL.
     # Edit that file, then raise the GPO version in BOTH GPT.INI and the AD object, or the change is never applied.
     $ddp = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
     $want = [ordered]@{
-        'System Access'   = [ordered]@{ MinimumPasswordAge = 1; MaximumPasswordAge = 60; MinimumPasswordLength = 14; PasswordComplexity = 1; PasswordHistorySize = 24; ClearTextPassword = 0; LockoutBadCount = 10; ResetLockoutCount = 30; LockoutDuration = 30 }
+        'System Access'   = [ordered]@{ MinimumPasswordAge = 1; MaximumPasswordAge = 60; MinimumPasswordLength = $MinPasswordLength; PasswordComplexity = 1; PasswordHistorySize = 24; ClearTextPassword = 0; LockoutBadCount = 10; ResetLockoutCount = 30; LockoutDuration = 30 }
         'Kerberos Policy' = [ordered]@{ MaxTicketAge = 10; MaxRenewAge = 7; MaxServiceAge = 600; MaxClockSkew = 5; TicketValidateClient = 1 }
     }
     try {
@@ -278,7 +361,7 @@ Revision=1
 [System Access]
 MinimumPasswordAge = 1
 MaximumPasswordAge = 60
-MinimumPasswordLength = 14
+MinimumPasswordLength = $MinPasswordLength
 PasswordComplexity = 1
 PasswordHistorySize = 24
 ClearTextPassword = 0
@@ -309,7 +392,7 @@ SeDenyRemoteInteractiveLogonRight = *S-1-5-32-546
 SeDenyBatchLogonRight = *S-1-5-32-546
 SeDenyServiceLogonRight = *S-1-5-32-546
 "@
-    Say '  Password: min age 1, max age 60, length 14, history 24, complexity on, reversible off'
+    Say "  Password: min age 1, max age 60, length $MinPasswordLength, history 24, complexity on, reversible off   (README gives another length? -MinPasswordLength)"
     Say '  Lockout:  10 attempts, 30 min duration, 30 min reset   (below 5 has been scored as a PENALTY)'
     Say '  Rights:   Act as OS / Credential Manager / Create token / Delegation = nobody; Debug, Take ownership, Load driver = Administrators; Guests denied logon'
     if (-not $DryRun) {
@@ -536,6 +619,36 @@ foreach ($b in $accTools) {
 
 # ------------------------------------------------------------------ 5. firewall
 Step 'Windows Firewall (turn on; no ports are blocked)'
+# Planted trick (The New York Times): every setting of the firewall service overwritten with nonsense, so Windows says
+# "the specified service does not exist". Put all of them back as a clean Server 2022 has them, then reboot.
+function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
+$mpsStock = [ordered]@{
+    'ImagePath' = @('ExpandString', '%SystemRoot%\system32\svchost.exe -k LocalServiceNoNetworkFirewall -p'); 'Type' = @('DWord', 32); 'Start' = @('DWord', 2); 'ErrorControl' = @('DWord', 1)
+    'ObjectName' = @('String', 'NT Authority\LocalService'); 'ServiceSidType' = @('DWord', 3); 'SvcHostSplitDisable' = @('DWord', 1); 'Group' = @('String', 'NetworkProvider')
+    'SvcMemHardLimitInMB' = @('DWord', 27); 'SvcMemMidLimitInMB' = @('DWord', 20); 'SvcMemSoftLimitInMB' = @('DWord', 12)
+    'DependOnService' = @('MultiString', [string[]]('mpsdrv', 'bfe', 'nsi'))
+    'RequiredPrivileges' = @('MultiString', [string[]]('SeAssignPrimaryTokenPrivilege', 'SeAuditPrivilege', 'SeChangeNotifyPrivilege', 'SeCreateGlobalPrivilege', 'SeImpersonatePrivilege', 'SeIncreaseQuotaPrivilege'))
+    'FailureActions' = @('Binary', [byte[]](0x80,0x51,1,0,0,0,0,0,0,0,0,0,3,0,0,0,0x14,0,0,0,2,0,0,0,0x60,0xEA,0,0,2,0,0,0,0x60,0xEA,0,0,2,0,0,0,0x60,0xEA,0,0))
+    'DisplayName' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23090'); 'Description' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23091')
+}
+$mpsRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
+if ([int]$osInfo.BuildNumber -eq 20348 -and (Test-Path -LiteralPath $mpsRoot)) {
+    $bad = @()
+    if ("$(Get-Raw $mpsRoot 'ImagePath')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\svchost\.exe -k LocalServiceNoNetworkFirewall( -p)?\s*$') { $bad += 'ImagePath' }
+    if ((Get-Raw $mpsRoot 'Type') -ne 32) { $bad += 'Type' }
+    if ((Get-Raw $mpsRoot 'ErrorControl') -ne 1) { $bad += 'ErrorControl' }
+    if (@(Get-Raw $mpsRoot 'RequiredPrivileges') -notcontains 'SeImpersonatePrivilege') { $bad += 'RequiredPrivileges' }
+    if ("$(Get-Raw "$mpsRoot\Parameters" 'ServiceDll')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\mpssvc\.dll$') { $bad += 'ServiceDll' }
+    if ($bad.Count) {
+        Run "firewall service MpsSvc was damaged ($($bad -join ', ')): all its settings put back as in a clean Server 2022 - REBOOT, then run Harden.ps1 again" {
+            if (-not (Test-Path "$backup\mpssvc-before.reg")) { reg.exe export 'HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc' "$backup\mpssvc-before.reg" /y 2>&1 | Out-Null }
+            foreach ($v in $mpsStock.Keys) { New-ItemProperty -LiteralPath $mpsRoot -Name $v -PropertyType $mpsStock[$v][0] -Value $mpsStock[$v][1] -Force -ErrorAction Stop | Out-Null }
+            if (-not (Test-Path "$mpsRoot\Parameters")) { New-Item "$mpsRoot\Parameters" -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -LiteralPath "$mpsRoot\Parameters" -Name ServiceDll -PropertyType ExpandString -Value '%SystemRoot%\system32\mpssvc.dll' -Force -ErrorAction Stop | Out-Null
+            if ((Get-Raw $mpsRoot 'Type') -ne 32 -or "$(Get-Raw $mpsRoot 'ImagePath')" -notmatch 'LocalServiceNoNetworkFirewall') { throw 'the values did not change' }
+        }
+    }
+}
 # Planted trick (Beyond Journey's End): MpsSvc made to depend on a service that never starts (Sense), so the
 # firewall cannot start. Windows' own dependencies are mpsdrv, bfe and (Server 2022) nsi. sc.exe config is
 # denied for this protected service even to admins, so fix the registry value; the change applies after a reboot.
@@ -564,7 +677,11 @@ foreach ($fs in 'BFE','MpsSvc') {
         Run "$fs -> Automatic and started (the firewall needs it; was $($svc.StartType)/$($svc.Status))" { Set-Service $fs -StartupType Automatic -ErrorAction Stop; Start-Service $fs -ErrorAction Stop }
     }
 }
-Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 }
+Run 'enable Domain/Private/Public profiles' {
+    Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
+    $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { "$($_.Enabled)" -ne 'True' })
+    if ($off.Count) { throw "still off: $($off.Name -join ', ')" }
+}
 foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
     $k = Get-Item -LiteralPath "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" -ErrorAction SilentlyContinue
     if ($k -and $null -ne $k.GetValue('EnableFirewall', $null)) { Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'EnableFirewall' 1 }
@@ -632,7 +749,7 @@ if ($defReady) {
         Add-MpPreference -AttackSurfaceReductionRules_Ids @($asr.Keys) -AttackSurfaceReductionRules_Actions @($asr.Keys | ForEach-Object { 'Enabled' }) -ErrorAction Stop
     }
 }
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 # An extension exclusion for a program or script type makes Defender ignore every such file (KaliPatriot's
 # Windows 10 image excluded .exe). No scoring engine needs one, so these go; path exclusions stay for you to judge.
 foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('.') -match '^(?i)(exe|dll|ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|scr|com|msi|sys|cpl|lnk|jar)$' }) {
@@ -641,7 +758,7 @@ foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('
 }
 # An exclusion for ONE program that is not signed is how malware whitelists itself (Beyond Journey's End: rvlkl.exe in
 # System32, excluded as a path and as a process). Folder exclusions stay: a scoring engine may need one.
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($kind in 'ExclusionPath', 'ExclusionProcess') {
     foreach ($x in @($ex.$kind) | Where-Object { $_ -and $_ -match '(?i)\.(exe|dll|ps1|bat|cmd|vbs|js|scr|sys|com|hta)$' -and $_ -notmatch $engineRx }) {
         $xe = [Environment]::ExpandEnvironmentVariables($x)
@@ -655,7 +772,7 @@ foreach ($x in @($ex.ExclusionPath) | Where-Object { $_ -match '^[A-Za-z]:\\?$' 
     $x2 = $x
     Run "remove Defender exclusion of the whole $x2 drive (Defender would scan nothing there)" { Remove-MpPreference -ExclusionPath $x2 -ErrorAction Stop }
 }
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Other Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
     Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"  (or -ExclusionProcess / -ExclusionExtension)' 'Yellow'
@@ -793,6 +910,32 @@ if ($ExploitProtection) {
 
 # ------------------------------------------------------------------ 12c. services that must run
 Step 'Services that must not be off'
+# Planted trick (The New York Times): the Event Log's registry key closed to everyone but SYSTEM, so the service stops with "Access is denied"
+$evKey = 'SYSTEM\CurrentControlSet\Services\EventLog'
+$evStock = @{ $evKey = 'D:PAI(A;;KR;;;AU)(A;CIIO;GR;;;AU)(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;;KA;;;BA)(A;CIIO;GA;;;BA)(A;CIIO;GR;;;SO)(A;;KR;;;SO)'
+              "$evKey\Security" = 'D:PAI(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;CIIO;GA;;;BA)(A;;KA;;;BA)(A;;KR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)(A;CIIO;GR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)' }
+function Get-KeySddl([string]$sub) {
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
+          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
+}
+# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
+function Invoke-AsSystem([string]$code) {
+    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
+    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
+    try {
+        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
+    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
+}
+$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
+if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) {
+    Run 'the Event Log registry key was closed to the Event Log service: permissions put back as in a clean Server 2022' {
+        Invoke-AsSystem (@($evKey, "$evKey\Security" | ForEach-Object { "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$_', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetSecurityDescriptorSddlForm('$($evStock[$_])', 'Access'); `$k.SetAccessControl(`$a); `$k.Close()" }) -join "`r`n")
+        if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) { throw 'the permissions did not change. In regedit: right-click the key > Permissions > Advanced > take ownership (tick "Replace owner on subcontainers"), then give Authenticated Users Read' }
+    }
+}
 $must = [ordered]@{ 'EventLog'='Automatic'; 'MpsSvc'='Automatic'; 'BFE'='Automatic'; 'LanmanWorkstation'='Automatic' }
 if ($isDC) {
     foreach ($n in 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','W32Time','DFSR','DNS') { if (Get-Service $n -ErrorAction SilentlyContinue) { $must[$n] = 'Automatic' } }
@@ -895,14 +1038,8 @@ if (-not $isDC) {
         else { Say "  Built-in Administrator '$($admin.Name)' is enabled. Disable it yourself if the README allows: Disable-LocalUser -Name '$($admin.Name)'" 'Yellow' }
     }
     if (-not $SkipUserFlags) {
-        foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
-            if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
-                Run "user $($u.Name): password expires, user may change password" { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop }
-            }
-            if (-not $u.PasswordRequired) {
-                Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
-            }
-        }
+        Set-LocalUserFlags -Last
+        if ($script:blankPw.Count) { Say "  These users probably have a BLANK password: $(($script:blankPw | Sort-Object -Unique) -join ', '). Give them strong ones (Users.ps1 -Apply -ResetPasswords), then run Harden.ps1 again." 'Yellow' }
         Say '  Note: if your own password is now past the 60-day max age, Windows will ask you to change it at next sign-in.' 'DarkGray'
     }
 } else {
@@ -1135,13 +1272,52 @@ if (-not $DryRun) {
         # Check the domain password policy really took effect. If not, say why (gpresult lists filtered-out GPOs with the reason).
         secedit /export /cfg "$backup\secpol-after.inf" /areas SECURITYPOLICY /quiet | Out-Null
         $minLen = (Select-String -Path "$backup\secpol-after.inf" -Pattern '^\s*MinimumPasswordLength\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1).Matches.Groups[1].Value
-        if ($minLen -and [int]$minLen -lt 14) {
-            Say "  WARNING: the domain still has minimum password length $minLen after gpupdate, so the Default Domain Policy is not being applied." 'Red'
+        if ($minLen -and [int]$minLen -ne $MinPasswordLength) {
+            Say "  WARNING: the domain still has minimum password length $minLen after gpupdate (wanted $MinPasswordLength), so the Default Domain Policy is not being applied." 'Red'
+            # The GPO file is right but Windows could not apply it. Write the same values straight into the domain, so they count now.
+            Run 'set the same password and lockout policy directly on the domain' {
+                Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain -ErrorAction Stop) -MinPasswordLength $MinPasswordLength -MinPasswordAge '1.00:00:00' -MaxPasswordAge '60.00:00:00' -PasswordHistoryCount 24 -ComplexityEnabled $true -ReversibleEncryptionEnabled $false -LockoutThreshold 10 -LockoutDuration '00:30:00' -LockoutObservationWindow '00:30:00' -ErrorAction Stop
+                $now = Get-ADDefaultDomainPasswordPolicy -ErrorAction Stop
+                if ($now.MinPasswordLength -ne $MinPasswordLength -or $now.LockoutThreshold -ne 10) { throw "the domain still says minimum length $($now.MinPasswordLength), lockout $($now.LockoutThreshold)" }
+            }
+            # The usual reason: the DC cannot find its own domain because its network adapter uses another DNS server
+            $dnsNow = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Select-Object -Unique)
+            $ownIps = @('127.0.0.1') + @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+            if (-not @($dnsNow | Where-Object { $ownIps -contains $_ }).Count) {
+                Say "  Likely cause: this DC's network adapter asks $(if ($dnsNow.Count) { $dnsNow -join ', ' } else { 'no DNS server' }), not itself. Put 127.0.0.1 first in the adapter's IPv4 DNS settings (ncpa.cpl), then gpupdate /force." 'Yellow'
+            }
             $gpr = @(gpresult /scope:computer /r 2>$null)
             $i = [array]::FindIndex([string[]]$gpr, [Predicate[string]]{ param($x) $x -match 'were not applied because they were filtered out' })
             if ($i -ge 0) { $gpr[$i..([Math]::Min($i + 14, $gpr.Count - 1))] | Where-Object { $_.Trim() } | ForEach-Object { Say "    $($_.Trim())" 'Yellow' } }
             Say '  Look in gpmc.msc at Default Domain Policy: Scope (links, security filtering, WMI filter) and Details (GPO status). Event Viewer > Application, source SceCli, shows security policy errors.' 'Yellow'
         }
+    }
+    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
+    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
+    # Its password stays the same; only its age starts again today.
+    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
+        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
+        Run "$n ($($usedAccounts[$n])): the password was older than the new 60-day limit, so its 60 days start today and it can still sign in" {
+            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
+            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
+            if (Test-PasswordExpired $n) {
+                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
+                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
+            }
+        }
+    }
+    if ($webBefore.Count) {
+        # A running worker process keeps its old sign-in, so start fresh ones: this is what happens after a restart
+        foreach ($ap in Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | Where-Object { [string]$_.State -eq 'Started' }) { try { Restart-WebAppPool $ap.Name -ErrorAction Stop } catch { } }
+        Start-Sleep -Seconds 3
+        $webAfter = Get-AllWebAnswers
+        foreach ($w in $webBefore.Keys) {
+            $b4 = $webBefore[$w]; $now = $webAfter[$w]
+            if (-not $now) { continue }
+            if ($b4.Code -ge 200 -and $b4.Code -lt 400 -and ($now.Code -eq 0 -or $now.Code -ge 400)) { Say "  WARNING: the web site $w worked before Harden ($($b4.Text)) and now answers: $($now.Text). $(if ($now.Code -eq 401) { ' 401 = the account the site uses for visitors cannot sign in: Audit.ps1 shows which one.' } else { ' If the README needs it, undo the IIS step first.' })" 'Red' }
+            else { Say "  web site ${w}: $($b4.Text) before, $($now.Text) now" 'DarkGray' }
+        }
+        Say '  Check the web sites once more AFTER the reboot (Audit.ps1 shows what each one answers).' 'Yellow'
     }
     Say "Log and backups: $backup" 'Cyan'
 }

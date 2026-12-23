@@ -83,6 +83,16 @@ function Restore-StaticIP {
         return
     }
     Log "network: image had no static IPv4 address; keeping DHCP on $($cur.Name)"
+    # DHCP address but hand-set DNS servers (a domain controller that points at itself): copy those too, or gpupdate cannot find the domain
+    $set = @(([string](Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($cur.InterfaceGuid)" -ErrorAction SilentlyContinue).NameServer) -split '[, ]+' | Where-Object { $_ })
+    if ($set.Count) { Log "network: DNS already set to $($set -join ',')"; return }
+    $dns = @()
+    foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' -ErrorAction SilentlyContinue) {
+        $d = @(([string]$k.GetValue('NameServer')) -split '[, ]+' | Where-Object { $_ }); if ($d.Count -and -not $dns.Count) { $dns = $d }
+    }
+    $from = 'copied from the image'
+    if (-not $dns.Count -and $os.ProductType -eq 2) { $dns = @('127.0.0.1'); $from = 'domain controller default' }
+    if ($dns.Count) { try { Set-DnsClientServerAddress -InterfaceIndex $cur.ifIndex -ServerAddresses $dns -ErrorAction Stop; Log "network: DNS set to $($dns -join ',') ($from)" } catch { Log "network: could not set DNS ($($_.Exception.Message))" } }
 }
 
 function Save-ScmErrors([string]$tag) {
@@ -106,6 +116,7 @@ function Wait-Ready {
         } until ($ok -or ((Get-Date) - $t0).TotalMinutes -gt 15)
         Log "Active Directory ready: $ok after $([int]((Get-Date) - $t0).TotalSeconds)s"
     }
+    foreach ($es in Get-Service CSSClient, 'Scoring Engine' -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) { try { Start-Service $es.Name -ErrorAction Stop; Log "the scoring service $($es.Name) was stopped: started it" } catch { Log "the scoring service $($es.Name) does not start: $($_.Exception.Message)" } }
     Log 'waiting 4 min so the scoring engine finishes a pass after boot'
     Start-Sleep 240      # let the scoring engine finish a pass after boot
 }
@@ -113,6 +124,7 @@ function Wait-Ready {
 function Get-ScoreCandidates {
     $c = New-Object System.Collections.Generic.List[string]
     if (Test-Path "$base\report-candidates.txt") { Get-Content "$base\report-candidates.txt" | Where-Object { $_ } | ForEach-Object { $c.Add($_) } }
+    if (Test-Path 'C:\Scoring') { Get-ChildItem 'C:\Scoring' -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(html?|json)$' } | ForEach-Object { if (-not $c.Contains($_.FullName)) { $c.Add($_.FullName) } } }   # System Hardening 9
     $roots = @('C:\aeacus', 'C:\CyberPatriot', 'C:\Users\Public\Desktop') + @(Get-ChildItem 'C:\Users\*\Desktop' -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
     foreach ($r in $roots) {
         Get-ChildItem -LiteralPath $r -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue |
@@ -138,11 +150,55 @@ function Snap([string]$tag) {
         }
     }
     Log "score snapshot '$tag': $i file(s)"
+    foreach ($es in Get-Service CSSClient, 'Scoring Engine', magistrate -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) {
+        try { Start-Service $es.Name -ErrorAction Stop; Log "  the scoring service $($es.Name) was stopped: started it" } catch { Log "  the scoring service $($es.Name) is stopped and does not start: $($_.Exception.Message)" }
+    }
     Get-Process | Where-Object { $_.Name -match '(?i)phocus|aeacus|scor|ccs|minos' } | ForEach-Object { Log "  engine process: $($_.Name) pid $($_.Id)" }
 }
 
-function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes) {
-    $code = "& ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
+# What the critical services really answer, with the reason when they do not (IIS logs have the exact error code)
+function Probe([string]$tag) {
+    $L = New-Object System.Collections.Generic.List[string]
+    $j = Start-Job -ScriptBlock {
+        foreach ($u in 'http://localhost:80/', 'http://127.0.0.1:80/', 'http://[::1]:80/') {
+            $t0 = Get-Date
+            try { $r = [Net.HttpWebRequest]::Create($u); $r.Timeout = 20000; $r.Proxy = $null; $r.AllowAutoRedirect = $false; $a = $r.GetResponse(); "$u -> $([int]$a.StatusCode) $($a.ContentLength) bytes in $([int]((Get-Date) - $t0).TotalMilliseconds) ms"; $a.Close() }
+            catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $w = $_.Exception.InnerException; "$u -> FAILED $(if ($w -and $w.Response) { [int]$w.Response.StatusCode }) $($e.Message) in $([int]((Get-Date) - $t0).TotalMilliseconds) ms" }
+        }
+        try { $x = Invoke-WebRequest -Uri 'http://localhost:80/' -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop; "Invoke-WebRequest -> $($x.StatusCode)" } catch { "Invoke-WebRequest -> $($_.Exception.Message)" }
+        Import-Module WebAdministration -ErrorAction SilentlyContinue
+        Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue | ForEach-Object { "site $($_.Name) [$($_.State)] pool=$($_.applicationPool) path=$($_.physicalPath)" }
+        Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { "pool $($_.Name) [$($_.State)]" }
+        # A fresh worker process, as after a restart: does the site still answer?
+        if (Get-Command Restart-WebAppPool -ErrorAction SilentlyContinue) {
+            Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { try { Restart-WebAppPool $_.Name -ErrorAction Stop } catch { "recycle $($_.Exception.Message)" } }; Start-Sleep 4
+            try { $x = Invoke-WebRequest -Uri 'http://localhost:80/' -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop; "Invoke-WebRequest after recycling -> $($x.StatusCode)" } catch { "Invoke-WebRequest after recycling -> $($_.Exception.Message)" }
+            Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { "pool $($_.Name) [$($_.State)] after recycling, identity $($_.processModel.identityType) $($_.processModel.userName)" }
+        }
+        Get-Process w3wp -ErrorAction SilentlyContinue | ForEach-Object { "w3wp pid $($_.Id) started $($_.StartTime)" }
+        Get-ChildItem C:\inetpub\wwwroot -Force -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object { "wwwroot $($_.Name) $($_.Length) $($_.LastWriteTime)" }
+    }
+    if (Wait-Job $j -Timeout 180) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
+    Remove-Job $j -Force -ErrorAction SilentlyContinue
+    foreach ($g in 'C:\inetpub\logs\LogFiles\W3SVC*\*.log', "$env:windir\System32\LogFiles\HTTPERR\*.log") {
+        $f = Get-ChildItem $g -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($f) { $L.Add("-- $($f.FullName)"); try { $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $all = $sr.ReadToEnd() -split "`r?`n" | Where-Object { $_ }; $sr.Close(); $all | Select-Object -Last 8 | ForEach-Object { $L.Add("   $_") } } catch { $L.Add("   $($_.Exception.Message)") } }
+    }
+    foreach ($n in 'MpsSvc', 'EventLog') {
+        $L.Add("-- service $n"); foreach ($c in "queryex $n", "qc $n", "sdshow $n", "start $n") { $L.Add("sc $c"); & sc.exe ($c -split ' ') 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") } }
+        & reg.exe query "HKLM\SYSTEM\CurrentControlSet\Services\$n" /s 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") }
+    }
+    $L.Add('-- event log permissions')
+    foreach ($q in 'winevt', 'winevt\Logs', 'winevt\Logs\System.evtx', 'winevt\Logs\Application.evtx', 'winevt\Logs\Security.evtx', 'LogFiles', 'LogFiles\WMI', 'LogFiles\WMI\RtBackup', 'wevtsvc.dll') { & icacls.exe "$env:windir\System32\$q" 2>&1 | Where-Object { "$_".Trim() -and "$_" -notmatch 'Successfully processed' } | ForEach-Object { $L.Add("   $_") } }
+    function List-Acl([string]$k, [int]$depth) { $a = Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue; $L.Add("   ACL $k $(if ($a) { $a.Sddl } else { 'not readable' })"); if ($depth -gt 0) { Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue | ForEach-Object { List-Acl "$k\$($_.PSChildName)" ($depth - 1) } } }
+    List-Acl 'Services\MpsSvc' 2; List-Acl 'Services\SharedAccess' 4; List-Acl 'Services\BFE' 1; List-Acl 'Services\mpsdrv' 1
+    foreach ($q in 'Services\EventLog', 'Services\EventLog\System', 'Services\EventLog\Parameters', 'Control\WMI\Autologger\EventLog-System', 'Control\WMI\Autologger\EventLog-Application') { $L.Add("   $q $((Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Sddl)  Start=$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Start)") }
+    $L | Set-Content "$out\probe-$tag.txt" -Encoding UTF8
+    $L | Where-Object { $_ -match '^http|^Invoke' } | ForEach-Object { Log "  [$tag] $_" }
+}
+
+function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '') {
+    $code = "$prelude & ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
     $enc  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     $t0 = Get-Date
     Log "running $script $scriptArgs (limit $minutes min)"
@@ -183,18 +239,38 @@ function Save-Services([string]$tag) {
         Format-Table -AutoSize | Out-String -Width 200 | Set-Content "$out\services-$tag.txt"
 }
 
+# A simple stand-in for a student: picks every [!] item in Cleanup's lists and nothing marked [?], and confirms.
+$flaggedOnly = 'function global:Read-Host { param([string]$Prompt) $a = if ($Prompt -match "which\? Numbers") { "flagged" } elseif ($Prompt -match "\[y/N\]") { "y" } else { "" }; Write-Host "$Prompt -> $a"; $a };'
+# Users.ps1 asks before each change; this says yes to everything it proposes from the README list
+$yesToAll    = 'function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> y"; "y" };'
+function Get-KeepArg {
+    $words = if (Test-Path "$base\keep.txt") { @((Get-Content "$base\keep.txt" -Raw) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() }
+    $words = @($words) + 'CPTestRunner' + 'C:\cptest\'   # this test's own service and folder
+    return '-Keep ' + (($words | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',')
+}
+
 $steps = @(
-    @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot' } }
+    @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot'; Probe 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
     @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
-    @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden' } }
+    @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
     @{ n = 'reboot';        a = { Log 'rebooting (Harden asks for a reboot)'; $script:rebooting = $true } }
-    @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot' } }
+    @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot'; Probe 'after-reboot' } }
     @{ n = 'audit-after';   a = { Run-Script 'audit-after' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-after' } }
+    @{ n = 'cleanup';       a = { Run-Script 'cleanup' 'Cleanup.ps1' "-Apply -ScanMinutes 12 $(Get-KeepArg)" 50 $flaggedOnly } }
+    @{ n = 'snap-cleanup';  a = { Start-Sleep 300; Save-Services 'after-cleanup'; Snap 'after-cleanup' } }
+    # A second Harden, because a planted task that ran until Cleanup may have switched settings back
+    @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "-SkipFeatures$(if ((Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue) -match '(?i)minimum password length to exactly (\d+)') { " -MinPasswordLength $($Matches[1])" })" 30 } }
+    @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
+    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
+    @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
+
+# Control run: the same image, restarted without running any script, to tell our effects from the image's own
+if (Test-Path "$base\control.txt") { $steps = @($steps | Where-Object { $_.n -in 'snap-boot', 'reboot', 'snap-reboot', 'finish' }) }
 
 # state: "<next step index> <attempts at that step>"
 $idx = 0; $tries = 0
