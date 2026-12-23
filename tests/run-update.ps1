@@ -7,8 +7,8 @@ function Rec([string]$what, [bool]$ok, [string]$note = '') { if (-not $ok) { $sc
 function Has($text, [string]$rx) { return [bool]@($text | Where-Object { $_ -match $rx }).Count }
 function Ver([string]$dir) { return (Get-Content (Join-Path $dir 'application.ini') | Where-Object { $_ -match '^Version=' } | Select-Object -First 1) -replace '^Version=' }
 function Update([string]$name, [hashtable]$a, [string]$answer = 'y') {
-    $script:asked = $answer
-    function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> $script:asked"; $script:asked }
+    $global:cpAnswer = $answer      # global: a $script: variable would be looked up in Update.ps1
+    function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> $global:cpAnswer"; $global:cpAnswer }
     & .\scripts\Update.ps1 @a 6>&1 2>&1 | Tee-Object -FilePath "out\$name.txt" | Out-Host
     Remove-Item function:global:Read-Host -ErrorAction SilentlyContinue
     return @(Get-Content "out\$name.txt")
@@ -38,12 +38,17 @@ Rec 'Preview finds the old 32-bit German Firefox' (Has $p '\[!\] Firefox 118\.0 
 Rec 'Preview finds the old Thunderbird' (Has $p '\[!\] Thunderbird 102\.0\.1 is old')
 Rec 'Preview changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $de) -eq '118.0' -and (Ver $tb) -eq '102.0.1' -and (Has $p '^PREVIEW ONLY'))
 Rec 'Preview names programs to update by hand' (Has $p '\[\?\] .*(Chrome|Git|7-Zip)')
+# GitHub's VM has Windows Update switched off, like a planted image: the preview must say so and leave it
+$off = "$((Get-Service wuauserv).StartType)" -eq 'Disabled'
+Rec 'Preview reports a disabled Windows Update service and leaves it' (-not $off -or (Has $p 'the service (wuauserv|UsoSvc|BITS) is Disabled')) "wuauserv $((Get-Service wuauserv).StartType)"
+foreach ($s in 'wuauserv', 'UsoSvc', 'BITS') { Set-Service $s -StartupType Manual }
+$p = Update 'update-preview2' @{ SkipApps = $true }
 Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or (Has $p '\[!\] .*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
 
 $n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
-Rec 'Answering no changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $tb) -eq '102.0.1' -and (Has $n 'DONE: 0 updated, 0 failed'))
+Rec 'Answering no changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $tb) -eq '102.0.1' -and (Has $n '-> n$') -and (Has $n 'DONE: 0 updated, 0 failed'))
 
-$open = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless' -PassThru; Start-Sleep 6
+$null = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless'; Start-Sleep 6
 $a = Update 'update-apply' @{ Apply = $true; SkipWindows = $true }
 Rec 'An open program is left alone, with the reason' ((Has $a 'FAILED: Thunderbird is open') -and (Ver $tb) -eq '102.0.1')
 Get-Process thunderbird -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
