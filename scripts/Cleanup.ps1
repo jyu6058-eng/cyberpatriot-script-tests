@@ -757,11 +757,13 @@ if (Want 'web') {
             $list += New-Entry "${p}: $who may change the files   (they can only read afterwards$(if (-not $folders[$p]) { '; FTP uploads stop' }))" $folders[$p] @{ Fix = 'acl'; Path = $p }
         }
         $busy443 = [bool]@($sites | ForEach-Object { $_.Bindings.Collection } | Where-Object { $_.protocol -eq 'https' }).Count -or [bool]@(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).Count
-        foreach ($s in $sites) {
+        # Port 443 can go to one site only, so the main site (the one on port 80) comes first.
+        $mainFirst = @($sites | Sort-Object @{ Expression = { if (@($_.Bindings.Collection | Where-Object { $_.protocol -eq 'http' -and [string]$_.bindingInformation -match ':80:$' }).Count) { 0 } else { 1 } } }, @{ Expression = { [int]$_.Id } }); $to443 = ''
+        foreach ($s in $mainFirst) {
             $hb = @($s.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })
             if (-not $hb.Count -or [string]$s.State -ne 'Started' -or @($s.Bindings.Collection | Where-Object { $_.protocol -eq 'https' }).Count) { continue }
-            if ($busy443 -or @($hb | Where-Object { [string]$_.bindingInformation -match ':$' }).Count -eq 0) { Say "    $($s.Name): no HTTPS. Add it by hand: IIS Manager > the site > Bindings (port 443 is taken, or the site needs its own host name)" 'Yellow'; continue }
-            $list += New-Entry "$($s.Name): no HTTPS   (adds port 443 with a self-signed certificate; http keeps working)" $false @{ Fix = 'https'; Site = $s.Name }; $busy443 = $true
+            if ($busy443 -or @($hb | Where-Object { [string]$_.bindingInformation -match ':$' }).Count -eq 0) { Say "    $($s.Name): no HTTPS. Add it by hand: IIS Manager > the site > Bindings ($(if ($to443) { "port 443 goes to $to443" } else { 'port 443 is taken, or the site needs its own host name' }))" 'Yellow'; continue }
+            $list += New-Entry "$($s.Name): no HTTPS   (adds port 443 with a self-signed certificate; http keeps working)" $false @{ Fix = 'https'; Site = $s.Name }; $busy443 = $true; $to443 = $s.Name
         }
         $picked = @(Pick $list 'Fix'); $up = @(if ($picked.Count) { Get-SitesUp })
         foreach ($it in $picked) {
