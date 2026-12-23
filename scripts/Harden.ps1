@@ -332,7 +332,7 @@ if ($isDC) {
 Step 'Credential protection'
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $wlKey = Get-Item -LiteralPath $wl -ErrorAction SilentlyContinue
-if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say "  Winlogon stored a plain-text password for '$($wlKey.GetValue('DefaultUserName', ''))' The password is '$($wlKey.GetValue('DefaultPassword'))' - write it down, a forensics question may ask for it" 'Yellow' }
+if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say "  Winlogon stored a plain-text password for '$($wlKey.GetValue('DefaultUserName', ''))': '$($wlKey.GetValue('DefaultPassword'))' (write it down, a forensics question may ask for it)" 'Yellow' }
 Remove-RegValue $wl 'DefaultPassword'
 if ($wlKey -and [string]$wlKey.GetValue('AutoAdminLogon', '') -eq '1') { Set-Reg $wl 'AutoAdminLogon' '0' 'String' }
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0

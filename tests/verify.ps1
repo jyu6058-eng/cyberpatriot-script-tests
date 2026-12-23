@@ -32,7 +32,7 @@ $detect = @(
     ,@('weak-policy','Debug programs given to Everyone','^\[!\] SeDebugPrivilege',$true,'b')
     ,@('weak-policy','Take ownership given to a local user (exported by name)','^\[!\] SeTakeOwnershipPrivilege\s.*\bhacker\b',$true,'b')
     ,@('weak-policy','Shut down the system given to a user','^\[!\] SeShutdownPrivilege',$false,'b')
-    ,@('orphan-admin-sid','Dead SID in Administrators','^\[\?\] Administrators .*S-1-5-21-1111111111',$true,'b')
+    ,@('orphan-admin-sid','Dead SID in Administrators','S-1-5-21-1111111111-2222222222-3333333333-1105',$true,'b')
     ,@('orphan-admin-sid','...and the other administrators are still listed','^\[\?\] Administrators .*hacker',$true,'b')
     ,@('local-gpo','Setting in local Group Policy','WindowsUpdate \\ DisableWindowsUpdateAccess = 1',$false,'b')
     ,@('local-gpo','Windows Update blocked','^\[!\] DisableWindowsUpdateAccess = 1',$true,'b')
