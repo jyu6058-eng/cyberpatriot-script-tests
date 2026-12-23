@@ -319,9 +319,11 @@ lockout)
   echo 'root:Root!Pass2026x' | chpasswd -c SHA512; echo 'Defaults rootpw' > /etc/sudoers.d/92-r; chmod 440 /etc/sudoers.d/92-r
   run 'Lock the root' --apply --only users; check "root is not locked while sudo asks for root's password" grep -q '^root:\$' /etc/shadow
   rm /etc/sudoers.d/92-r; run 'Lock the root' --apply --only users; check "...without that rule it is" grep -q '^root:!' /etc/shadow
-  unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\n' > /root/t.conf
+  unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\nCRITICAL_SERVICES="apache2"\n' > /root/t.conf
   run NOPE --apply --yes --only firewall
   check "--yes does not close a running SSH without asking" out 'Enforce UFW.*\[y/N\]'
+  sed -i '/CRITICAL/d' /root/t.conf; run . --apply --yes --only firewall
+  check "...and not at all while the critical services are unknown" no sh -c 'grep -q "Enforce UFW" /tmp/out || ufw status | grep -q "Status: active"'
   ;;
 undo)
   conf ssh; chmod 755 /home/alice; mkdir /opt/ww; chmod 777 /opt/ww; echo x > /opt/ww/f; chmod 666 /opt/ww/f
