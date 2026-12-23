@@ -18,6 +18,16 @@ Not covered: the domain-controller paths (the VM cannot be promoted and rebooted
 block is extracted and run on a standalone DNS server instead. Its Defender block is also run against a
 pretend Defender whose service is stopped (`tests/defender-block.ps1`).
 
+`scripts/Update.ps1` updates old Firefox and Thunderbird copies and installs Windows updates (never a new Windows
+version). It shows what is old and changes nothing without `-Apply`:
+
+    .\Update.ps1                       # preview, start here
+    .\Update.ps1 -Apply -SkipWindows   # only the apps, asks before each one
+    .\Update.ps1 -Apply                # Windows updates too: slow, take a snapshot first
+
+`tests/run-update.ps1` tests it on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
+Windows updates it installs only Defender's own, because the others need a restart.
+
 ## Linux: `scripts/ccp-script.sh`
 
 A bug-fixed copy of [property-of-the-ccp](https://github.com/AtiqAhmedAhmedAhmedAhmedAhmed/property-of-the-ccp)
