@@ -2,7 +2,8 @@
 # Tests for scripts/ccp-freebsd.sh. Plants problems and changes users, PAM, sshd, pf and rc.conf,
 # so run it only as root in a disposable FreeBSD 14 VM:
 #   CCP_TEST_VM=1 sh tests/freebsd/cases.sh [GROUP...]
-# The group "packages" needs sudo, doas, nmap and gnuchess (pkg install sudo doas nmap gnuchess).
+# The group "packages" needs sudo, doas, nmap and gnuchess (pkg install sudo doas nmap gnuchess),
+# the group "apps" needs sudo, bash, vsftpd, apache24 and samba422.
 [ "${CCP_TEST_VM:-}" = 1 ] && [ "$(uname -s)" = FreeBSD ] || { echo "Only for a disposable FreeBSD VM (see the top of this file)." >&2; exit 1; }
 S=${SCRIPT:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/ccp-freebsd.sh}
 OUT=/root/t.out; CONF=/root/t.conf; P=0; F=0
@@ -68,7 +69,7 @@ auth() {
 
 permissions() {
   conf ssh; chmod 644 /etc/master.passwd; chmod 666 /etc/rc.conf; chmod 755 /home/alice
-  cp /bin/sh /usr/local/bin/sysupd; chmod 4755 /usr/local/bin/sysupd; cp /bin/sh /tmp/.x; chmod 4755 /tmp/.x; mkdir -p /opt/ww; chmod 777 /opt/ww; touch /home/bob/f; chmod 666 /home/bob/f
+  mkdir -p /usr/local/bin; cp /bin/sh /usr/local/bin/sysupd; chmod 4755 /usr/local/bin/sysupd; cp /bin/sh /tmp/.x; chmod 4755 /tmp/.x; mkdir -p /opt/ww; chmod 777 /opt/ww; touch /home/bob/f; chmod 666 /home/bob/f
   snap > /root/a
   apply permissions
   check "master.passwd is 600" test "$(stat -f %Lp /etc/master.passwd)" = 600
@@ -330,8 +331,181 @@ review2() {
   check "...and an unauthorized member is reported" out "HIGH.*'MIX'.*bob"; check "...but not the clean alias" no out "'ADMINS'"
 }
 
+jailclient() {
+  # A jail with its own network as another computer (10.9.9.2); this machine is 10.9.9.1 for it
+  kldload if_epair 2> /dev/null; E=$(ifconfig epair create); X=${E%a}b
+  jail -c name=cl path=/ vnet "vnet.interface=$X" persist
+  ifconfig "$E" inet 10.9.9.1/24 up; jexec cl ifconfig "$X" inet 10.9.9.2/24 up; jexec cl ifconfig lo0 up; sleep 3
+}
+nojail() { jail -r cl; ifconfig "$E" destroy; }
+pfoff() { pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; rm -f /etc/pf.conf; }
+getftp() { rm -f /tmp/got; jexec cl timeout 25 fetch -T 8 -o /tmp/got ftp://10.9.9.1/x.txt > /dev/null 2>&1; grep -q hello /tmp/got; }
+
+review3() {
+  # The findings of the second swarm that need no packages. SSH_CONNECTION stays, so the tests keep their connection.
+  conf ssh; echo 'Root!Pass2026x' | pw usermod root -h 0; stock=/var/db/etcupdate/current/etc
+
+  echo 'staff2:*:0:bob' >> /etc/group; echo 'grpa:*:7001:' >> /etc/group; echo 'grpb:*:7001:bob' >> /etc/group
+  check "(plant) bob has GID 0" sh -c 'id -G bob | tr " " "\n" | grep -qx 0'
+  pw useradd sysx -u 556 -d /nonexistent -s /nonexistent; echo '+:::::::::' >> /etc/master.passwd; pw lock bob 2> /dev/null
+  audit users,auth
+  check "a second group with GID 0 is reported" out 'CRITICAL.*staff2.*bob'
+  check "other groups with the same GID are reported" out 'HIGH.*GID 7001: grpa grpb'
+  check "a shell that does not exist gives no alarm" no out 'sysx'
+  check "a NIS line is named as such" out 'HIGH.*NIS lines'; check "...and not taken for an account" no out '\+ can log in|bad number'
+  check "a locked authorized user is reported" out 'bob is locked'
+  sed -i '' '/^+/d' /etc/master.passwd; apply users
+  check "bob no longer has GID 0" no sh -c 'id -G bob | tr " " "\n" | grep -qx 0'
+  check "wheel is still there" sh -c 'pw groupshow wheel | grep -q alice'
+  check "bob is unlocked" no grep -q '^bob:\*LOCKED' /etc/master.passwd
+  sed -i '' -e '/^grp[ab]:/d' -e '/^staff2:/d' /etc/group; pw userdel sysx
+
+  SUDO_USER=bob sh "$S" --apply --yes --config "$CONF" --only users < /dev/null > "$OUT" 2>&1
+  check "running the script does not make you an admin" no sh -c 'pw groupshow wheel | grep -q bob'
+  pw groupmod wheel -m bob; SUDO_USER=bob; export SUDO_USER; apply users; unset SUDO_USER
+  check "you in wheel, but a normal user in the lists: reported" out 'HIGH.*bob is in the group wheel'
+  check "...and never removed" sh -c 'pw groupshow wheel | grep -q bob'; pw groupmod wheel -d bob
+
+  sed -i '' -e 's/:umask=022:/:umask=077:/' -e 's/:passwordtime=[^:]*:/:/' /etc/login.conf; cap_mkdb /etc/login.conf; apply auth
+  check "a stricter umask is kept" sh -c 'su -l alice -c umask | grep -q 77'; check "...and the rest is set" grep -q 'passwordtime=90d' /etc/login.conf
+  cat $stock/login.conf > /etc/login.conf; cap_mkdb /etc/login.conf
+
+  chown bob /usr/sbin/cron; pw groupadd grpc; chgrp grpc /etc/devd.conf; chmod 664 /etc/devd.conf
+  mkdir -p /mnt/t; mount -t tmpfs tmpfs /mnt/t; cp /bin/sh /mnt/t/.x; chmod 4755 /mnt/t/.x
+  audit permissions
+  check "a system program that belongs to a user is reported" out 'CRITICAL.*/usr/sbin/cron'; check "a settings file that a group can change is reported" out 'HIGH.*/etc/devd.conf'
+  check "a SUID shell on a tmpfs is found" out 'CRITICAL.*/mnt/t/.x'
+  apply permissions
+  check "both are fixed" test "$(stat -f '%Su %OLp' /usr/sbin/cron /etc/devd.conf | tr '\n' ' ')" = 'root 555 root 644 '
+  undo; check "--undo brings back the owner" test "$(stat -f %Su /usr/sbin/cron)" = bob
+  chown root /usr/sbin/cron; chgrp wheel /etc/devd.conf; chmod 644 /etc/devd.conf; pw groupdel grpc; umount /mnt/t
+  audit permissions; check "stock files give no such alarm" no out 'Root uses this'
+
+  printf 'EXTRA_PORTS="8080 5353/udp 6000-6010/tcp abc 99999"\n' > /root/q.conf
+  check "EXTRA_PORTS: bare ports and ranges" test "$(lib 'load_config /root/q.conf; for p in $EXTRA_PORTS; do norm_port "$p"; done | tr "\n" " "')" = '8080/tcp 5353/udp 6000:6010/tcp '
+  { cat "$CONF"; echo; echo 'EXTRA_PORTS="8080 abc"'; } > /root/q2.conf; cp /root/q2.conf "$CONF"
+  audit firewall; check "a wrong EXTRA_PORTS entry is reported" out "WARN.*'abc' is not a port"
+
+  conf 'ssh ftp nfs'; pw useradd ftp -d /var/ftp -s /usr/sbin/nologin; mkdir -p /var/ftp /srv; echo hello > /var/ftp/x.txt; chmod 755 /var/ftp /srv; chmod 644 /var/ftp/x.txt
+  echo '/srv -network 10.9.9.0/24' > /etc/exports; sysrc ftpd_enable=YES nfs_server_enable=YES mountd_enable=YES rpcbind_enable=YES > /dev/null
+  service ftpd start > /dev/null 2>&1; service nfsd start > /dev/null 2>&1; sleep 2; jailclient
+  check "(plant) FTP works without a firewall" getftp
+  apply firewall; check "the question says that a range is opened" out '\? Turn on pf.*49152:65535/tcp: file transfers of ftpd'
+  check "pf is on" sh -c 'pfctl -s info | grep -q "Status: Enabled"'
+  check "passive FTP works through the firewall" getftp
+  check "NFS clients can ask mountd" jexec cl timeout 20 showmount -e 10.9.9.1
+  audit firewall; check "second audit accepts it" no out '^\[HIGH'
+  sed -i '' '/49152/d' /etc/pf.conf; audit firewall; check "a missing port in our own pf.conf is reported" out 'HIGH.*does not open.*49152:65535/tcp'
+  nojail; pfoff; service nfsd stop > /dev/null 2>&1; service mountd stop > /dev/null 2>&1; service ftpd stop > /dev/null 2>&1; service rpcbind stop > /dev/null 2>&1
+  sysrc ftpd_enable=NO nfs_server_enable=NO mountd_enable=NO rpcbind_enable=NO > /dev/null; sysrc -x mountd_flags; rm -f /etc/exports; pw userdel ftp; conf ssh
+
+  kenv net.inet.ip.fw.default_to_accept=1 > /dev/null; sysrc firewall_enable=yes firewall_type=open firewall_quiet=YES > /dev/null; service ipfw start > /dev/null 2>&1
+  audit firewall; check "an open ipfw is reported" out 'HIGH.*ipfw lets everything in'
+  ipfw -q add 100 allow tcp from any to any 22; ipfw -q add 110 allow tcp from any 22 to any; ipfw -q add 64000 deny ip from any to any
+  audit firewall; check "...but not behind a rule that denies everything" no out 'HIGH.*ipfw'
+  service ipfw stop > /dev/null 2>&1; sysctl net.inet.ip.fw.enable=0 > /dev/null; sysrc -x firewall_enable firewall_type firewall_quiet
+
+  cp /etc/ssh/sshd_config /root/sshd.keep; sysrc sshd_flags="-o PermitRootLogin=yes -o 'MaxAuthTries 9' -p 22" > /dev/null
+  audit ssh; check "options in sshd_flags are reported" out 'HIGH.*sshd_flags.*PermitRootLogin=yes.*MaxAuthTries=9'
+  apply ssh; check "only the unsafe ones are removed" test "$(sysrc -n sshd_flags)" = '-p 22'
+  check "sshd runs without them" sh -c 'service sshd status && ! pgrep -f "sshd.*PermitRootLogin"'
+  check "root login is off in the file too" grep -q '^PermitRootLogin no' /etc/ssh/sshd_config
+  cat /root/sshd.keep > /etc/ssh/sshd_config; sysrc -x sshd_flags; service sshd restart > /dev/null
+  printf 'MaxAuthTries 2\nLoginGraceTime 20\n' >> /etc/ssh/sshd_config; apply ssh
+  check "stricter SSH values are kept" sh -c 'sshd -T | grep -qx "maxauthtries 2" && sshd -T | grep -qx "logingracetime 20"'
+  cat /root/sshd.keep > /etc/ssh/sshd_config; printf 'AllowUsers root bob\nAuthorizedKeysCommand /usr/bin/true\nAuthorizedKeysCommandUser nobody\n' >> /etc/ssh/sshd_config
+  apply ssh; check "AuthorizedKeysCommand is reported" out 'HIGH.*AuthorizedKeysCommand'
+  check "AllowUsers without an admin is reported" out 'HIGH.*No authorized admin can log in'
+  check "...and root is not locked out then" no sh -c 'sshd -T | grep -qx "permitrootlogin no"'
+  cat /root/sshd.keep > /etc/ssh/sshd_config; service sshd reload > /dev/null
+
+  mkdir -p /etc/rc.conf.d; echo 'rpcbind_enable="YES"' > /etc/rc.conf.d/rpcbind; service rpcbind start > /dev/null 2>&1
+  apply services; check "a service in /etc/rc.conf.d is really switched off" no service rpcbind enabled; check "...and FIXED is right" out 'FIXED.*rpcbind is off'
+  check "a restarted service has the normal umask" sh -c 'procstat -s "$(pgrep -x -o syslogd)" | grep -q " 022 "'
+  rm /etc/rc.conf.d/rpcbind
+
+  echo 'security.bsd.see_other_uids=1' > /etc/sysctl.conf.local; sysrc gateway_enable=YES > /dev/null; sysctl net.inet.tcp.blackhole=3 > /dev/null; bh=$(sysctl -n net.inet.tcp.blackhole)
+  apply kernel; service sysctl restart > /dev/null 2>&1 || service sysctl start > /dev/null
+  check "sysctl.conf.local does not win at the next boot" test "$(sysctl -n security.bsd.see_other_uids)" = 0
+  check "gateway_enable is off" test "$(sysrc -n gateway_enable)" = NO; check "a higher blackhole value is kept" test "$(sysctl -n net.inet.tcp.blackhole)" = "$bh"
+  rm /etc/sysctl.conf.local
+
+  echo '* * * * * nc -l 5555' > /root/ct; crontab -u bob /root/ct; touch -t 202001010000 /var/cron/tabs; touch /root/stamp
+  mkdir -p /data/dave /usr/home/eve/.ssh; pw useradd dave -d /data/dave -s /bin/sh; pw useradd eve -d /usr/home/eve -s /bin/sh
+  echo 'nc -l 1 &' > /data/dave/.profile; echo '"|/var/db/x"' > /data/dave/.forward; echo 'ssh-ed25519 AAAA k' > /usr/home/eve/.ssh/authorized_keys; echo x > /data/dave/a.mp3
+  echo '/var/db/x &' > /etc/daily.local; echo '/var/db/x &' >> /etc/rc.conf; printf 'multi="a\nb c\nd"\nref="${multi} e" # note\n' >> /etc/rc.conf; echo '/var/db/x &' >> /etc/rc.subr; echo 'true /var/db/x' | at now + 1 day 2> /dev/null
+  mkdir -p /etc/rc.conf.d/cron /boot/loader.conf.d; echo '/var/db/y &' > /etc/rc.conf.d/cron/x; echo 'evil_load="YES"' > /boot/loader.conf.d/x.conf; sysrc kld_list='evil if_tap' > /dev/null
+  cp /usr/bin/nc /var/db/mkd; /var/db/mkd -lk 7722 > /dev/null 2>&1 & sleep 1
+  audit backdoors,files
+  for t in 'data/dave/.profile' 'data/dave/.forward' 'eve/.ssh/authorized_keys' '/etc/daily.local' '/etc/rc.conf runs commands' '/etc/rc.conf.d/cron/x runs commands' '/etc/rc.subr was changed' 'at job' 'loader.conf.d/x.conf' 'kld_list.: evil' 'no package listens on .*7722' 'Media file: /data/dave/a.mp3'; do check "audit reports: $t" out "^\[.*$t"; done
+  check "values over several lines are no commands" no out '^ +[0-9]+:(multi|ref|b c)'; check "a module of FreeBSD gives no alarm" no out 'kld_list.*if_tap'
+  apply backdoors
+  check "cron notices that a job was disabled" sh -c 'grep -q "^# DISABLED" /var/cron/tabs/bob && [ -n "$(find /var/cron/tabs -maxdepth 0 -newer /root/stamp)" ]'
+  check "the unknown listener is gone" no pgrep -f 'mkd -lk'
+  touch -t 202001010000 /var/cron/tabs; undo; check "...also after --undo" test -n "$(find /var/cron/tabs -maxdepth 0 -newer /root/stamp)"
+  rm -rf /etc/daily.local /etc/rc.conf.d/cron /boot/loader.conf.d/x.conf /data /usr/home/eve /var/db/mkd; cat $stock/rc.subr > /etc/rc.subr; crontab -u bob -r -f; pw userdel dave; pw userdel eve
+  sed -i '' -e '/^\/var\/db/d' -e '/^multi="a$/,/^ref=/d' -e '/^kld_list/d' /etc/rc.conf; rm -f /var/at/jobs/*
+}
+
+apps() {
+  # Services from packages: pkg install sudo bash vsftpd apache24 samba422
+  command -v testparm > /dev/null && command -v httpd > /dev/null && [ -f /usr/local/etc/vsftpd.conf ] && [ -x /usr/local/bin/bash ] && command -v visudo > /dev/null ||
+    { echo "SKIP apps (needs sudo bash vsftpd apache24 samba422)"; return; }
+  echo 'Root!Pass2026x' | pw usermod root -h 0; echo 'Good!Pass2026x' | pw usermod alice -h 0
+  A=/usr/local/etc/apache24/httpd.conf; V=/usr/local/etc/vsftpd.conf; M=/usr/local/etc/smb4.conf
+  cp $V /root/v.keep; cp $A /root/a.keep; mkdir -p /srv/pub /var/ftp; chown root /var/ftp; chmod 755 /var/ftp; echo hello > /var/ftp/x.txt; chmod 644 /var/ftp/x.txt; id ftp > /dev/null 2>&1 || pw useradd ftp -d /var/ftp -s /usr/sbin/nologin
+  printf '[global]\n  map to guest = Bad User\n[pub]\n  path = /srv/pub\n  guest ok = yes\n' > $M
+  sed -i '' 's/^Listen 80$/Listen 8080/' $A
+  sysrc apache24_enable=YES vsftpd_enable=YES samba_server_enable=YES > /dev/null
+  for x in apache24 vsftpd samba_server; do service $x stop > /dev/null 2>&1; done; service vsftpd start > /dev/null 2>&1; service samba_server start > /dev/null 2>&1; sleep 2
+  conf 'ssh apache vsftpd samba'
+  apply services
+  check "a running Samba is not called stopped" out 'Critical service samba_server is on'
+  check "Apache is started" service apache24 onestatus
+  check "...with the normal umask" sh -c 'procstat -s "$(cat /var/run/httpd.pid)" | grep -q " 022 "'
+
+  jailclient; check "(plant) FTP works without a firewall" getftp
+  apply firewall; check "the real port of Apache is named" out '\? Turn on pf.*8080/tcp: apache24 listens there'
+  check "Apache on port 8080 can be reached" jexec cl timeout 10 fetch -T 8 -qo /dev/null http://10.9.9.1:8080/
+  check "passive FTP of vsftpd works" getftp; check "...with a small range" grep -q '^pasv_max_port=49252' $V
+  nojail; pfoff
+
+  audit apps
+  check "anonymous FTP is reported" out 'HIGH.*vsftpd.*anonymous_enable'; check "Samba guests are reported" out 'HIGH.*Samba'; check "folder listings are reported" out 'HIGH.*Apache shows'
+  apply apps
+  check "vsftpd: anonymous is off" grep -q '^anonymous_enable=NO' $V; check "vsftpd runs" service vsftpd onestatus
+  check "Samba: no guests, still valid" sh -c "testparm -s 2> /dev/null | grep -qi 'guest ok = yes'; test \$? = 1 && testparm -s > /dev/null 2>&1"; check "Samba runs" pgrep -x smbd
+  check "Apache: no listings, still valid" sh -c "! grep -qE '^[[:space:]]*Options.*Indexes' $A && apachectl -t"; check "Apache hides its version" sh -c 'fetch -qo /dev/null http://127.0.0.1:8080/; printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 8080 | grep -qi "^Server: Apache.\{0,1\}$"'
+  audit apps; check "second audit is clean" no out '^\[(CRITICAL|HIGH|WARN)'
+  undo; check "--undo brings the settings back" sh -c "grep -q '^anonymous_enable=YES' $V && grep -q 'guest ok = yes' $M && ! grep -q DISABLED $M"
+  cat /root/v.keep > $V; cat /root/a.keep > $A; service vsftpd restart > /dev/null 2>&1; service apache24 restart > /dev/null 2>&1
+
+  audit files; check "pictures of a package give no warning" no out 'apache24/icons'
+  chmod u+s /usr/local/bin/bash; apply permissions
+  check "a SUID bash from a package is CRITICAL" out 'CRITICAL.*usr/local/bin/bash'; check "...and fixed" no test -u /usr/local/bin/bash
+
+  X=/usr/local/etc/sudoers.d/x; mkdir -p ${X%/x}; echo 'alice, bob ALL=(ALL) ALL' > $X; chmod 440 $X; pw groupmod wheel -d alice
+  apply sudo; check "a rule for 'alice, bob' keeps alice" sh -c 'sudo -l -U alice | grep -q "(ALL) ALL"'; check "...and names bob" out "HIGH.*gives sudo to bob"
+  echo 'alice,root ALL=(ALL) ALL' > $X; audit sudo; check "a list of admins gives no alarm" no out 'HIGH.*sudoers.d/x'
+  echo 'bob,mallory ALL=(ALL) ALL' > $X; apply sudo; check "a list without an admin is disabled" sh -c 'sudo -l -U bob | grep -q "not allowed"'
+  echo 'bob ALL=(ALL) ALL' > $X; SUDO_USER=bob; export SUDO_USER; apply sudo; unset SUDO_USER; check "your own rule is reported, not disabled" sh -c "sudo -l -U bob | grep -q '(ALL) ALL' && grep -q 'HIGH.*bob' $OUT"
+  rm $X; pw groupmod wheel -m alice
+
+  # Two empty packages: a critical service that needs a "hacking tool", and one that is old and locked
+  mkdir -p /root/pk/usr/local/etc/rc.d; printf '#!/bin/sh\n' > /root/pk/usr/local/etc/rc.d/lighttpd; chmod 755 /root/pk/usr/local/etc/rc.d/lighttpd
+  man() { printf 'name: %s\nversion: 1.0.1\norigin: %s\ncomment: x\ndesc: x\nmaintainer: a@b.c\nwww: https://x.y\nprefix: /usr/local\n%s\n' "$1" "$2" "$3"; }
+  man dirb x/dirb > /root/m1; man lighttpd www/lighttpd 'deps: { dirb: { origin: "x/dirb", version: "1.0.1" } }' > /root/m2; man minecraft-server games/minecraft-server > /root/m3
+  : > /root/l1; echo /usr/local/etc/rc.d/lighttpd > /root/l2; echo /usr/local/etc/rc.d/minecraft > /root/l3; cp /root/pk/usr/local/etc/rc.d/lighttpd /root/pk/usr/local/etc/rc.d/minecraft
+  for i in 1 2 3; do pkg create -M /root/m$i -p /root/l$i -r /root/pk -o /root/pk > /dev/null 2>&1; done; pkg add /root/pk/dirb-1.0.1.pkg /root/pk/lighttpd-1.0.1.pkg /root/pk/minecraft-server-1.0.1.pkg > /root/pk/log 2>&1
+  check "(plant) the packages are installed" pkg info -e dirb lighttpd minecraft-server
+  conf 'ssh lighttpd minecraft'; pkg lock -y dirb > /dev/null; audit updates; check "a locked package is reported" out 'HIGH.*Locked packages.*dirb'; pkg unlock -y dirb > /dev/null
+  apply software; check "a tool that a critical service needs stays, with the service" pkg info -e dirb lighttpd; check "...and that is said" out 'dirb is not removed.*lighttpd'
+  check "a critical game server stays" pkg info -e minecraft-server
+  pkg delete -y dirb lighttpd minecraft-server > /dev/null 2>&1
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]
