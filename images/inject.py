@@ -372,9 +372,10 @@ if userlist:
 # ------------------------------------------------------------------ copy scripts
 dst = os.path.join(MNT, 'cptest')
 os.makedirs(dst, exist_ok=True)
-for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1'):
+for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1', 'Update.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+open(os.path.join(dst, 'updates.txt'), 'w').write(os.environ.get('UPDATES') or 'no')
 if os.environ.get('CONTROL', '') == '1':
     open(os.path.join(dst, 'control.txt'), 'w').write('no scripts, only a restart')
 open(os.path.join(dst, 'keep.txt'), 'w', encoding='utf-8').write(KEEP)

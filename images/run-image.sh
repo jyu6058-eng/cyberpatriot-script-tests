@@ -9,6 +9,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd); cd "$REPO"
 OUT=$REPO/out/$KEY
 W=/var/tmp/cpimg
 VM_MINUTES=${VM_MINUTES:-150}
+UPDATES=${UPDATES:-no}; [ -n "${CONTROL:-}" ] && UPDATES=no      # yes: update step after the scripts; only: nothing but updates
+[ "$UPDATES" != no ] && VM_MINUTES=$((VM_MINUTES + 115))
 mkdir -p "$OUT/shots"
 : > "$OUT/host.log"
 
@@ -33,7 +35,7 @@ log "freeing disk and installing tools"
     /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift 2>/dev/null ) &
 sudo apt-get update -qq >/dev/null 2>&1
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-x86 qemu-utils ovmf \
-    python3-hivex python3-venv ntfs-3g 7zip aria2 socat dislocker >/dev/null 2>&1 || die "apt install failed"
+    python3-hivex python3-venv ntfs-3g 7zip aria2 socat dislocker $([ "$UPDATES" != no ] && echo squid) >/dev/null 2>&1 || die "apt install failed"
 python3 -m venv --system-site-packages /var/tmp/venv && /var/tmp/venv/bin/pip -q install regipy >/dev/null 2>&1 \
     || log "regipy not installed (only needed if a hive is dirty)"
 PY=/var/tmp/venv/bin/python3; [ -x "$PY" ] || PY=python3
@@ -199,7 +201,7 @@ fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
 extra=(--keep "${KEEP:-}"); [ -s "$W/scoring.dat" ] && extra+=(--scoring-dat "$W/scoring.dat")
-sudo USER_LIST="${USER_LIST:-}" CONTROL="${CONTROL:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
+sudo USER_LIST="${USER_LIST:-}" UPDATES="$UPDATES" CONTROL="${CONTROL:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
 rc=${PIPESTATUS[0]}
 umount_win
 # Boot settings (BCD), to explain an image that stops before Windows starts
@@ -214,6 +216,18 @@ nbd_down
 [ "$rc" = 0 ] || die "inject failed"
 
 # ------------------------------------------------------------ boot
+# The VM never gets internet of its own (restrict=on): the images carry planted malware. For the update step its one way
+# out is a proxy that passes requests to Microsoft and Mozilla only. Check that here, before an hour of booting.
+NETWAY=""
+if [ "$UPDATES" != no ]; then
+    sudo cp "$REPO/images/update-proxy.conf" /etc/squid/squid.conf && sudo systemctl restart squid || die "the update proxy did not start"
+    ask() { curl -s -m 20 -x http://127.0.0.1:3128 -o /dev/null -w '%{http_code}/%{http_connect}' "$1"; }
+    for _ in $(seq 10); do good=$(ask https://product-details.mozilla.org/1.0/firefox_versions.json); [ "$good" = 200/200 ] && break; sleep 2; done
+    ms=$(ask http://www.msftconnecttest.com/connecttest.txt); bad=$(ask https://example.com/)
+    log "update proxy: Mozilla $good, Microsoft $ms, example.com $bad"
+    [ "$good" = 200/200 ] && [ "${bad#*/}" = 403 ] || die "the update proxy does not filter as it should"
+    NETWAY=",guestfwd=tcp:10.0.2.100:3128-cmd:socat -t 60 - TCP:127.0.0.1:3128"
+fi
 case "${NICDEV,,}" in vmxnet3) NIC=vmxnet3;; e1000) NIC=e1000;; *) NIC=e1000e;; esac
 MEMQ=$(( ${MEM:-8192} < 6144 ? 6144 : ( ${MEM:-8192} > 10240 ? 10240 : ${MEM:-8192} ) ))
 QARGS=(-name cp -machine q35,accel=kvm,vmport=off
@@ -221,7 +235,7 @@ QARGS=(-name cp -machine q35,accel=kvm,vmport=off
        -smp 4,sockets=1,cores=4 -m "$MEMQ" -rtc base=localtime,clock=host
        -vga std -display none -usb -device usb-tablet
        -monitor "unix:$W/mon.sock,server,nowait" -serial "file:$OUT/serial.log"
-       -netdev user,id=n0,restrict=on -device "$NIC,netdev=n0")
+       -netdev "user,id=n0,restrict=on$NETWAY" -device "$NIC,netdev=n0")
 if [ "${FW,,}" = efi ]; then
     cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/vars.fd"
     QARGS+=(-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
@@ -275,6 +289,8 @@ while :; do
             else
                 # A mostly empty screen (under 40 KB) that never changes: Windows hung while starting, or the recovery menu waits for Enter
                 idle=$(( el - same_since )); small=0; lim=900; (( sz < 40000 )) && { small=1; lim=480; }
+                # Windows installs updates while it restarts, and a reset then breaks it: wait much longer once updates started
+                if [ "$UPDATES" != no ] && { grep -q 'running Update.ps1' "$OUT/serial.log" 2>/dev/null || { [ ! -s "$OUT/serial.log" ] && (( el > 2400 )); }; }; then lim=2400; small=0; fi
                 if (( small && idle >= 240 && nudged == 0 )); then nudged=1; mon 'sendkey ret'; log "same screen for 4 min: pressed Enter (the recovery menu waits for it)"
                 elif (( idle >= lim && resets < MAXRESETS )); then
                     resets=$((resets+1)); nudged=0; same_since=$el; last_shot_hash=""
@@ -320,6 +336,11 @@ while :; do
 done
 log "VM stopped after $(( ($(date +%s) - start) / 60 )) min ($boots boot(s))"
 cat "$OUT/qemu.log" >> "$OUT/host.log"
+if [ "$UPDATES" != no ]; then
+    sudo cat /var/log/squid/access.log > "$OUT/updates-net.log" 2>/dev/null
+    log "what the VM asked the update proxy for (times, answer, site):"
+    awk '{u=$6; sub(/^https?:\/\//,"",u); sub(/[:\/].*/,"",u); mb[$7" "u]+=$4; n[$7" "u]++} END {for (k in n) printf "%6d  %s  %.0f MB\n", n[k], k, mb[k]/1048576}' "$OUT/updates-net.log" | sort -rn | head -40 | tee -a "$OUT/host.log"
+fi
 
 # ------------------------------------------------------------ collect
 nbd_up "$WINDISK" "$W/disk$WINDISK.qcow2" -r

@@ -249,6 +249,36 @@ function Get-KeepArg {
     return '-Keep ' + (($words | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',')
 }
 
+# The update step. The VM is cut off from the internet; the one way out is the host's proxy, which passes requests to
+# Microsoft and Mozilla only (images/update-proxy.conf). The proxy setting is there only while Update.ps1 runs.
+$updProxy = '10.0.2.100:3128'
+$updPrelude = "[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy('http://$updProxy', `$true);"
+$httpKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections'
+function Open-UpdateNet {
+    $cur = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+    if (-not @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like '10.0.2.*' }).Count -and $cur) {
+        try { New-NetIPAddress -InterfaceIndex $cur.ifIndex -IPAddress 10.0.2.15 -PrefixLength 24 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null; $script:updIp = $true; Log '  extra address 10.0.2.15 until the updates are done' } catch { Log "  no address for the proxy: $($_.Exception.Message)" }
+    }
+    if (-not (Test-Path "$base\winhttp-before.txt")) { $b = (Get-ItemProperty $httpKey -ErrorAction SilentlyContinue).WinHttpSettings; Set-Content "$base\winhttp-before.txt" $(if ($b) { [Convert]::ToBase64String($b) } else { '' }) }
+    $r = & netsh.exe winhttp set proxy "proxy-server=$updProxy" 'bypass-list=<local>' 2>&1; Log "  update proxy on: $(("$r" -replace '\s+', ' ').Trim())"
+    # Allowed sites must answer and everything else must not, or no updates
+    function Ask([string]$u) { try { $q = [Net.HttpWebRequest]::Create($u); $q.Proxy = New-Object Net.WebProxy("http://$updProxy"); $q.Timeout = 30000; $a = $q.GetResponse(); $c = [int]$a.StatusCode; $a.Close(); return "$c" } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; return "refused ($($e.Message))" } }
+    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+    $moz = Ask 'https://product-details.mozilla.org/1.0/firefox_versions.json'; $ms = Ask 'http://www.msftconnecttest.com/connecttest.txt'; $other = Ask 'https://example.com/'
+    $direct = 'closed'; try { $c = New-Object Net.Sockets.TcpClient; if ($c.ConnectAsync('1.1.1.1', 443).Wait(6000)) { $direct = 'OPEN' } } catch { } finally { $c.Close() }
+    Log "  reachable: Mozilla $moz | Microsoft $ms | example.com $other | direct internet $direct"
+    if ($other -match '^\d' -or $direct -eq 'OPEN') { Log '  WARNING: more than Microsoft and Mozilla is reachable - no updates'; return $false }
+    if ($moz -ne '200' -and $ms -ne '200') { Log '  no update site answers - no updates'; return $false }
+    return $true
+}
+function Close-UpdateNet {
+    $old = "$(Get-Content "$base\winhttp-before.txt" -ErrorAction SilentlyContinue)".Trim()
+    if ($old) { Set-ItemProperty $httpKey -Name WinHttpSettings -Value ([Convert]::FromBase64String($old)) -Type Binary } else { & netsh.exe winhttp reset proxy | Out-Null }
+    if ($script:updIp) { Remove-NetIPAddress -IPAddress 10.0.2.15 -Confirm:$false -ErrorAction SilentlyContinue; $script:updIp = $false }
+    Log '  update proxy off'
+}
+function Show-Updates([string]$tag) { Get-Content "$out\$tag.console.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s+(done|FAILED): |^  \[!\]|up to date|^PREVIEW|^RESTART' } | Select-Object -First 40 | ForEach-Object { Log "  $($_.Trim())" } }
+
 $steps = @(
     @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot'; Probe 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
@@ -267,11 +297,21 @@ $steps = @(
     @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
+    @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' '-Apply -Minutes 110' 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
+    @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
+    @{ n = 'reboot-updates'; a = { Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
+    @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
 
 # Control run: the same image, restarted without running any script, to tell our effects from the image's own
 if (Test-Path "$base\control.txt") { $steps = @($steps | Where-Object { $_.n -in 'snap-boot', 'reboot', 'snap-reboot', 'finish' }) }
+
+# updates.txt: "yes" adds the update steps, "only" runs nothing else (what are updates worth on their own?)
+$updMode = if (Test-Path "$base\updates.txt") { (Get-Content "$base\updates.txt" -Raw).Trim() } else { 'no' }
+$updSteps = 'updates', 'snap-updates', 'reboot-updates', 'updates-check'
+if ($updMode -eq 'only') { $steps = @($steps | Where-Object { $_.n -in (@('snap-boot', 'finish') + $updSteps) }) }
+elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $updSteps }) }
 
 # state: "<next step index> <attempts at that step>"
 $idx = 0; $tries = 0

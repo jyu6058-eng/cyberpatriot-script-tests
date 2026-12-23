@@ -1,8 +1,8 @@
 name: Practice image test
 
 # Boots community CyberPatriot practice images (VMware) under QEMU/KVM on a
-# Linux runner, then runs Audit -> Harden -> reboot -> Audit inside each one
-# and saves the image's own scoring report before and after.
+# Linux runner, then runs Audit -> Harden -> reboot -> Audit -> Cleanup -> Users -> Update
+# inside each one and saves the image's own scoring report at every stage.
 on:
   push:
     branches: [image-test]
@@ -13,6 +13,11 @@ on:
         description: 'Comma-separated image keys to run (blank = all)'
         required: false
         default: ''
+      updates:
+        description: 'Update step: Update.ps1 with a way out to Microsoft and Mozilla only (only = nothing but updates)'
+        type: choice
+        options: ['yes', 'no', 'only']
+        default: 'yes'
       pull:
         description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'
         required: false
@@ -146,6 +151,7 @@ jobs:
           KEEP: ${{ matrix.keep }}
           USER_LIST: ${{ matrix.user_list }}
           CONTROL: ${{ matrix.control }}
+          UPDATES: ${{ inputs.updates || 'yes' }}
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
         run: bash images/run-image.sh

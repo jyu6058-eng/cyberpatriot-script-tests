@@ -1,0 +1,70 @@
+# Tests scripts/Update.ps1: installs OLD Mozilla programs, then checks the preview, -Apply and a second run.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+New-Item -ItemType Directory -Force out | Out-Null
+$script:bad = 0; $rows = New-Object System.Collections.Generic.List[string]
+function Rec([string]$what, [bool]$ok, [string]$note = '') { if (-not $ok) { $script:bad++ }; $l = "{0,-4}  {1}  {2}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $what, $note; $rows.Add($l); Write-Host $l }
+function Has($text, [string]$rx) { return [bool]@($text | Where-Object { $_ -match $rx }).Count }
+function Ver([string]$dir) { return (Get-Content (Join-Path $dir 'application.ini') | Where-Object { $_ -match '^Version=' } | Select-Object -First 1) -replace '^Version=' }
+function Update([string]$name, [hashtable]$a, [string]$answer = 'y') {
+    $script:asked = $answer
+    function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> $script:asked"; $script:asked }
+    & .\scripts\Update.ps1 @a 6>&1 2>&1 | Tee-Object -FilePath "out\$name.txt" | Out-Host
+    Remove-Item function:global:Read-Host -ErrorAction SilentlyContinue
+    return @(Get-Content "out\$name.txt")
+}
+
+# An old ESR (Town of Salem has 115.0), an old 32-bit German Firefox, and the Thunderbird of System Hardening 9
+$pub = 'https://download-installer.cdn.mozilla.net/pub'
+$old = @(
+    @{ Dir = 'C:\Program Files\Mozilla Firefox ESR'; Url = "$pub/firefox/releases/115.0esr/win64/en-US/Firefox%20Setup%20115.0esr.exe"; Exe = 'firefox.exe' }
+    @{ Dir = 'C:\Program Files (x86)\Mozilla Firefox DE'; Url = "$pub/firefox/releases/118.0/win32/de/Firefox%20Setup%20118.0.exe"; Exe = 'firefox.exe' }
+    @{ Dir = 'C:\Program Files\Mozilla Thunderbird'; Url = "$pub/thunderbird/releases/102.0.1/win64/en-US/Thunderbird%20Setup%20102.0.1.exe"; Exe = 'thunderbird.exe' }
+)
+foreach ($o in $old) {
+    $f = Join-Path $env:TEMP "$([guid]::NewGuid()).exe"; Invoke-WebRequest $o.Url -OutFile $f -UseBasicParsing
+    Start-Process $f -ArgumentList "/S /InstallDirectoryPath=`"$($o.Dir)`"" -Wait
+    "$($o.Dir): $(Ver $o.Dir)"
+}
+$esr, $de, $tb = $old | ForEach-Object { $_.Dir }
+New-Item -ItemType Directory -Force "$esr\distribution" | Out-Null; '{"policies":{"DisableTelemetry":true}}' | Set-Content "$esr\distribution\policies.json"
+# A planted policy that sends Windows Update to a server that does not exist
+$wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; New-Item "$wu\AU" -Force | Out-Null
+Set-ItemProperty $wu WUServer 'http://10.9.9.9:8530'; Set-ItemProperty $wu WUStatusServer 'http://10.9.9.9:8530'; Set-ItemProperty "$wu\AU" UseWUServer 1 -Type DWord
+
+$p = Update 'update-preview' @{}
+Rec 'Preview finds the old ESR and compares it with the newest ESR' (Has $p '\[!\] Firefox ESR 115\.0 is old, the newest is \d+\.\d+(\.\d+)?esr')
+Rec 'Preview finds the old 32-bit German Firefox' (Has $p '\[!\] Firefox 118\.0 is old.*Mozilla Firefox DE')
+Rec 'Preview finds the old Thunderbird' (Has $p '\[!\] Thunderbird 102\.0\.1 is old')
+Rec 'Preview changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $de) -eq '118.0' -and (Ver $tb) -eq '102.0.1' -and (Has $p '^PREVIEW ONLY'))
+Rec 'Preview names programs to update by hand' (Has $p '\[\?\] .*(Chrome|Git|7-Zip)')
+Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or (Has $p '\[!\] .*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
+
+$n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
+Rec 'Answering no changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $tb) -eq '102.0.1' -and (Has $n 'DONE: 0 updated, 0 failed'))
+
+$open = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless' -PassThru; Start-Sleep 6
+$a = Update 'update-apply' @{ Apply = $true; SkipWindows = $true }
+Rec 'An open program is left alone, with the reason' ((Has $a 'FAILED: Thunderbird is open') -and (Ver $tb) -eq '102.0.1')
+Get-Process thunderbird -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
+Rec 'Old ESR updated to a new ESR' ([version](Ver $esr) -gt [version]'140.0' -and (Get-Content "$esr\defaults\pref\channel-prefs.js" -Raw) -match '"esr"') (Ver $esr)
+Rec 'policies.json is still there' ((Get-Content "$esr\distribution\policies.json" -Raw -ErrorAction SilentlyContinue) -match 'DisableTelemetry')
+Rec 'German 32-bit Firefox updated and still 32-bit' ([version](Ver $de) -gt [version]'150.0' -and (Has $a '/win32/de/Firefox')) (Ver $de)
+
+$b = Update 'update-again' @{ Apply = $true; SkipWindows = $true }
+Rec 'Second run updates Thunderbird once it is closed' ([version](Ver $tb) -gt [version]'150.0') (Ver $tb)
+Rec 'Second run leaves the up-to-date Firefox alone' ((Has $b 'Firefox ESR .* is up to date') -and (Has $b 'DONE: 1 updated, 0 failed'))
+Rec 'One entry each in the installed programs list' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match '^Mozilla Thunderbird' }).Count -eq 1)
+Rec 'No downloads left behind' (@(Get-Item "$env:SystemRoot\Temp\CP-Update-*" -ErrorAction SilentlyContinue).Count -eq 0)
+
+# A download that Mozilla did not sign must not run: same function, with Notepad in the installer's place
+$src = Get-Content .\scripts\Update.ps1 -Raw; $fn = [regex]::Match($src, '(?s)function Update-MozillaApp.*?\r?\n\}\r?\n').Value
+$fake = & { function Failed-It([string]$t) { "FAILED: $t" }; function Done-It([string]$t) { "done: $t" }; function Say { }; function Get-MozillaVersion { '1.0' }; function ConvertTo-Ver { [version]'1.0' }
+    function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction) Copy-Item "$env:SystemRoot\System32\notepad.exe" $OutFile }
+    . ([scriptblock]::Create($fn)); Update-MozillaApp ([pscustomobject]@{ App = 'Firefox'; Dir = 'C:\none'; Exe = 'C:\none\firefox.exe'; Version = '1.0'; Bits = 'win64'; Lang = 'en-US' }) '2.0' }
+Rec 'A download not signed by Mozilla is never run' ("$fake" -match 'not signed by Mozilla.*was not run' -and -not (Get-Process notepad -ErrorAction SilentlyContinue)) "$fake"
+
+$rows | Set-Content out\update-verify.txt
+"### Update.ps1`n`n``````text`n$($rows -join "`n")`n``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+"$($rows.Count - $script:bad) passed, $script:bad failed"
+exit $script:bad

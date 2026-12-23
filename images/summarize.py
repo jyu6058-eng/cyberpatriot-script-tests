@@ -56,7 +56,7 @@ if run:
 else:
     print('**Guest runner produced no log** (boot failed or hook did not run). See shots/ and host.log.\n')
 
-for tag in ('shipped', 'boot', 'after-audit', 'after-harden', 'after-reboot', 'after-cleanup', 'after-harden2', 'after-users', 'final'):
+for tag in ('shipped', 'boot', 'after-audit', 'after-harden', 'after-reboot', 'after-cleanup', 'after-harden2', 'after-users', 'after-updates', 'final'):
     files = sorted(glob.glob(os.path.join(OUT, 'guest', f'score-{tag}', '*.htm*'))) or \
             sorted(glob.glob(os.path.join(OUT, f'score-{tag}', '*.htm*')))
     for f in files[:1]:
@@ -77,6 +77,12 @@ if c:
     print(f"- cleanup: {sum(1 for l in c if l.startswith('    done:'))} done, {sum(1 for l in c if l.startswith('    FAILED:'))} failed")
     for l in [l.strip() for l in c if l.startswith(('    done:', '    FAILED:'))][:60]:
         print(f'  - `{l[:180]}`')
+for tag in ('updates', 'updates-check'):
+    u = [l.strip() for l in readlines(os.path.join(OUT, 'guest', f'{tag}.console.txt'))]
+    if u:
+        print(f'- {tag}:')
+        for l in [l for l in u if re.match(r'(done|FAILED): |\[!\]|DONE|PREVIEW|RESTART', l) or 'up to date' in l][:40]:
+            print(f'  - `{l[:180]}`')
 h = readlines(os.path.join(OUT, 'guest', 'harden.console.txt'))
 if h:
     fails = [l.strip() for l in h if 'FAILED' in l or 'exit code' in l]
