@@ -104,6 +104,20 @@ if (Planted 'user-svc$-hidden')    { Rec 'Users.ps1' 'Hidden user "svc$" deleted
 if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" kept but no longer an admin' ((U 'akim') -and ($admins -notcontains 'akim')) }
 if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
+$ur = Read-Report out\users-roles.txt
+Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
+Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
+if (Planted 'site-old-password') {
+    Restart-WebAppPool CI_OldPw; Start-Sleep 3
+    $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
+    Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
+    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
+}
+if (Planted 'old-password-user') {
+    Rec 'Harden.ps1' 'Ordinary 90-day-old password does expire' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/olduser,user").PasswordExpired.Value -eq 1)
+}
+Rec 'Harden.ps1' 'Your own account can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$env:USERNAME,user").PasswordExpired.Value -eq 0)
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
 Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
 $pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1

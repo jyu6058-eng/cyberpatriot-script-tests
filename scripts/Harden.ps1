@@ -77,6 +77,38 @@ function Run([string]$what, [scriptblock]$action) {
     try { & $action; Say "  $what" 'Green' } catch { Say "  FAILED: $what - $($_.Exception.Message)" 'Red' }
 }
 
+# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
+function Get-IisAccounts {
+    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
+    $where = 'IIS'
+    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
+        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
+        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+    }
+    return $found
+}
+# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services and IIS use
+function Get-UsedAccounts {
+    $used = @{}
+    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
+    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
+    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
+    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
+    return $used
+}
+function Test-PasswordExpired([string]$n) {   # $null = no such account
+    try {
+        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
+        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
+        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
+    } catch { return $null }
+}
+if ($isDC) { Import-Module ActiveDirectory -ErrorAction SilentlyContinue }
+$usedAccounts = Get-UsedAccounts
+$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
+
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
 Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   User: $meName"
 
@@ -484,7 +516,7 @@ if (-not $isDC) {
                 Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
             }
         }
-        Say '  Note: if your own password is now past the 60-day max age, Windows will ask you to change it at next sign-in.' 'DarkGray'
+        Say '  Note: other users whose password is older than 60 days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords).' 'DarkGray'
     }
 } else {
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
@@ -506,6 +538,20 @@ if (-not $isDC) {
 Step 'Finish'
 if (-not $DryRun) {
     Run 'gpupdate /force' { gpupdate /force | Out-Null }
+    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
+    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
+    # Its password stays the same; only its age starts again today.
+    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
+        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
+        Run "$n ($($usedAccounts[$n])): the password was older than the new 60-day limit, so its 60 days start today and it can still sign in" {
+            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
+            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
+            if (Test-PasswordExpired $n) {
+                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
+                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
+            }
+        }
+    }
     $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
     Say "Log and backups: $backup" 'Cyan'
 }

@@ -15,6 +15,11 @@
         akim
         bwong
 
+     "name:password" lines work too; only the name is used. If the README really
+     allows no standard users, write  none  under [users]. Without any names there,
+     unlisted accounts are only reported, never offered for deletion: some READMEs
+     authorise people by role (see each account's description), not by name.
+
   2. Run:   .\Users.ps1 -ListFile .\users.txt
      It prints: unauthorized users, missing users, people who are admins but
      should not be, authorized admins who are not admins, disabled authorized users.
@@ -50,23 +55,49 @@ $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # ---------------------------------------------------------------- parse README list
 $admins = New-Object System.Collections.Generic.List[string]
 $users  = New-Object System.Collections.Generic.List[string]
-$mode = ''
+$mode = ''; $noUsers = $false
+$listText = Get-Content $ListFile -Raw
 foreach ($raw in Get-Content $ListFile) {
-    $line = $raw.Trim()
+    $line = ($raw.Trim() -replace '^[\u2022*\-]\s+', '').Trim()   # a copied bullet point
     if (-not $line -or $line.StartsWith('#')) { continue }
-    if ($line -match '^(\[(admins?|administrators?)\]|authorized\s+admin(istrator)?s?\b.*)$') { $mode = 'admins'; continue }   # also accepts the README's own "Authorized Administrators:" line
-    if ($line -match '^(\[users?\]|authorized\s+users?\b.*)$') { $mode = 'users'; continue }
-    if ($line -match '^(?i)password') { continue }
-    $name = ($line -replace '\(you\)', '').Trim()
+    # Headers: [admins] / [users], or the README's own lines: "Authorized Administrators:", "Authorized Administrators (user:password):",
+    # "Domain Admins:", "Authorized Users:". The section title "Authorized Administrators and Users" is not a header.
+    if ($line -match '^(?i)(\[(admins?|administrators?)\]|authorized\s+(domain\s+|local\s+)?admin(istrator)?s?\s*(\([^)]*\))?\s*:?|((domain|local|enterprise)\s+)?admin(istrator)?s\s*:)$') { $mode = 'admins'; continue }
+    if ($line -match '^(?i)(\[users?\]|authorized\s+(standard\s+|domain\s+|local\s+)?users?\s*(\([^)]*\))?\s*:?|((standard|domain|regular|local)\s+)?users\s*:)$') { $mode = 'users'; continue }
+    if ($line -match '^(?i)authorized\s+admin') { continue }
+    # The next part of the README: everything after it is not a name
+    if ($line -match '^(?i)(critical\s+services?|competition\s+(guidelines?|scenario|info(rmation)?)|forensics?\s+questions?|unique\s+identifier)\s*:?$') { $mode = 'end' }
+    if ($mode -eq 'end' -or $line -match '^(?i)password') { continue }
+    if ($mode -eq 'users' -and $line -match '^(?i)\(?none\)?$') { $noUsers = $true; continue }
+    # READMEs put notes in the list: "saturnalorbit (Hey, that's not...", "(I had to change it again - Ian)".
+    # Keep the name before any comment; skip lines that cannot be an account name.
+    $name = ($line -replace '(?i)\(you\)', '').Trim()
+    if ($name -match '^[\(\[]') { continue }
+    if ($name -match '^([^:]+?)\s*:\s*(\S.*)$') {   # frodo:Pa$$w0rd10   or   Username: frodo
+        $left = $Matches[1]; $right = $Matches[2]
+        if ($left -match '^(?i)(notes?|important|warning|hint|groups?|roles?|title|e-?mail|department|description|full ?name|https?)$') { continue }
+        $name = if ($left -match '^(?i)(user( ?name)?|account( name)?|log(in|on)( name)?|name)$') { $right } else { $left }
+    }
+    $name = ($name -split '\s*[\(\[]', 2)[0].Trim()
     if (-not $name) { continue }
-    if ($mode -eq 'admins') { $admins.Add($name) } elseif ($mode -eq 'users') { $users.Add($name) }
+    if ($name -match '["/\\\[\]:;|=,+*?<>]' -or ($name -split '\s+').Count -gt 3) {
+        Write-Host "Line '$line' does not look like an account name - ignored" -ForegroundColor Yellow; continue
+    }
+    if ($mode -eq 'admins') { if ($admins -inotcontains $name) { $admins.Add($name) } } elseif ($mode -eq 'users') { if ($users -inotcontains $name) { $users.Add($name) } }
     else { Write-Host "Line '$line' is above any [admins]/[users] header - ignored" -ForegroundColor Yellow }
 }
 $authorized = @($admins) + @($users)
 Write-Host "README: $($admins.Count) admins, $($users.Count) standard users" -ForegroundColor Cyan
 if ($admins.Count -eq 0) { Write-Host 'No [admins] section found - stopping so nobody gets demoted by mistake.' -ForegroundColor Red; exit 1 }
+$reportOnly = ($users.Count -eq 0 -and -not $noUsers)
+if ($reportOnly) {
+    Write-Host 'No standard user names in the list. Some READMEs authorise people by ROLE or department instead of by name, so unlisted accounts are shown with their description but NOT offered for deletion.' -ForegroundColor Yellow
+    Write-Host 'If the README names its users, add them under [users]. If it really allows no standard users, write  none  under [users].' -ForegroundColor Yellow
+}
 
 function In-List([string]$n, $list) { return @($list | Where-Object { $_ -ieq $n }).Count -gt 0 }
+# Safety net: an account named anywhere in the list file is never offered for deletion, even if it was not read as a name.
+function In-ReadmeText([string]$n) { return $listText -match ('(?im)(^|[\s,])' + [regex]::Escape($n) + '($|[\s,(\[])') }
 function Ask([string]$q) {
     if (-not $Apply) { return $false }
     $a = Read-Host "$q [y/N]"
@@ -80,6 +111,22 @@ function New-StrongPassword {
     return -join ($chars | Sort-Object { Get-Random })
 }
 $skipRid = '-(500|501|502|503|504)$'   # Administrator, Guest, krbtgt, DefaultAccount, WDAGUtilityAccount
+$appUserRx = '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET|MSOL_.*|HealthMailbox.*|SM_[0-9a-f]+|SQLServer.*User.*)$'   # accounts a program made for itself: IME_* is MailEnable (System Hardening 9), IUSR is IIS, MSOL_ is Entra Connect
+$svcUsers = @{}   # account name -> the services that sign in with it
+foreach ($sv in Get-CimInstance Win32_Service) { $who = "$($sv.StartName)"; if ($who -and $who -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $who = ($who -split '\\')[-1] -replace '@.*$', ''; $svcUsers[$who] = "$($svcUsers[$who]) $($sv.Name)".Trim() } }
+# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
+function Get-IisAccounts {
+    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
+    $where = 'IIS'
+    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
+        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
+        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+    }
+    return $found
+}
+$iisUsers = Get-IisAccounts
+function Get-AppUse([string]$acct) { if ($iisUsers.ContainsKey($acct)) { return "signs in for $($iisUsers[$acct])" }; if ($svcUsers.ContainsKey($acct)) { return "runs the service $($svcUsers[$acct])" }; if ($acct -match $appUserRx) { return "belongs to a program" }; return '' }
 $changes = 0
 $deleted = New-Object 'System.Collections.Generic.HashSet[string]'   # SIDs deleted in this run
 $created = New-Object 'System.Collections.Generic.List[string]'      # names created in this run
@@ -98,8 +145,11 @@ if (-not $isDC) {
     foreach ($u in $local) {
         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid) { continue }
         if (-not (In-List $u.Name $authorized)) {
-            Write-Host "[!] $($u.Name)  (enabled: $($u.Enabled))" -ForegroundColor Red
-            if (Ask "    Delete local user '$($u.Name)'?") { Remove-LocalUser -SID $u.SID; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
+            if (In-ReadmeText $u.Name) { Write-Host "[?] $($u.Name) was not read as a name, but it is in your list file - check by hand (not offered for deletion)" -ForegroundColor Yellow; continue }
+            $use = Get-AppUse $u.Name
+            if ($use) { Write-Host "[?] $($u.Name) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
+            Write-Host "[!] $($u.Name)  (enabled: $($u.Enabled))$(if ($u.Description) { "  description: $($u.Description)" })" -ForegroundColor Red
+            if (-not $reportOnly -and (Ask "    Delete local user '$($u.Name)'?")) { Remove-LocalUser -SID $u.SID; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
         }
     }
 
@@ -128,7 +178,7 @@ if (-not $isDC) {
             Write-Host "[!] $($m.Name) is an administrator but not a README admin" -ForegroundColor Red
             if (Ask "    Remove '$($m.Name)' from Administrators?") {
                 Remove-LocalGroupMember -Group $adminGroup -Member $m
-                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID }
+                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID.Value }
                 Write-Host '    removed' -ForegroundColor Green; $changes++
             }
         }
@@ -161,6 +211,7 @@ if (-not $isDC) {
         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
         if (Ask "Give every authorized user except '$me' a new random password (saved to $pwFile)?") {
             foreach ($u in Get-LocalUser | Where-Object { $_.SID.Value -notmatch $skipRid -and $_.SID.Value -ne $meSid -and (In-List $_.Name $authorized) -and -not (In-List $_.Name $created) }) {
+                $use = Get-AppUse $u.Name; if ($use) { Write-Host "    $($u.Name) NOT changed: it $use, which has the old password saved. Change it in both places by hand." -ForegroundColor Yellow; continue }
                 $pw = New-StrongPassword
                 Set-LocalUser -SID $u.SID -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
                 "$($u.Name)`t$pw" | Out-File $pwFile -Append -Encoding UTF8
@@ -172,15 +223,18 @@ if (-not $isDC) {
 else {
     # ============================================================ ACTIVE DIRECTORY
     Import-Module ActiveDirectory
-    $adUsers = Get-ADUser -Filter * -Properties Enabled
+    $adUsers = Get-ADUser -Filter * -Properties Enabled, Description
     $adminGroups = 'Administrators','Domain Admins','Enterprise Admins','Schema Admins'
 
     Write-Host "`n--- AD users NOT in the README" -ForegroundColor Cyan
     foreach ($u in $adUsers) {
         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $u.SamAccountName -ieq $me) { continue }
         if (-not (In-List $u.SamAccountName $authorized)) {
-            Write-Host "[!] $($u.SamAccountName)  ($($u.Name), enabled: $($u.Enabled))" -ForegroundColor Red
-            if (Ask "    Delete AD user '$($u.SamAccountName)'?") { Remove-ADUser -Identity $u -Confirm:$false; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
+            if (In-ReadmeText $u.SamAccountName) { Write-Host "[?] $($u.SamAccountName) was not read as a name, but it is in your list file - check by hand (not offered for deletion)" -ForegroundColor Yellow; continue }
+            $use = Get-AppUse $u.SamAccountName
+            if ($use) { Write-Host "[?] $($u.SamAccountName) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
+            Write-Host "[!] $($u.SamAccountName)  ($($u.Name), enabled: $($u.Enabled))$(if ($u.Description) { "  description: $($u.Description)" })" -ForegroundColor Red
+            if (-not $reportOnly -and (Ask "    Delete AD user '$($u.SamAccountName)'?")) { Remove-ADUser -Identity $u -Confirm:$false; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
         }
     }
 
@@ -242,6 +296,7 @@ else {
         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
         if (Ask "Give every authorized AD user except '$me' a new random password (saved to $pwFile)?") {
             foreach ($u in $adUsers | Where-Object { $_.SID.Value -notmatch $skipRid -and $_.SamAccountName -ine $me -and (In-List $_.SamAccountName $authorized) -and -not (In-List $_.SamAccountName $created) }) {
+                $use = Get-AppUse $u.SamAccountName; if ($use) { Write-Host "    $($u.SamAccountName) NOT changed: it $use, which has the old password saved. Change it in both places by hand." -ForegroundColor Yellow; continue }
                 $pw = New-StrongPassword
                 Set-ADAccountPassword -Identity $u -Reset -NewPassword (ConvertTo-SecureString $pw -AsPlainText -Force)
                 "$($u.SamAccountName)`t$pw" | Out-File $pwFile -Append -Encoding UTF8
