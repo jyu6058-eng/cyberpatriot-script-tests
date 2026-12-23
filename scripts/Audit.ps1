@@ -822,7 +822,7 @@ foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-W
 # On Windows Server, Defender is a feature that can be uninstalled outright (then WinDefend and every Mp* cmdlet are gone).
 $wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
 if ($wdFeat -and -not $wdFeat.Installed) { Flag "The Microsoft Defender FEATURE is uninstalled (state: $($wdFeat.InstallState)). Fix: Install-WindowsFeature Windows-Defender, then reboot (Harden.ps1 does this)" }
-$pref = Get-MpPreference
+$pref = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($n in 'ExclusionPath','ExclusionProcess','ExclusionExtension','ExclusionIpAddress') {
     if ($pref.$n) { Check "Defender $n : $($pref.$n -join '; ')   (remove unless it is the scoring engine, e.g. C:\aeacus on some practice images)" }
 }

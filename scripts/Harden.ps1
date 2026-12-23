@@ -719,7 +719,7 @@ if ($defReady) {
         Add-MpPreference -AttackSurfaceReductionRules_Ids @($asr.Keys) -AttackSurfaceReductionRules_Actions @($asr.Keys | ForEach-Object { 'Enabled' }) -ErrorAction Stop
     }
 }
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 # An extension exclusion for a program or script type makes Defender ignore every such file (KaliPatriot's
 # Windows 10 image excluded .exe). No scoring engine needs one, so these go; path exclusions stay for you to judge.
 foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('.') -match '^(?i)(exe|dll|ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|scr|com|msi|sys|cpl|lnk|jar)$' }) {
@@ -728,7 +728,7 @@ foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('
 }
 # An exclusion for ONE program that is not signed is how malware whitelists itself (Beyond Journey's End: rvlkl.exe in
 # System32, excluded as a path and as a process). Folder exclusions stay: a scoring engine may need one.
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($kind in 'ExclusionPath', 'ExclusionProcess') {
     foreach ($x in @($ex.$kind) | Where-Object { $_ -and $_ -match '(?i)\.(exe|dll|ps1|bat|cmd|vbs|js|scr|sys|com|hta)$' -and $_ -notmatch $engineRx }) {
         $xe = [Environment]::ExpandEnvironmentVariables($x)
@@ -742,7 +742,7 @@ foreach ($x in @($ex.ExclusionPath) | Where-Object { $_ -match '^[A-Za-z]:\\?$' 
     $x2 = $x
     Run "remove Defender exclusion of the whole $x2 drive (Defender would scan nothing there)" { Remove-MpPreference -ExclusionPath $x2 -ErrorAction Stop }
 }
-$ex = Get-MpPreference
+$ex = Get-MpPreference -ErrorAction SilentlyContinue
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Other Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
     Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"  (or -ExclusionProcess / -ExclusionExtension)' 'Yellow'
