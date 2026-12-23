@@ -918,15 +918,22 @@ function Get-KeySddl([string]$sub) {
     try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
           $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
 }
-if ((Get-KeySddl $evKey) -notmatch '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)') {
-    foreach ($sub in @($evKey, "$evKey\Security")) {
-        $sub2 = $sub
-        Run "registry key $sub2 was closed to the Event Log service: permissions put back as in a clean Server 2022" {
-            $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub2, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions')
-            if (-not $k) { throw 'cannot open it. In regedit: right-click the key > Permissions > Advanced > take ownership, then give Authenticated Users Read' }
-            $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm($evStock[$sub2], 'Access'); $k.SetAccessControl($acl); $k.Close()
-            if ((Get-KeySddl $sub2) -notmatch '\(A;[^;]*;KR;;;') { throw 'the permissions did not change' }
-        }
+# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
+function Invoke-AsSystem([string]$code) {
+    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
+    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
+    try {
+        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
+    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
+}
+$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
+if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) {
+    Run 'the Event Log registry key was closed to the Event Log service: permissions put back as in a clean Server 2022' {
+        Invoke-AsSystem (@($evKey, "$evKey\Security" | ForEach-Object { "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$_', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetSecurityDescriptorSddlForm('$($evStock[$_])', 'Access'); `$k.SetAccessControl(`$a); `$k.Close()" }) -join "`r`n")
+        if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) { throw 'the permissions did not change. In regedit: right-click the key > Permissions > Advanced > take ownership (tick "Replace owner on subcontainers"), then give Authenticated Users Read' }
     }
 }
 $must = [ordered]@{ 'EventLog'='Automatic'; 'MpsSvc'='Automatic'; 'BFE'='Automatic'; 'LanmanWorkstation'='Automatic' }
