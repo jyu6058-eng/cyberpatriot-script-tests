@@ -30,6 +30,27 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
 Docker containers and checks the result. Not covered: running services (containers have no systemd), a real
 desktop session and `dist-upgrade`.
 
+## Linux: `scripts/ccp-evidence.py`
+
+Collects evidence for forensics questions and "secure this system" challenges, such as Boeing-themed practice
+images. It fixes nothing and does not claim to know the answers: it prints what it finds, and you decide.
+Needs only Python 3.8 or newer. **Practice only**, for the same reason as above.
+
+    sudo python3 scripts/ccp-evidence.py                          # everything
+    sudo python3 scripts/ccp-evidence.py --only questions,files   # sections: questions files programs system hashes
+    sudo python3 scripts/ccp-evidence.py --wordlist rockyou.txt   # words to try on the hashes it finds
+    sudo python3 scripts/ccp-evidence.py --out report.txt         # also save the report
+
+Run it **before** `ccp-script.sh --apply`, which can remove evidence. It opens files for reading only, starts no
+other program (so it never runs anything it finds) and skips the folders of scoring software. The report can contain
+passwords and typed commands from the image, so treat it as private.
+
+It cannot tell you what a program *does*: a predictable code, a missing permission check or a MITRE ATT&CK number
+still needs a person to try the program and think. Settings that are merely weak are the job of `ccp-script.sh --audit`.
+
+`python3 tests/linux/evidence.py` plants a fake disk in a temporary folder and checks the report. It needs no root
+rights or Docker. Not covered: a complete desktop installation, where more harmless files will be listed.
+
 ## FreeBSD 14: `scripts/ccp-freebsd.sh`
 
 The same idea for FreeBSD, written from scratch in plain `sh` for FreeBSD's own tools (pw, pf, sysrc,
