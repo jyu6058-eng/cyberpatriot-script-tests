@@ -166,6 +166,30 @@ function Run([string]$what, [scriptblock]$action) {
     try { & $action; Say "  $what" 'Green' } catch { Say "  FAILED: $what - $($_.Exception.Message)" 'Red' }
 }
 
+# What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
+function Get-WebAnswer([string]$url, [string]$hostName) {
+    try {
+        $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
+        $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
+    } catch {
+        $we = $_.Exception; while ($we -and $we -isnot [Net.WebException]) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]([Net.HttpWebResponse]$we.Response).StatusCode; $we.Response.Close(); return @{ Code = $code; Text = "$code" } }
+        return @{ Code = 0; Text = "no answer ($($_.Exception.GetBaseException().Message))" }
+    }
+}
+function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.0.5:8080:www.example.com
+    foreach ($bd in @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })) {
+        if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
+    }
+}
+function Get-AllWebAnswers {
+    $all = [ordered]@{}
+    if ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -ne 'Running') { return $all }
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    foreach ($site in Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue) { foreach ($ad in Get-SiteAddresses $site) { $all["$($site.Name) $($ad.Url) $($ad.HostName)".Trim()] = Get-WebAnswer $ad.Url $ad.HostName } }
+    return $all
+}
+
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
 Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   OS: $($osInfo.Caption) build $($osInfo.BuildNumber)   User: $meName"
 if ($productType -ne 1 -and [int]$osInfo.BuildNumber -ne 20348) { Say '  Tuned for Server 2022 (build 20348); nearly every step also applies to Server 2016/2019/2025.' 'Yellow' }
@@ -193,6 +217,8 @@ if (-not $DryRun) {
     Say '  To undo audit policy:    auditpol /restore /file:"<backup>\auditpol-before.csv"' 'DarkGray'
     Say '  To undo a registry key:  reg import "<backup>\<name>.reg"' 'DarkGray'
 } else { Say '  (skipped in dry run)' 'Yellow' }
+
+$webBefore = Get-AllWebAnswers   # compared again at the end: hardening must not take a web site down
 
 # ------------------------------------------------------------------ 0b. missing core tools
 # A "broken" image can delete Windows tools (My Little Pony deleted cmd.exe). sfc restores one file from Windows' own store.
@@ -1179,6 +1205,16 @@ if (-not $DryRun) {
             if ($i -ge 0) { $gpr[$i..([Math]::Min($i + 14, $gpr.Count - 1))] | Where-Object { $_.Trim() } | ForEach-Object { Say "    $($_.Trim())" 'Yellow' } }
             Say '  Look in gpmc.msc at Default Domain Policy: Scope (links, security filtering, WMI filter) and Details (GPO status). Event Viewer > Application, source SceCli, shows security policy errors.' 'Yellow'
         }
+    }
+    if ($webBefore.Count) {
+        $webAfter = Get-AllWebAnswers
+        foreach ($w in $webBefore.Keys) {
+            $b4 = $webBefore[$w]; $now = $webAfter[$w]
+            if (-not $now) { continue }
+            if ($b4.Code -ge 200 -and $b4.Code -lt 400 -and ($now.Code -eq 0 -or $now.Code -ge 400)) { Say "  WARNING: the web site $w worked before Harden ($($b4.Text)) and now answers: $($now.Text). If the README needs it, undo the IIS step first." 'Red' }
+            else { Say "  web site ${w}: $($b4.Text) before, $($now.Text) now" 'DarkGray' }
+        }
+        Say '  Check the web sites once more AFTER the reboot (Audit.ps1 shows what each one answers).' 'Yellow'
     }
     Say "Log and backups: $backup" 'Cyan'
 }

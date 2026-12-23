@@ -193,6 +193,7 @@ Rec 'Users.ps1' 'carol (name followed by a comment) kept and enabled' ([bool](U 
 if (Planted 'user-hacker-admin')   { Rec 'Users.ps1' 'Unauthorized admin "hacker" deleted' (-not (U 'hacker')) }
 if (Planted 'user-svc$-hidden')    { Rec 'Users.ps1' 'Hidden user "svc$" deleted' (-not (U 'svc$')) }
 if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" kept but no longer an admin' ((U 'akim') -and ($admins -notcontains 'akim')) }
+if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" (was only in Administrators) is in Users now' ([bool](Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.Name -like '*\akim' })) }
 if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
@@ -208,6 +209,8 @@ $diffU = @(Compare-Object $preU $postU)
 Rec 'Users.ps1' 'Dry run changed nothing' ($diffU.Count -eq 0) (($diffU | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 
 # ---------------------------------------------------------------- 3. Harden.ps1 real state
+Rec 'Audit detects' 'Shows what the web site answers' (Has $after "\[ok\] Site 'Default Web Site' answers http://localhost:80/: 200")
+Rec 'Harden.ps1' 'Web site checked before and after, and still works' ((Has (Read-Report out\harden-1.txt) 'web site Default Web Site http://localhost:80/: 200 before, 200 now') -and -not (Has (Read-Report out\harden-1.txt) 'WARNING: the web site'))
 Rec 'Harden.ps1' '-MinPasswordLength 10 is used' (Has (Read-Report out\harden-dryrun.txt) 'length 10, history')
 if (Planted 'user-blankpw') { Rec 'Harden.ps1' 'User with a blank password: password now expires' ([bool](Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) }
 $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-post-dry.txt)

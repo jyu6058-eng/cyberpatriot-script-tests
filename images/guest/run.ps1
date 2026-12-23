@@ -152,6 +152,36 @@ function Snap([string]$tag) {
     Get-Process | Where-Object { $_.Name -match '(?i)phocus|aeacus|scor|ccs|minos' } | ForEach-Object { Log "  engine process: $($_.Name) pid $($_.Id)" }
 }
 
+# What the critical services really answer, with the reason when they do not (IIS logs have the exact error code)
+function Probe([string]$tag) {
+    $L = New-Object System.Collections.Generic.List[string]
+    $j = Start-Job -ScriptBlock {
+        foreach ($u in 'http://localhost:80/', 'http://127.0.0.1:80/', 'http://[::1]:80/') {
+            $t0 = Get-Date
+            try { $r = [Net.HttpWebRequest]::Create($u); $r.Timeout = 20000; $r.Proxy = $null; $r.AllowAutoRedirect = $false; $a = $r.GetResponse(); "$u -> $([int]$a.StatusCode) $($a.ContentLength) bytes in $([int]((Get-Date) - $t0).TotalMilliseconds) ms"; $a.Close() }
+            catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $w = $_.Exception.InnerException; "$u -> FAILED $(if ($w -and $w.Response) { [int]$w.Response.StatusCode }) $($e.Message) in $([int]((Get-Date) - $t0).TotalMilliseconds) ms" }
+        }
+        try { $x = Invoke-WebRequest -Uri 'http://localhost:80/' -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop; "Invoke-WebRequest -> $($x.StatusCode)" } catch { "Invoke-WebRequest -> $($_.Exception.Message)" }
+        Import-Module WebAdministration -ErrorAction SilentlyContinue
+        Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue | ForEach-Object { "site $($_.Name) [$($_.State)] pool=$($_.applicationPool) path=$($_.physicalPath)" }
+        Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { "pool $($_.Name) [$($_.State)]" }
+        Get-ChildItem C:\inetpub\wwwroot -Force -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object { "wwwroot $($_.Name) $($_.Length) $($_.LastWriteTime)" }
+    }
+    if (Wait-Job $j -Timeout 120) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
+    Remove-Job $j -Force -ErrorAction SilentlyContinue
+    foreach ($g in 'C:\inetpub\logs\LogFiles\W3SVC*\*.log', "$env:windir\System32\LogFiles\HTTPERR\*.log") {
+        $f = Get-ChildItem $g -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($f) { $L.Add("-- $($f.FullName)"); try { $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $all = $sr.ReadToEnd() -split "`r?`n" | Where-Object { $_ }; $sr.Close(); $all | Select-Object -Last 8 | ForEach-Object { $L.Add("   $_") } } catch { $L.Add("   $($_.Exception.Message)") } }
+    }
+    foreach ($n in 'MpsSvc', 'EventLog') {
+        $L.Add("-- service $n"); foreach ($c in "queryex $n", "qc $n", "sdshow $n", "start $n") { $L.Add("sc $c"); & sc.exe ($c -split ' ') 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") } }
+        & reg.exe query "HKLM\SYSTEM\CurrentControlSet\Services\$n" /s 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") }
+    }
+    $L.Add('-- winevt'); & icacls.exe "$env:windir\System32\winevt\Logs" 2>&1 | ForEach-Object { $L.Add("   $_") }
+    $L | Set-Content "$out\probe-$tag.txt" -Encoding UTF8
+    $L | Where-Object { $_ -match '^http|^Invoke' } | ForEach-Object { Log "  [$tag] $_" }
+}
+
 function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '') {
     $code = "$prelude & ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
     $enc  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
@@ -205,24 +235,27 @@ function Get-KeepArg {
 }
 
 $steps = @(
-    @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot' } }
+    @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot'; Probe 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
     @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
-    @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden' } }
+    @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
     @{ n = 'reboot';        a = { Log 'rebooting (Harden asks for a reboot)'; $script:rebooting = $true } }
-    @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot' } }
+    @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot'; Probe 'after-reboot' } }
     @{ n = 'audit-after';   a = { Run-Script 'audit-after' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-after' } }
     @{ n = 'cleanup';       a = { Run-Script 'cleanup' 'Cleanup.ps1' "-Apply -ScanMinutes 12 $(Get-KeepArg)" 50 $flaggedOnly } }
     @{ n = 'snap-cleanup';  a = { Start-Sleep 300; Save-Services 'after-cleanup'; Snap 'after-cleanup' } }
     # A second Harden, because a planted task that ran until Cleanup may have switched settings back
     @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "-SkipFeatures$(if ((Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue) -match '(?i)minimum password length to exactly (\d+)') { " -MinPasswordLength $($Matches[1])" })" 30 } }
-    @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2' } }
+    @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
     @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
+
+# Control run: the same image, restarted without running any script, to tell our effects from the image's own
+if (Test-Path "$base\control.txt") { $steps = @($steps | Where-Object { $_.n -in 'snap-boot', 'reboot', 'snap-reboot', 'finish' }) }
 
 # state: "<next step index> <attempts at that step>"
 $idx = 0; $tries = 0

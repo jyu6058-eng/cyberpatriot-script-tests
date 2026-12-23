@@ -216,7 +216,7 @@ if (-not $isDC) {
             Write-Host "[!] $($m.Name) is an administrator but not a README admin" -ForegroundColor Red
             if (Ask "    Remove '$($m.Name)' from Administrators?") {
                 Change 'removed' { Remove-LocalGroupMember -Group $adminGroup -Member $m -ErrorAction Stop } { -not (Get-LocalGroupMember -Group $adminGroup -ErrorAction Stop | Where-Object { $_.SID -eq $m.SID }) }
-                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID }
+                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Change 'added to Users, so they can still sign in' { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID.Value -ErrorAction Stop } { Get-LocalGroupMember -SID 'S-1-5-32-545' -ErrorAction Stop | Where-Object { $_.SID -eq $m.SID } } }
             }
         }
     }

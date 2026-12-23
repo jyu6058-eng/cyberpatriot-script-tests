@@ -74,6 +74,23 @@ function Is-Engine([string]$p) { return ($p -match $engineRx) }
 trap { Out-Line "[?] One check stopped with an error and was skipped: $($_.Exception.Message)" 'Yellow'; continue }
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
 
+# What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
+function Get-WebAnswer([string]$url, [string]$hostName) {
+    try {
+        $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
+        $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
+    } catch {
+        $we = $_.Exception; while ($we -and $we -isnot [Net.WebException]) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]([Net.HttpWebResponse]$we.Response).StatusCode; $we.Response.Close(); return @{ Code = $code; Text = "$code" } }
+        return @{ Code = 0; Text = "no answer ($($_.Exception.GetBaseException().Message))" }
+    }
+}
+function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.0.5:8080:www.example.com
+    foreach ($bd in @($site.Bindings.Collection | Where-Object { $_.protocol -eq 'http' })) {
+        if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
+    }
+}
+
 # ---------------------------------------------------------------- preflight
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
@@ -1516,6 +1533,13 @@ if (Get-Service W3SVC) {
         $n = $site.Name; $ps = "IIS:\Sites\$n"
         $bind = ($site.Bindings.Collection | ForEach-Object { "$($_.protocol) $($_.bindingInformation)" }) -join '; '
         Info "    Site '$n' -> $($site.PhysicalPath)  [$bind]"
+        if ([string]$site.State -eq 'Stopped') { Flag "Site '$n' is STOPPED. If the README needs it, start it: Start-WebSite '$n'" }
+        elseif ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            foreach ($ad in Get-SiteAddresses $site) {
+                $an = Get-WebAnswer $ad.Url $ad.HostName; $line = "Site '$n' answers $($ad.Url)$(if ($ad.HostName) { " ($($ad.HostName))" }): $($an.Text)"
+                if ($an.Code -ge 200 -and $an.Code -lt 400) { Good $line } elseif ($an.Code -in 401, 403, 404) { Check "$line   (is this what visitors should get?)" } else { Flag "$line   The site is DOWN: a critical service that does not answer costs points" }
+            }
+        }
         if ($bind -match 'http') {
             if (Get-IISVal (Get-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -PSPath $ps)) { Flag "Site '$n': directory browsing is ON" }
             if ([string](Get-IISVal (Get-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -PSPath $ps)) -eq 'Detailed') { Flag "Site '$n': detailed error pages are shown to everyone" }

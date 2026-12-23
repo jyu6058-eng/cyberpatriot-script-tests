@@ -67,7 +67,7 @@ Plant 'lgpo-planted' {
 $pw = ConvertTo-SecureString 'Plant!Passw0rd#2026' -AsPlainText -Force
 Plant 'user-hacker-admin'   { New-LocalUser -Name hacker -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member hacker }
 Plant 'user-svc$-hidden'    { New-LocalUser -Name 'svc$' -Password $pw -Description 'hidden' | Out-Null }
-Plant 'user-akim-admin'     { New-LocalUser -Name akim -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member akim; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member akim }
+Plant 'user-akim-admin'     { New-LocalUser -Name akim -Password $pw | Out-Null; Remove-LocalGroupMember -SID 'S-1-5-32-545' -Member akim -ErrorAction SilentlyContinue; Add-LocalGroupMember -SID 'S-1-5-32-544' -Member akim }
 Plant 'user-mlee-notadmin'  { New-LocalUser -Name mlee -Password $pw | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member mlee }
 Plant 'user-carol-disabled' { New-LocalUser -Name carol -Password $pw -Disabled | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member carol }
 Plant 'user-lookalike'      { New-LocalUser -Name 'mr.stevenson' -Password $pw -FullName 'Mr. Stevenson' | Out-Null }   # README lists stanley.stevenson

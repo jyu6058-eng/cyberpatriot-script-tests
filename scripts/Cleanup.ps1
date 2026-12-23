@@ -169,7 +169,7 @@ function Split-Command([string]$cmd) {
     $x = $cmd -split '\s+', 2
     return @{ Exe = $x[0]; Args = "$($x[1])" }
 }
-function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMware') {
+function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMware|Broadcom') {
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
     $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
     return ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $who)
@@ -237,6 +237,7 @@ function Get-UninstallPlan($prog) {
     if (-not $prog.Uninstall) { return $null }
     $c = Split-Command $prog.Uninstall
     if ((Split-Path $c.Exe -Leaf) -match '(?i)^unins\d+\.exe$') { return @{ Exe = $c.Exe; Args = "$($c.Args) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(); Silent = $true } }   # Inno Setup
+    if ((Split-Path $c.Exe -Leaf) -ieq 'icarus.exe') { return @{ Exe = $c.Exe; Args = "$($c.Args) /silent".Trim(); Silent = $true; Window = $c.Args } }   # CCleaner 7, Avast, AVG
     if (Test-Nsis $c.Exe) { return @{ Exe = $c.Exe; Args = "$($c.Args) /S".Trim(); Silent = $true; Window = $c.Args } }
     return @{ Exe = $c.Exe; Args = $c.Args; Silent = $false }
 }
@@ -266,7 +267,7 @@ if (Want 'software') {
     $list = @()
     foreach ($prog in Get-Programs) {
         $bad = $prog.Name -match "(?i)$badWords"
-        if (-not $bad -and ($prog.Publisher -match '(?i)^(Microsoft|VMware)' -or $prog.Hidden)) { continue }
+        if (-not $bad -and ($prog.Publisher -match '(?i)^(Microsoft|VMware)' -or $prog.Name -eq 'VMware Tools' -or $prog.Hidden)) { continue }
         $word = Get-KeepWord @($prog.Name) @($progWords.Keys | Where-Object { $prog.Name -match "(?i)$_" } | ForEach-Object { $progWords[$_] })
         if ($word) { Say "    keep: $($prog.Name)  (-Keep $word)" 'DarkGray'; continue }
         $list += New-Entry ("{0} {1}  ({2}){3}" -f $prog.Name, $prog.Version, $(if ($prog.Publisher) { $prog.Publisher } else { 'no publisher' }), $(if ($prog.Hidden) { '  HIDDEN from Settings > Apps' })) $bad $prog
@@ -420,7 +421,7 @@ if (Want 'startup') {
             if ($word) { Say "    keep: $name = $data  (-Keep $word)" 'DarkGray'; continue }
             $exe = (Split-Command $data).Exe
             $bad = $exe -match $shellRx -or $data -match $badDirRx -or $data -match $scriptRx -or "$name $exe" -match "(?i)$badWords" -or ($exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft'))
-            if (-not $bad -and (Test-Signed $exe 'Microsoft|VMware')) { Say "    normal: $name = $data" 'DarkGray'; continue }
+            if (-not $bad -and (Test-Signed $exe 'Microsoft|VMware|Broadcom')) { Say "    normal: $name = $data" 'DarkGray'; continue }
             $list += New-Entry "$(ConvertTo-RegPath $key)  $name = $data" $bad @{ Kind = 'reg'; Key = $key; Name = $name; Cmd = $data }
         }
     }
@@ -483,6 +484,7 @@ if (Want 'tasks') {
             elseif ($exe -match $badDirRx -or $arg -match $badDirRx) { $why = 'runs from a public or temporary folder' }
             elseif ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$' -or $arg -match '(?i)-enc(odedcommand)?\b|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression') { $why = 'runs a shell or script' }
             elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
+            elseif (-not $inMs -and $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft')) { $why = 'a program in the Windows folder that is not from Microsoft' }   # New York Times: Desktop Goose
         }
         if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
         $word = Get-KeepWord @($t.TaskName)
@@ -687,6 +689,6 @@ if ($Apply) {
 } else {
     Say "  Preview only: $script:found item(s) listed, nothing changed. Run again with -Apply to choose what to fix." 'Cyan'
 }
-$unused = @($Keep | Where-Object { -not $script:keepUsed[$_] })
+$unused = @($Keep | Where-Object { -not $script:keepUsed[$_] -and -not ($_ -match '\\' -and (Test-Path -LiteralPath $_)) })   # a real folder with nothing to protect in it is not a typo
 if ($unused.Count -and $Only.Count -eq 0) { Say "  These -Keep words matched nothing here. Check the spelling: $($unused -join ', ')" 'Yellow' }
 Say '  Still by hand: application updates, Firefox and OpenSSH settings, WMI subscriptions, the hosts file, and the rest of the Audit.ps1 report.' 'Cyan'

@@ -375,6 +375,8 @@ os.makedirs(dst, exist_ok=True)
 for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+if os.environ.get('CONTROL', '') == '1':
+    open(os.path.join(dst, 'control.txt'), 'w').write('no scripts, only a restart')
 open(os.path.join(dst, 'keep.txt'), 'w', encoding='utf-8').write(KEEP)
 with open(os.path.join(dst, 'report-candidates.txt'), 'w', encoding='utf-8-sig') as f:
     f.write('\r\n'.join(winpath(c) for c in cands if re.search(r'(?i)\.(html?|txt|json|xml)$', c)))
