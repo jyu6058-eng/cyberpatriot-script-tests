@@ -319,9 +319,11 @@ lockout)
   echo 'root:Root!Pass2026x' | chpasswd -c SHA512; echo 'Defaults rootpw' > /etc/sudoers.d/92-r; chmod 440 /etc/sudoers.d/92-r
   run 'Lock the root' --apply --only users; check "root is not locked while sudo asks for root's password" grep -q '^root:\$' /etc/shadow
   rm /etc/sudoers.d/92-r; run 'Lock the root' --apply --only users; check "...without that rule it is" grep -q '^root:!' /etc/shadow
-  unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\n' > /root/t.conf
+  unset SUDO_USER; mkdir -p /run/sshd; /usr/sbin/sshd; printf 'AUTHORIZED_ADMINS="alice"\nCRITICAL_SERVICES="apache2"\n' > /root/t.conf
   run NOPE --apply --yes --only firewall
   check "--yes does not close a running SSH without asking" out 'Enforce UFW.*\[y/N\]'
+  sed -i '/CRITICAL/d' /root/t.conf; run . --apply --yes --only firewall
+  check "...and not at all while the critical services are unknown" no sh -c 'grep -q "Enforce UFW" /tmp/out || ufw status | grep -q "Status: active"'
   ;;
 undo)
   conf ssh; chmod 755 /home/alice; mkdir /opt/ww; chmod 777 /opt/ww; echo x > /opt/ww/f; chmod 666 /opt/ww/f
@@ -449,6 +451,67 @@ configs)
   run "from 'docker'" --apply --only apps; check "bob is out of the docker group" no grep -qw docker < <(id -nG bob)
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "...and --undo knows it" grep -qw docker < <(id -nG bob)
   ( umask 000; run NOPE --audit --only apps ); check "a loose umask does not open the script's own files" find /root/cp-super -perm -0002 ! -type l -exec false {} +
+  ;;
+readme)
+  # What the README names as critical services: a missed one would be stopped
+  load; is() { [[ "$1" == "$2" ]]; }
+  sorted() { tr 'A-Z ' 'a-z\n' <<< "$1" | sort | xargs; }
+  t() { # t NAME "expected services" HTML
+    AUTHORIZED_ADMINS="" CRITICAL_SERVICES="" README_LOADED=0 README_SVC_NONE=0
+    printf '%b' "$3" > /tmp/r.html; parse_readme_file /tmp/r.html >/dev/null 2>&1
+    check "README services: $1" is "$(sorted "$CRITICAL_SERVICES")" "$(sorted "$2")"
+  }
+  w() { check "README services: $1" is "$3" "$2"; }
+  H='<h3>Critical Services</h3>'
+  t "short list as before" "ssh apache2 mysql" "$H<ul><li>Secure Shell (SSH)</li><li>Apache2 Web Server</li><li>MySQL</li></ul>"
+  t "none" "" "$H<ul><li>None</li></ul>"
+  t "name, then sentences" "openssh sshd nginx" "$H<ul><li><b>OpenSSH server</b> (sshd, port 22). All authorized administrators log in from home with a password.</li><li>Nginx (port 80): the public page of the shop and all pages below /news/.</li></ul>"
+  t "name with a dash" "samba bind" "$H<ul><li>File shares (Samba) - the teachers open the marks from the staff room every morning.</li><li>DNS (BIND) \xe2\x80\x93 answers for the zone school.lan and nothing else at all.</li></ul>"
+  t "item over several source lines" "vsftpd" "$H<ul>\n<li>\n vsftpd (port 21). The scanner in the hall\n uploads here, Apache2 was used before,\n it needs an account.</li>\n</ul>"
+  t "sentences in items" "apache2 ssh" "$H<ul><li>The web shop runs on Apache2 and has to be reachable for customers all day.</li><li>The administrators connect from home using SSH and their own password.</li></ul>"
+  t "a paragraph" "apache mysql ssh" "$H<p>This computer runs Apache and MySQL for the company web site.</p><p>Remote administrators need SSH.</p>"
+  t "after a colon in one line" "ssh apache2 mysql" "<p>Critical Services: SSH, Apache2, and MySQL.</p>"
+  t "comma inside brackets" "openssh sshd apache" "<p>Critical Services: OpenSSH (sshd, port 22), Apache</p>"
+  t "two in one item" "ssh ftp" "$H<ul><li>SSH and FTP</li></ul>"
+  t "ends with a full stop" "postgresql" "$H<ul><li>PostgreSQL.</li></ul>"
+  t "not disable" "openssh" "$H<ul><li>The OpenSSH service must never be stopped, not even for a short time.</li></ul>"
+  t "ssh, not as root" "ssh" "$H<ul><li>All of the administrators sign in here with SSH, not as root.</li></ul>"
+  t "forbidden is not critical" "ssh" "$H<ul><li>SSH</li><li>Telnet and FTP are not allowed on any computer of this company.</li></ul>"
+  t "ordinary words" "ssh" "$H<ul><li>All employees talk to the server named atlas over SSH and print nothing there.</li></ul>"
+  t "text after the list" "openssh vsftpd" "$H OpenSSH Server<br>vsftpd<p>Employees who used the old Apache web site or MySQL must ask the manager first.</p>"
+  t "links and paths" "samba" "$H<ul><li>Samba: the share /srv/apache2/files, described on http://help.example.com/nginx in detail for all.</li></ul>"
+  t "list in a list" "ssh apache2" "$H<ul><li>SSH<ul><li>SSH from the office</li></ul></li><li>Apache2</li></ul>"
+  t "package names" "openssh-server" "$H<ul><li>openssh-server (port 22). Used by the administrators for all of their daily work.</li></ul>"
+  t "users untouched" "ssh" "$H<ul><li>SSH</li></ul><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre>"
+  t "paragraphs in items" "openssh apache2" "$H<ul><li><p>OpenSSH</p><p>All of the administrators use it every day.</p></li><li><p>The web shop of the company runs on Apache2 all day.</p></li></ul>"
+  t "README as plain text" "openssh samba" "Critical Services:\n* OpenSSH (port 22). The administrators use it from home\n  every day, and from the office.\n- Samba\n\nScenario\nNginx is old.\n"
+  README_SVC_ODD=""; t "a name to check" "ssh" "$H<ul><li>SSH</li><li>Jellyfin (port 8096). The films of the club are shown with it every Friday.</li></ul>"
+  w "...is shown" 1 "$(grep -c Jellyfin <<< "$README_SVC_ODD")"
+  README_SVC_ODD=""; t "a service that is only mentioned" "apache2" "$H<ul><li>Apache2. The shop on it keeps all of the orders in a MySQL database.</li></ul>"
+  w "...is shown too" 1 "$(grep -c MySQL <<< "$README_SVC_ODD")"
+  README_SVC_ODD=""; t "a service below the list" "ssh" "$H<ul><li>SSH</li></ul><p>Printing (CUPS) is used too. No other network service is needed.</p><h2>Scenario</h2><p>Samba is a dance.</p>"
+  w "...is shown, but not what comes after the next heading" "Printing (CUPS) is used too. No other network service is needed." "${README_SVC_ODD%$'\n'}"
+  README_SVC_ODD=""; t "same service again" "vsftpd" "$H<ul><li>vsftpd (port 21). The old recorders of the reporters only know plain FTP.</li></ul>"
+  w "...needs no message" "" "$README_SVC_ODD"
+  t "none" "" "$H<ul><li>None</li></ul>"; w "none is known" 1 "$README_SVC_NONE"; t "no heading" "" "<h2>Authorized Users</h2><pre>bob</pre>"; w "...missing is not none" 0 "$README_SVC_NONE"
+  # without python3
+  command() { [[ "$2" == python3 ]] && return 1; builtin command "$@"; }
+  t "no python: names in front" "openssh sshd nginx samba" "$H<ul><li><b>OpenSSH server</b> (sshd, port 22). All administrators log in.</li><li>Nginx (port 80): the public page of the shop and more.</li><li>File shares (Samba) - the teachers open the marks.</li></ul>"
+  t "no python: short" "ssh apache2 mysql" "$H<ul><li>Secure Shell (SSH)</li><li>Apache2 Web Server</li><li>MySQL.</li></ul>"
+  t "no python: none" "" "$H<ul><li>None</li></ul>"; w "no python: none is known" 1 "$README_SVC_NONE"
+  unset -f command
+  # Not known is not the same as none: nothing that can cut off a service may be offered
+  printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="bob"\n' > /root/t.conf
+  run . --apply --only firewall; check "unknown services: the firewall is not switched on" no out 'Enforce UFW default deny'
+  check "...and the script says why" out 'critical services are not known, so the firewall is not changed'
+  check "...and how to give them" out 'No critical services were found.*CRITICAL_SERVICES='
+  printf 'CRITICAL_SERVICES="none"\n' >> /root/t.conf
+  run NOPE --apply --only firewall; check "'none' in the config file means none" out 'Enforce UFW default deny'
+  stops() { ( CRITICAL_SERVICES="$1" README_SVC_NONE="$2" MODE=apply; unit_active() { [[ "$1" =~ ^(ssh|vsftpd|telnet)\. ]]; }; unit_enabled() { false; }; unit_exists() { true; }; pkg_installed() { [[ "$1" == vsftpd ]]; }
+    ask_yes_no() { echo "ASK $1"; false; }; sec_services ) </dev/null 2>/dev/null | grep '^ASK' | grep -oE 'ssh\.|telnet|vsftpd' | sort -u | xargs; }
+  check "unknown services: only telnet is offered for stopping" is "$(stops "" 0)" "telnet"
+  check "no critical services: all are offered" is "$(stops "" 1)" "ssh. telnet vsftpd"
+  check "ssh critical: the others are offered" is "$(stops ssh 0)" "telnet vsftpd"
   ;;
 unit)
   load; MODE=apply
