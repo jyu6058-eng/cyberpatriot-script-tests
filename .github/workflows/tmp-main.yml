@@ -1,0 +1,164 @@
+name: Temporary main test
+on:
+  push:
+    branches: [claude/gracious-ride-bu995q]
+    paths: ['.github/tmp-main.patch', '.github/workflows/tmp-main.yml']
+permissions:
+  contents: read
+jobs:
+  server:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/checkout@v4
+        with: { path: p }
+      - run: |
+          git apply --whitespace=nowarn p/.github/tmp-main.patch
+          git diff --stat
+          Remove-Item p -Recurse -Force
+      - name: Environment
+        run: |
+          "PowerShell $($PSVersionTable.PSVersion)  on  $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          whoami
+          Get-LocalUser | Format-Table Name, Enabled, @{n='RID';e={$_.SID.Value.Split('-')[-1]}} -AutoSize
+
+      - name: Install IIS, FTP, DNS and Telnet client (so those code paths run)
+        run: |
+          Install-WindowsFeature Web-Server, Web-Ftp-Server, DNS, Telnet-Client -IncludeManagementTools | Format-Table -AutoSize
+          $global:LASTEXITCODE = 0
+
+      - name: Plant vulnerabilities
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\plant.ps1
+          $global:LASTEXITCODE = 0
+
+      - name: Audit.ps1 before (-Quick)
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\scripts\Audit.ps1 -Quick 6>&1 | Tee-Object -FilePath out\audit-before.txt | Select-String '^\[!\]'
+          $global:LASTEXITCODE = 0
+
+      - name: Audit.ps1 full file scan (time-limited)
+        timeout-minutes: 20
+        continue-on-error: true
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\scripts\Audit.ps1 6>&1 | Tee-Object -FilePath out\audit-full.txt | Select-String 'nc\.exe|song\.mp3|notes\.txt|DONE:'
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 -DryRun must change nothing
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\snapshot.ps1 -Out out\snap-pre-dry.txt
+          & .\scripts\Harden.ps1 -DryRun 6>&1 | Tee-Object -FilePath out\harden-dryrun.txt | Out-Null
+          .\tests\snapshot.ps1 -Out out\snap-post-dry.txt
+          "dry-run lines: $(@(Get-Content out\harden-dryrun.txt | Where-Object { $_ -match 'would' }).Count)"
+          $global:LASTEXITCODE = 0
+
+      - name: Users.ps1 dry run, then -Apply -ResetPasswords
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          # README-style headers, pasted as-is (Users.ps1 must understand them)
+          "Authorized Administrators:`r`n$env:USERNAME (you)`r`n`tpassword: not-a-real-password`r`nmlee`r`n`tpassword: also-not-real`r`nAuthorized Users:`r`nakim`r`nbwong`r`ncarol" | Set-Content tests\users.txt
+          .\tests\snapshot.ps1 -Out out\snap-pre-users.txt
+          .\tests\run-users.ps1 6>&1 | Tee-Object -FilePath out\users-dryrun.txt
+          .\tests\run-users.ps1 -Roles 6>&1 | Tee-Object -FilePath out\users-roles.txt
+          .\tests\snapshot.ps1 -Out out\snap-post-users.txt
+          .\tests\run-users.ps1 -Apply 6>&1 | Tee-Object -FilePath out\users-apply.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\scripts\Harden.ps1 6>&1 | Tee-Object -FilePath out\harden-1.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 again with -ExploitProtection (should not redo work)
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\scripts\Harden.ps1 -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 domain-controller DNS block, run on this DNS server
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\dns-block.ps1 6>&1 | Tee-Object -FilePath out\dns-block.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 Defender block, with a pretend Defender that is stopped
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\defender-block.ps1 6>&1 | Tee-Object -FilePath out\defender-block.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Audit.ps1 after (-Quick)
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\scripts\Audit.ps1 -Quick 6>&1 | Tee-Object -FilePath out\audit-after.txt | Select-String '^\[!\]'
+          $global:LASTEXITCODE = 0
+
+      - name: Verify
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\verify.ps1
+
+      - name: Collect Desktop reports and backups
+        if: always()
+        run: |
+          Copy-Item "$([Environment]::GetFolderPath('Desktop'))\CP-*" out\ -Recurse -Force -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: out/
+  win11:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/checkout@v4
+        with: { path: p }
+      - run: |
+          git apply --whitespace=nowarn p/.github/tmp-main.patch
+          git diff --stat
+          Remove-Item p -Recurse -Force
+      - name: The same two fixes on Windows 11
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          $ErrorActionPreference = 'Continue'
+          $o = Get-CimInstance Win32_OperatingSystem; "$($o.Caption) build $($o.BuildNumber) type $($o.ProductType), PowerShell $($PSVersionTable.PSVersion)"
+          $pw = ConvertTo-SecureString 'Plant!Passw0rd#2026' -AsPlainText -Force
+          net accounts /maxpwage:unlimited | Out-Null
+          Set-Date (Get-Date).AddDays(-90) | Out-Null
+          try { foreach ($n in 'mainuser', 'otheruser') { New-LocalUser -Name $n -Password $pw | Out-Null } } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
+          New-LocalUser -Name stranger -Password $pw -Description 'Sheriff' | Out-Null
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name DefaultUserName -Value mainuser
+          function Exp($n) { [int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value }
+          $bad = 0; function T($t, $ok) { "$(if ($ok) { 'PASS' } else { 'FAIL' }) $t"; if (-not $ok) { $script:bad++ } }
+          "Authorized Administrators (user:password):`r`n${env:USERNAME}:x (YOU)`r`nmainuser:y" | Set-Content roles.txt
+          $global:asked = @(); function global:Read-Host { param([string]$Prompt) $global:asked += $Prompt; if ($Prompt -match 'Delete') { 'y' } else { 'n' } }
+          $u = .\scripts\Users.ps1 -ListFile roles.txt -Apply 6>&1 | Out-String; $u
+          Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+          T 'Users: 2 admins read from name:password' ($u -match 'README: 2 admins, 0 standard users')
+          T 'Users: nobody offered for deletion, description shown' (($u -match 'stranger .*Sheriff') -and -not ($asked -match 'Delete') -and (Get-LocalUser stranger))
+          T 'before: no password is expired' ((Exp mainuser) -eq 0 -and (Exp otheruser) -eq 0)
+          $h = .\scripts\Harden.ps1 -SkipFeatures 6>&1 | Out-String; $h
+          T 'Harden: ran to the end' ($h -match 'Next steps')
+          T 'Harden: main user can still sign in' ((Exp mainuser) -eq 0)
+          T 'Harden: another old password did expire' ((Exp otheruser) -eq 1)
+          T 'Harden: password not changed' ((New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine')).ValidateCredentials('mainuser', 'Plant!Passw0rd#2026'))
+          "$bad failed"; exit $bad

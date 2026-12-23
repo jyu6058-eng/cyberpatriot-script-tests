@@ -1,0 +1,337 @@
+diff --git a/.github/workflows/windows-script-test.yml b/.github/workflows/windows-script-test.yml
+index 5ff4630..ead5063 100644
+--- a/.github/workflows/windows-script-test.yml
++++ b/.github/workflows/windows-script-test.yml
+@@ -66,6 +66,7 @@ jobs:
+           "Authorized Administrators:`r`n$env:USERNAME (you)`r`n`tpassword: not-a-real-password`r`nmlee`r`n`tpassword: also-not-real`r`nAuthorized Users:`r`nakim`r`nbwong`r`ncarol" | Set-Content tests\users.txt
+           .\tests\snapshot.ps1 -Out out\snap-pre-users.txt
+           .\tests\run-users.ps1 6>&1 | Tee-Object -FilePath out\users-dryrun.txt
++          .\tests\run-users.ps1 -Roles 6>&1 | Tee-Object -FilePath out\users-roles.txt
+           .\tests\snapshot.ps1 -Out out\snap-post-users.txt
+           .\tests\run-users.ps1 -Apply 6>&1 | Tee-Object -FilePath out\users-apply.txt
+           $global:LASTEXITCODE = 0
+diff --git a/scripts/Harden.ps1 b/scripts/Harden.ps1
+index 59073a6..70f2185 100644
+--- a/scripts/Harden.ps1
++++ b/scripts/Harden.ps1
+@@ -77,6 +77,38 @@ function Run([string]$what, [scriptblock]$action) {
+     try { & $action; Say "  $what" 'Green' } catch { Say "  FAILED: $what - $($_.Exception.Message)" 'Red' }
+ }
+ 
++# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
++function Get-IisAccounts {
++    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
++    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
++    $where = 'IIS'
++    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
++        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
++        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
++    }
++    return $found
++}
++# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services and IIS use
++function Get-UsedAccounts {
++    $used = @{}
++    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
++    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
++    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
++    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
++    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
++    return $used
++}
++function Test-PasswordExpired([string]$n) {   # $null = no such account
++    try {
++        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
++        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
++        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
++    } catch { return $null }
++}
++if ($isDC) { Import-Module ActiveDirectory -ErrorAction SilentlyContinue }
++$usedAccounts = Get-UsedAccounts
++$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
++
+ Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
+ Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   User: $meName"
+ 
+@@ -484,7 +516,7 @@ if (-not $isDC) {
+                 Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
+             }
+         }
+-        Say '  Note: if your own password is now past the 60-day max age, Windows will ask you to change it at next sign-in.' 'DarkGray'
++        Say '  Note: other users whose password is older than 60 days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords).' 'DarkGray'
+     }
+ } else {
+     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+@@ -506,6 +538,20 @@ if (-not $isDC) {
+ Step 'Finish'
+ if (-not $DryRun) {
+     Run 'gpupdate /force' { gpupdate /force | Out-Null }
++    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
++    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
++    # Its password stays the same; only its age starts again today.
++    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
++        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
++        Run "$n ($($usedAccounts[$n])): the password was older than the new 60-day limit, so its 60 days start today and it can still sign in" {
++            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
++            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
++            if (Test-PasswordExpired $n) {
++                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
++                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
++            }
++        }
++    }
+     $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
+     Say "Log and backups: $backup" 'Cyan'
+ }
+diff --git a/scripts/Users.ps1 b/scripts/Users.ps1
+index 4e84ddb..10bad3e 100644
+--- a/scripts/Users.ps1
++++ b/scripts/Users.ps1
+@@ -15,6 +15,11 @@
+         akim
+         bwong
+ 
++     "name:password" lines work too; only the name is used. If the README really
++     allows no standard users, write  none  under [users]. Without any names there,
++     unlisted accounts are only reported, never offered for deletion: some READMEs
++     authorise people by role (see each account's description), not by name.
++
+   2. Run:   .\Users.ps1 -ListFile .\users.txt
+      It prints: unauthorized users, missing users, people who are admins but
+      should not be, authorized admins who are not admins, disabled authorized users.
+@@ -50,23 +55,49 @@ $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ # ---------------------------------------------------------------- parse README list
+ $admins = New-Object System.Collections.Generic.List[string]
+ $users  = New-Object System.Collections.Generic.List[string]
+-$mode = ''
++$mode = ''; $noUsers = $false
++$listText = Get-Content $ListFile -Raw
+ foreach ($raw in Get-Content $ListFile) {
+-    $line = $raw.Trim()
++    $line = ($raw.Trim() -replace '^[\u2022*\-]\s+', '').Trim()   # a copied bullet point
+     if (-not $line -or $line.StartsWith('#')) { continue }
+-    if ($line -match '^(\[(admins?|administrators?)\]|authorized\s+admin(istrator)?s?\b.*)$') { $mode = 'admins'; continue }   # also accepts the README's own "Authorized Administrators:" line
+-    if ($line -match '^(\[users?\]|authorized\s+users?\b.*)$') { $mode = 'users'; continue }
+-    if ($line -match '^(?i)password') { continue }
+-    $name = ($line -replace '\(you\)', '').Trim()
++    # Headers: [admins] / [users], or the README's own lines: "Authorized Administrators:", "Authorized Administrators (user:password):",
++    # "Domain Admins:", "Authorized Users:". The section title "Authorized Administrators and Users" is not a header.
++    if ($line -match '^(?i)(\[(admins?|administrators?)\]|authorized\s+(domain\s+|local\s+)?admin(istrator)?s?\s*(\([^)]*\))?\s*:?|((domain|local|enterprise)\s+)?admin(istrator)?s\s*:)$') { $mode = 'admins'; continue }
++    if ($line -match '^(?i)(\[users?\]|authorized\s+(standard\s+|domain\s+|local\s+)?users?\s*(\([^)]*\))?\s*:?|((standard|domain|regular|local)\s+)?users\s*:)$') { $mode = 'users'; continue }
++    if ($line -match '^(?i)authorized\s+admin') { continue }
++    # The next part of the README: everything after it is not a name
++    if ($line -match '^(?i)(critical\s+services?|competition\s+(guidelines?|scenario|info(rmation)?)|forensics?\s+questions?|unique\s+identifier)\s*:?$') { $mode = 'end' }
++    if ($mode -eq 'end' -or $line -match '^(?i)password') { continue }
++    if ($mode -eq 'users' -and $line -match '^(?i)\(?none\)?$') { $noUsers = $true; continue }
++    # READMEs put notes in the list: "saturnalorbit (Hey, that's not...", "(I had to change it again - Ian)".
++    # Keep the name before any comment; skip lines that cannot be an account name.
++    $name = ($line -replace '(?i)\(you\)', '').Trim()
++    if ($name -match '^[\(\[]') { continue }
++    if ($name -match '^([^:]+?)\s*:\s*(\S.*)$') {   # frodo:Pa$$w0rd10   or   Username: frodo
++        $left = $Matches[1]; $right = $Matches[2]
++        if ($left -match '^(?i)(notes?|important|warning|hint|groups?|roles?|title|e-?mail|department|description|full ?name|https?)$') { continue }
++        $name = if ($left -match '^(?i)(user( ?name)?|account( name)?|log(in|on)( name)?|name)$') { $right } else { $left }
++    }
++    $name = ($name -split '\s*[\(\[]', 2)[0].Trim()
+     if (-not $name) { continue }
+-    if ($mode -eq 'admins') { $admins.Add($name) } elseif ($mode -eq 'users') { $users.Add($name) }
++    if ($name -match '["/\\\[\]:;|=,+*?<>]' -or ($name -split '\s+').Count -gt 3) {
++        Write-Host "Line '$line' does not look like an account name - ignored" -ForegroundColor Yellow; continue
++    }
++    if ($mode -eq 'admins') { if ($admins -inotcontains $name) { $admins.Add($name) } } elseif ($mode -eq 'users') { if ($users -inotcontains $name) { $users.Add($name) } }
+     else { Write-Host "Line '$line' is above any [admins]/[users] header - ignored" -ForegroundColor Yellow }
+ }
+ $authorized = @($admins) + @($users)
+ Write-Host "README: $($admins.Count) admins, $($users.Count) standard users" -ForegroundColor Cyan
+ if ($admins.Count -eq 0) { Write-Host 'No [admins] section found - stopping so nobody gets demoted by mistake.' -ForegroundColor Red; exit 1 }
++$reportOnly = ($users.Count -eq 0 -and -not $noUsers)
++if ($reportOnly) {
++    Write-Host 'No standard user names in the list. Some READMEs authorise people by ROLE or department instead of by name, so unlisted accounts are shown with their description but NOT offered for deletion.' -ForegroundColor Yellow
++    Write-Host 'If the README names its users, add them under [users]. If it really allows no standard users, write  none  under [users].' -ForegroundColor Yellow
++}
+ 
+ function In-List([string]$n, $list) { return @($list | Where-Object { $_ -ieq $n }).Count -gt 0 }
++# Safety net: an account named anywhere in the list file is never offered for deletion, even if it was not read as a name.
++function In-ReadmeText([string]$n) { return $listText -match ('(?im)(^|[\s,])' + [regex]::Escape($n) + '($|[\s,(\[])') }
+ function Ask([string]$q) {
+     if (-not $Apply) { return $false }
+     $a = Read-Host "$q [y/N]"
+@@ -80,6 +111,22 @@ function New-StrongPassword {
+     return -join ($chars | Sort-Object { Get-Random })
+ }
+ $skipRid = '-(500|501|502|503|504)$'   # Administrator, Guest, krbtgt, DefaultAccount, WDAGUtilityAccount
++$appUserRx = '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET|MSOL_.*|HealthMailbox.*|SM_[0-9a-f]+|SQLServer.*User.*)$'   # accounts a program made for itself: IME_* is MailEnable (System Hardening 9), IUSR is IIS, MSOL_ is Entra Connect
++$svcUsers = @{}   # account name -> the services that sign in with it
++foreach ($sv in Get-CimInstance Win32_Service) { $who = "$($sv.StartName)"; if ($who -and $who -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $who = ($who -split '\\')[-1] -replace '@.*$', ''; $svcUsers[$who] = "$($svcUsers[$who]) $($sv.Name)".Trim() } }
++# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
++function Get-IisAccounts {
++    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
++    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
++    $where = 'IIS'
++    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
++        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
++        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
++    }
++    return $found
++}
++$iisUsers = Get-IisAccounts
++function Get-AppUse([string]$acct) { if ($iisUsers.ContainsKey($acct)) { return "signs in for $($iisUsers[$acct])" }; if ($svcUsers.ContainsKey($acct)) { return "runs the service $($svcUsers[$acct])" }; if ($acct -match $appUserRx) { return "belongs to a program" }; return '' }
+ $changes = 0
+ $deleted = New-Object 'System.Collections.Generic.HashSet[string]'   # SIDs deleted in this run
+ $created = New-Object 'System.Collections.Generic.List[string]'      # names created in this run
+@@ -98,8 +145,11 @@ if (-not $isDC) {
+     foreach ($u in $local) {
+         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid) { continue }
+         if (-not (In-List $u.Name $authorized)) {
+-            Write-Host "[!] $($u.Name)  (enabled: $($u.Enabled))" -ForegroundColor Red
+-            if (Ask "    Delete local user '$($u.Name)'?") { Remove-LocalUser -SID $u.SID; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
++            if (In-ReadmeText $u.Name) { Write-Host "[?] $($u.Name) was not read as a name, but it is in your list file - check by hand (not offered for deletion)" -ForegroundColor Yellow; continue }
++            $use = Get-AppUse $u.Name
++            if ($use) { Write-Host "[?] $($u.Name) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
++            Write-Host "[!] $($u.Name)  (enabled: $($u.Enabled))$(if ($u.Description) { "  description: $($u.Description)" })" -ForegroundColor Red
++            if (-not $reportOnly -and (Ask "    Delete local user '$($u.Name)'?")) { Remove-LocalUser -SID $u.SID; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
+         }
+     }
+ 
+@@ -128,7 +178,7 @@ if (-not $isDC) {
+             Write-Host "[!] $($m.Name) is an administrator but not a README admin" -ForegroundColor Red
+             if (Ask "    Remove '$($m.Name)' from Administrators?") {
+                 Remove-LocalGroupMember -Group $adminGroup -Member $m
+-                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID }
++                if ((In-List $short $users) -and -not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID -eq $m.SID })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $m.SID.Value }
+                 Write-Host '    removed' -ForegroundColor Green; $changes++
+             }
+         }
+@@ -161,6 +211,7 @@ if (-not $isDC) {
+         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
+         if (Ask "Give every authorized user except '$me' a new random password (saved to $pwFile)?") {
+             foreach ($u in Get-LocalUser | Where-Object { $_.SID.Value -notmatch $skipRid -and $_.SID.Value -ne $meSid -and (In-List $_.Name $authorized) -and -not (In-List $_.Name $created) }) {
++                $use = Get-AppUse $u.Name; if ($use) { Write-Host "    $($u.Name) NOT changed: it $use, which has the old password saved. Change it in both places by hand." -ForegroundColor Yellow; continue }
+                 $pw = New-StrongPassword
+                 Set-LocalUser -SID $u.SID -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
+                 "$($u.Name)`t$pw" | Out-File $pwFile -Append -Encoding UTF8
+@@ -172,15 +223,18 @@ if (-not $isDC) {
+ else {
+     # ============================================================ ACTIVE DIRECTORY
+     Import-Module ActiveDirectory
+-    $adUsers = Get-ADUser -Filter * -Properties Enabled
++    $adUsers = Get-ADUser -Filter * -Properties Enabled, Description
+     $adminGroups = 'Administrators','Domain Admins','Enterprise Admins','Schema Admins'
+ 
+     Write-Host "`n--- AD users NOT in the README" -ForegroundColor Cyan
+     foreach ($u in $adUsers) {
+         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $u.SamAccountName -ieq $me) { continue }
+         if (-not (In-List $u.SamAccountName $authorized)) {
+-            Write-Host "[!] $($u.SamAccountName)  ($($u.Name), enabled: $($u.Enabled))" -ForegroundColor Red
+-            if (Ask "    Delete AD user '$($u.SamAccountName)'?") { Remove-ADUser -Identity $u -Confirm:$false; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
++            if (In-ReadmeText $u.SamAccountName) { Write-Host "[?] $($u.SamAccountName) was not read as a name, but it is in your list file - check by hand (not offered for deletion)" -ForegroundColor Yellow; continue }
++            $use = Get-AppUse $u.SamAccountName
++            if ($use) { Write-Host "[?] $($u.SamAccountName) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
++            Write-Host "[!] $($u.SamAccountName)  ($($u.Name), enabled: $($u.Enabled))$(if ($u.Description) { "  description: $($u.Description)" })" -ForegroundColor Red
++            if (-not $reportOnly -and (Ask "    Delete AD user '$($u.SamAccountName)'?")) { Remove-ADUser -Identity $u -Confirm:$false; [void]$deleted.Add($u.SID.Value); Write-Host '    deleted' -ForegroundColor Green; $changes++ }
+         }
+     }
+ 
+@@ -242,6 +296,7 @@ else {
+         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
+         if (Ask "Give every authorized AD user except '$me' a new random password (saved to $pwFile)?") {
+             foreach ($u in $adUsers | Where-Object { $_.SID.Value -notmatch $skipRid -and $_.SamAccountName -ine $me -and (In-List $_.SamAccountName $authorized) -and -not (In-List $_.SamAccountName $created) }) {
++                $use = Get-AppUse $u.SamAccountName; if ($use) { Write-Host "    $($u.SamAccountName) NOT changed: it $use, which has the old password saved. Change it in both places by hand." -ForegroundColor Yellow; continue }
+                 $pw = New-StrongPassword
+                 Set-ADAccountPassword -Identity $u -Reset -NewPassword (ConvertTo-SecureString $pw -AsPlainText -Force)
+                 "$($u.SamAccountName)`t$pw" | Out-File $pwFile -Append -Encoding UTF8
+diff --git a/tests/plant.ps1 b/tests/plant.ps1
+index 2b1cb2d..b4d065b 100644
+--- a/tests/plant.ps1
++++ b/tests/plant.ps1
+@@ -15,7 +15,7 @@ $sys32 = "$env:windir\System32"
+ 
+ # ---------- SAFETY FIRST: this VM can be reached from the internet. Block every inbound port a plant opens.
+ Plant 'safety-block-inbound' {
+-    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985 -Profile Any | Out-Null
++    New-NetFirewallRule -DisplayName 'CI safety: block inbound test ports' -Direction Inbound -Action Block -Protocol TCP -LocalPort 21,139,445,3389,4444,5985,8086 -Profile Any | Out-Null
+     Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+ }
+ $activeIsDomain = @(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'DomainAuthenticated' }).Count -gt 0
+@@ -40,6 +40,7 @@ signature="`$CHICAGO`$"
+ Revision=1
+ [System Access]
+ MinimumPasswordAge = 0
++MaximumPasswordAge = -1
+ MinimumPasswordLength = 0
+ PasswordComplexity = 0
+ PasswordHistorySize = 0
+@@ -185,6 +186,25 @@ Plant 'dns-weak' {
+     Set-DnsServerCache -PollutionProtection $false
+ }
+ 
++Plant 'site-old-password' {
++    # The New York Times: a web site that signs visitors in as a normal user, whose password is 90 days old. A new 60-day limit expires it at once.
++    Import-Module WebAdministration
++    Set-Date (Get-Date).AddDays(-90) | Out-Null
++    try { New-LocalUser -Name webuser -Password $pw | Out-Null } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
++    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member webuser -ErrorAction SilentlyContinue
++    New-Item -ItemType Directory -Force C:\inetpub\oldpw | Out-Null; Set-Content C:\inetpub\oldpw\index.html '<h1>news</h1>'
++    New-WebAppPool CI_OldPw | Out-Null; New-Website -Name 'CI OldPw' -Port 8086 -PhysicalPath C:\inetpub\oldpw -ApplicationPool CI_OldPw | Out-Null
++    $f = 'system.webServer/security/authentication/anonymousAuthentication'
++    foreach ($v in @('userName', 'webuser'), @('password', 'Plant!Passw0rd#2026')) { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI OldPw' -Filter $f -Name $v[0] -Value $v[1] }
++    Start-Sleep 3
++    if ((Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode -ne 200) { throw 'the site does not work' }
++    if (((Get-Date) - (Get-LocalUser webuser).PasswordLastSet).TotalDays -lt 80) { throw 'the password is not old' }
++}
++Plant 'old-password-user' {   # an ordinary user with an old password: this one must expire
++    Set-Date (Get-Date).AddDays(-90) | Out-Null
++    try { New-LocalUser -Name olduser -Password $pw | Out-Null } finally { Set-Date (Get-Date).AddDays(90) | Out-Null }
++}
++
+ $planted | ConvertTo-Json | Set-Content out\planted.json
+ $ok = @($planted.Values | Where-Object { $_ }).Count
+ Write-Host "`nPlanted $ok of $($planted.Count)" -ForegroundColor Cyan
+diff --git a/tests/run-users.ps1 b/tests/run-users.ps1
+index c3354e0..c967969 100644
+--- a/tests/run-users.ps1
++++ b/tests/run-users.ps1
+@@ -1,9 +1,16 @@
+ # Runs Users.ps1 non-interactively. Answers "y" only for the accounts this test planted,
+ # and "n" for anything else, so stock accounts on the CI image are reported but left alone.
+-param([switch]$Apply)
++param([switch]$Apply, [switch]$Roles)
++if ($Roles) {
++    # A README like Town of Salem's: it authorises people by role and names only the admins (as name:password). Nobody may be offered for deletion.
++    "Authorized Administrators (user:password):`r`n`r`n${env:USERNAME}:Secret1 (YOU)`r`n`r`nmlee:Pa`$`$w0rd10`r`n`r`nCompetition Guidelines`r`n`r`nDo not remove any authorized users or their accounts." | Set-Content "$PSScriptRoot\users-roles.txt"
++    function global:Read-Host { param([string]$Prompt) Write-Host "ASKED: $Prompt"; if ($Prompt -match 'Delete') { 'y' } else { 'n' } }
++    & "$PSScriptRoot\..\scripts\Users.ps1" -ListFile "$PSScriptRoot\users-roles.txt" -Apply
++    return
++}
+ function global:Read-Host {
+     param([string]$Prompt)
+-    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol)'") -or ($Prompt -like 'Give every authorized*')
++    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol|webuser)'") -or ($Prompt -like 'Give every authorized*')
+     Write-Host ("{0} -> {1}" -f $Prompt, $(if ($yes) { 'y' } else { 'n  (not a planted account, left alone)' })) -ForegroundColor DarkGray
+     if ($yes) { 'y' } else { 'n' }
+ }
+diff --git a/tests/verify.ps1 b/tests/verify.ps1
+index 20db7cc..43784d2 100644
+--- a/tests/verify.ps1
++++ b/tests/verify.ps1
+@@ -104,6 +104,20 @@ if (Planted 'user-svc$-hidden')    { Rec 'Users.ps1' 'Hidden user "svc$" deleted
+ if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" kept but no longer an admin' ((U 'akim') -and ($admins -notcontains 'akim')) }
+ if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
+ if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
++$ur = Read-Report out\users-roles.txt
++Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
++Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
++if (Planted 'site-old-password') {
++    Restart-WebAppPool CI_OldPw; Start-Sleep 3
++    $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
++    Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
++    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
++    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
++}
++if (Planted 'old-password-user') {
++    Rec 'Harden.ps1' 'Ordinary 90-day-old password does expire' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/olduser,user").PasswordExpired.Value -eq 1)
++}
++Rec 'Harden.ps1' 'Your own account can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$env:USERNAME,user").PasswordExpired.Value -eq 0)
+ Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
+ Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
+ $pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
