@@ -232,6 +232,15 @@ if (-not $isDC) {
             }
         }
     }
+    $builtin = $local | Where-Object { $_.SID.Value -like '*-500' }
+    if ($builtin -and $builtin.Enabled -and $builtin.SID.Value -ne $meSid -and -not (In-List $builtin.Name $authorized)) {
+        $use = Get-AppUse $builtin.Name
+        if ($use) { Write-Host "[?] the built-in Administrator '$($builtin.Name)' is enabled and $use - check it by hand" -ForegroundColor Yellow }
+        else {
+            Write-Host "[?] the built-in Administrator '$($builtin.Name)' is enabled but not in the README. It is usually turned off (you sign in as '$me')." -ForegroundColor Yellow
+            if (Ask "    Disable '$($builtin.Name)'?") { Change 'disabled' { Disable-LocalUser -SID $builtin.SID -ErrorAction Stop } { -not (Get-LocalUser -SID $builtin.SID).Enabled } }
+        }
+    }
     foreach ($n in $admins) {
         $acct = $local | Where-Object { $_.Name -ieq $n }
         if ($acct -and -not ($adminMembers | Where-Object { $_.SID -eq $acct.SID })) {

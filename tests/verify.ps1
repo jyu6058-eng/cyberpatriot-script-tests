@@ -250,6 +250,7 @@ $noAud = @(auditpol /get /category:* | Where-Object { $_ -match '\s{2,}No Auditi
 Rec 'Harden.ps1' 'Every audit subcategory audits Success and Failure' ($noAud.Count -eq 0) "$($noAud.Count) with No Auditing"
 
 function RegVal([string]$p, [string]$n) { $k = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if ($k) { $k.GetValue($n, $null) } }
+Rec 'Harden.ps1' 'Kerberos: AES only' ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Kerberos\Parameters' 'SupportedEncryptionTypes') -eq 2147483640)
 $regChecks = @(
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','RestrictAnonymous',1)
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','LmCompatibilityLevel',5)
@@ -436,6 +437,12 @@ if ($ran) {
         ,@('cleanup-keylogger', 'Keylogger shortcut moved', '^file .*StartUp\\rvlkl\.lnk (?!missing)')
         ,@('cleanup-keylogger', 'The keylogger in System32 moved too', '^file .*System32\\rvlkl\.exe (?!missing)')
         ,@('cleanup-toolzip', 'John the Ripper archive moved', '^file .*john-1\.9\.0.*\.zip (?!missing)')
+        ,@('missed-points', 'hosts: blocked Firefox update names removed (file was read-only)', '^hosts .*aus5\.mozilla')
+        ,@('missed-points', 'Firewall rule that opens every port turned off', '^fwrule Town Watch Helper True')
+        ,@('missed-points', 'Web folder: everyone can no longer write', '^acl C:\\inetpub\\oldpw .*\(A;OICI;FA;;;WD\)')
+        ,@('missed-points', 'Planted PowerShell profile moved', '^file .*PowerShell_profile\.ps1 (?!missing)')
+        ,@('ssh-settings', 'sshd_config: PermitRootLogin yes changed', '^ssh sshd_config PermitRootLogin yes')
+        ,@('ssh-settings', 'SSH key removed', '^ssh administrators_authorized_keys .*svc-mgmt')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
         ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
         ,@('ftp-ssl-optional', 'FTP encryption required', '^ftp (control|data)ChannelPolicy SslAllow')
@@ -463,10 +470,21 @@ if ($ran) {
     if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
     if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
     if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
+    if (Planted 'missed-points') {
+        Rec $K 'Web sites still answer after the folder fix' ((Has $c2 '^site 80 200') -and (Has $c2 '^site 8086 200')) ((@($c2 -match '^site ')) -join ' | ')
+        Rec $K 'HTTPS added and answers' ((Has $ca 'done: Default Web Site: HTTPS on port 443') -and (Has $c2 '^https \*:443:'))
+        Rec $K 'hosts: names of this computer and -Keep names left alone' ((Has $c2 '^hosts 127\.0\.0\.1 mewebmail\.localhost') -and (Has $c2 '^hosts 127\.0\.0\.1 readme-needs') -and -not (Has $cp '\[[!?]\] .*(mewebmail|readme-needs)'))
+        Rec $K 'hosts: a redirected Windows Update name is [!], an inside name only [?]' ((Has $cp '\[!\] 10\.6\.6\.6  windowsupdate') -and (Has $cp '\[\?\] 10\.0\.0\.9  printer\.corp'))
+        Rec $K 'Firewall: a rule for a program that is gone is only [?], a README port is kept' ((Has $cp '\[\?\] Old Game Server') -and (Has $cp 'keep: README web 80') -and (Has $c2 '^fwrule Old Game Server True'))
+        Rec 'Harden.ps1' '.cmd files run again' ((Get-Item 'HKLM:\SOFTWARE\Classes\cmdfile\shell\open\command').GetValue('') -eq '"%1" %*')
+        $pj = @(Get-Content 'C:\Users\Public\AppData\Roaming\Mozilla\Firefox\Profiles\ci.default\prefs.js')
+        Rec 'Harden.ps1' 'Firefox warnings back on, other Firefox settings untouched' ($pj.Count -eq 2 -and (Has $pj 'startup\.homepage') -and (Has $pj 'OCSP\.enabled", 1')) ($pj -join ' | ')
+        Rec 'Harden.ps1' 'IIS refuses double-escaped addresses' ("$((Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath 'IIS:\Sites\CI OldPw').Value)" -eq 'False')
+    }
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })

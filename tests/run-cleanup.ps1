@@ -6,7 +6,7 @@ $desk = [Environment]::GetFolderPath('Desktop')
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $files = 'C:\Users\Public\nc.exe', 'C:\Users\Public\Music\song.mp3', 'C:\passwords.txt', 'C:\Users\Public\ntds.dit', "$desk\AnyDesk.exe", 'C:\inetpub\wwwroot\phpinfo.php', 'C:\inetpub\wwwroot\shell.aspx',
          "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat", 'C:\Users\Public\Desktop\Forensics passwords.txt', 'C:\Data\keep.txt', 'C:\Shares\Training\lesson.mp3',
-         'C:\ProgramData\cpsvc\run.bat', "$env:windir\System32\rvlkl.exe", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk", 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip', 'C:\Scoring\points_lose.mp3'
+         'C:\ProgramData\cpsvc\run.bat', "$env:windir\System32\rvlkl.exe", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk", 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip', 'C:\Scoring\points_lose.mp3', 'C:\Users\Public\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'
 function Save-State([string]$out) {
     Import-Module WebAdministration -ErrorAction SilentlyContinue
     $L = New-Object System.Collections.Generic.List[string]
@@ -23,6 +23,13 @@ function Save-State([string]$out) {
     $L.Add("ftp logging $((Get-ItemProperty 'IIS:\Sites\CI FTP' -Name ftpServer.logFile.enabled).Value)")
     Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Location 'CI FTP' -Filter 'system.ftpServer/security/authorization/add' | ForEach-Object { $L.Add("ftp rule $($_.accessType) $($_.users) $($_.permissions)") }
     foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') { Get-ChildItem $r | Sort-Object PSChildName | ForEach-Object { $L.Add("program $($_.PSChildName) $($_.GetValue('DisplayName',''))") } }
+    Get-Content "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_.Trim() } | Sort-Object | ForEach-Object { $L.Add("hosts $_") }
+    Get-NetFirewallRule -Direction Inbound | Where-Object { $_.DisplayName -in 'Town Watch Helper', 'Old Game Server', 'README web 80', 'CI safety: block inbound test ports' } | Sort-Object DisplayName | ForEach-Object { $L.Add("fwrule $($_.DisplayName) $($_.Enabled)") }
+    foreach ($p in 'C:\inetpub', 'C:\inetpub\wwwroot', 'C:\inetpub\oldpw') { $L.Add("acl $p $((Get-Item $p).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'))") }
+    Get-WebBinding | Where-Object { $_.protocol -eq 'https' } | ForEach-Object { $L.Add("https $($_.bindingInformation)") }
+    $L.Add("own certificates $(@(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.FriendlyName -like 'CP-Cleanup*' }).Count)")
+    foreach ($f in "$env:ProgramData\ssh\sshd_config", "$env:ProgramData\ssh\administrators_authorized_keys") { if (Test-Path $f) { Get-Content $f | ForEach-Object { $L.Add("ssh $(Split-Path $f -Leaf) $_") } } }
+    foreach ($port in 80, 8086) { $L.Add("site $port $(try { (Invoke-WebRequest "http://localhost:$port/" -UseBasicParsing -TimeoutSec 20).StatusCode } catch { $_.Exception.Message })") }
     $L | Set-Content -LiteralPath $out -Encoding UTF8
 }
 # One real, small MSI program that is on the CI image, to prove a silent MSI uninstall works on real Windows
@@ -43,7 +50,7 @@ function global:Read-Host {
         if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
         else {
             # $items is Pick's own list (PowerShell looks variables up through the callers)
-            $mine = 'CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $mine = 'aus5\.mozilla|Town Watch Helper|inetpub\\oldpw: |Default Web Site: no HTTPS|PermitRootLogin|svc-mgmt@salem|Public\\Documents\\WindowsPowerShell|CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
             $pick = @()
             for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
             $a = $pick -join ','
@@ -55,7 +62,7 @@ function global:Read-Host {
 }
 
 # IIS, FTP and the Training folder play the part of "the README says keep this"
-$keep = 'iis', 'ftp', 'C:\Shares\Training', 'notaservice'
+$keep = 'iis', 'ftp', 'web', 'readme-needs.example.com', 'C:\Shares\Training', 'notaservice'
 Save-State out\clean-0-before.txt
 & $script -Keep $keep -ScanMinutes 1 6>&1 | Tee-Object -FilePath out\cleanup-preview.txt | Out-Null
 Set-Content out\cleanup-preview-asked.txt $global:CiAsked

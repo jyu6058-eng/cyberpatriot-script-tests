@@ -264,8 +264,9 @@ $steps = @(
     # A second Harden, because a planted task that ran until Cleanup may have switched settings back
     @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "-SkipFeatures$(if ((Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue) -match '(?i)minimum password length to exactly (\d+)') { " -MinPasswordLength $($Matches[1])" })" 30 } }
     @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
-    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
+    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
+    @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
 
