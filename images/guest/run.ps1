@@ -180,6 +180,23 @@ function Probe([string]$tag) {
     }
     if (Wait-Job $j -Timeout 180) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
     Remove-Job $j -Force -ErrorAction SilentlyContinue
+    # Critical services must still answer from outside the program itself, with their own greeting where they have one
+    $ans = foreach ($pt in 21, 22, 25, 53, 80, 88, 110, 143, 389, 443, 445, 3389) {
+        $c = New-Object Net.Sockets.TcpClient
+        try {
+            if ($c.ConnectAsync('127.0.0.1', $pt).Wait(3000)) {
+                $hi = ''
+                if ($pt -in 21, 22, 25, 110, 143) { $st = $c.GetStream(); $st.ReadTimeout = 5000; $buf = New-Object byte[] 200; try { $k = $st.Read($buf, 0, 200); $hi = ' (' + ([Text.Encoding]::ASCII.GetString($buf, 0, $k) -split "`r?`n")[0].Trim() + ')' } catch { $hi = ' (open, but says nothing)' } }
+                "$pt$hi"
+            }
+        } catch { } finally { $c.Close() }
+    }
+    $L.Add("ports that answer: $($ans -join ', ')")
+    if (Test-Path "$env:ProgramData\ssh\sshd_config") {
+        $ssd = @("$env:windir\System32\OpenSSH\sshd.exe", 'C:\Program Files\OpenSSH\sshd.exe', 'C:\Program Files\OpenSSH-Win64\sshd.exe' | Where-Object { Test-Path $_ }) | Select-Object -First 1
+        if ($ssd) { $tst = & $ssd -t 2>&1; $L.Add("ssh settings file: $(if ($LASTEXITCODE -eq 0) { 'valid' } else { "NOT VALID $tst" })") }
+        Get-Content "$env:ProgramData\ssh\sshd_config" | Where-Object { $_ -match '^\s*(Permit|Password|Pubkey|Strict|LogLevel|Hostbased|Allow|Deny|Port|Match|AuthorizedKeysFile)' } | ForEach-Object { $L.Add("   sshd_config: $_") }
+    }
     foreach ($g in 'C:\inetpub\logs\LogFiles\W3SVC*\*.log', "$env:windir\System32\LogFiles\HTTPERR\*.log") {
         $f = Get-ChildItem $g -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($f) { $L.Add("-- $($f.FullName)"); try { $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $all = $sr.ReadToEnd() -split "`r?`n" | Where-Object { $_ }; $sr.Close(); $all | Select-Object -Last 8 | ForEach-Object { $L.Add("   $_") } } catch { $L.Add("   $($_.Exception.Message)") } }
@@ -194,7 +211,7 @@ function Probe([string]$tag) {
     List-Acl 'Services\MpsSvc' 2; List-Acl 'Services\SharedAccess' 4; List-Acl 'Services\BFE' 1; List-Acl 'Services\mpsdrv' 1
     foreach ($q in 'Services\EventLog', 'Services\EventLog\System', 'Services\EventLog\Parameters', 'Control\WMI\Autologger\EventLog-System', 'Control\WMI\Autologger\EventLog-Application') { $L.Add("   $q $((Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Sddl)  Start=$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Start)") }
     $L | Set-Content "$out\probe-$tag.txt" -Encoding UTF8
-    $L | Where-Object { $_ -match '^http|^Invoke' } | ForEach-Object { Log "  [$tag] $_" }
+    $L | Where-Object { $_ -match '^http|^Invoke|^ports that|^ssh settings' } | ForEach-Object { Log "  [$tag] $_" }
 }
 
 function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '') {
