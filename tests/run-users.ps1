@@ -10,7 +10,7 @@ if ($Roles) {
 }
 function global:Read-Host {
     param([string]$Prompt)
-    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol|webuser)'") -or ($Prompt -like 'Give every authorized*')
+    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol|webuser|zadmin|a-name-that-is-much-too-long|Auditors|S-1-5-21-1111111111-[\d-]+)'") -or ($Prompt -like 'Give every authorized*')
     Write-Host ("{0} -> {1}" -f $Prompt, $(if ($yes) { 'y' } else { 'n  (not a planted account, left alone)' })) -ForegroundColor DarkGray
     if ($yes) { 'y' } else { 'n' }
 }

@@ -9,7 +9,7 @@ proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, start_new_
 os.close(slave)
 tail, start = "", time.time()
 while True:
-    if time.time() - start > 90:
+    if time.time() - start > int(os.environ.get("DRIVE_LIMIT", 90)):
         proc.kill()
         sys.exit("drive.py: timed out")
     if select.select([master], [], [], 0.5)[0]:

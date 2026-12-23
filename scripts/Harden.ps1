@@ -41,6 +41,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Write-Host 'This is the 32-bit "Windows PowerShell (x86)". Close it and use the normal Windows PowerShell.' -ForegroundColor Red; exit 1 }
 
 $productType = [int](Get-CimInstance Win32_OperatingSystem).ProductType   # 1 workstation, 2 DC, 3 server
 $isDC        = ($productType -eq 2)
@@ -48,33 +49,87 @@ $meSid       = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $meName      = $env:USERNAME
 $stamp       = Get-Date -Format 'yyyyMMdd-HHmmss'
 $desktop     = [Environment]::GetFolderPath('Desktop')
+if (-not $desktop) { $desktop = $env:USERPROFILE }   # '' when the Desktop folder does not exist
 $backup      = Join-Path $desktop "CP-Backup-$stamp"
 $log         = New-Object System.Collections.Generic.List[string]
 
 function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c; $log.Add($t) }
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 
-function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
+$undo = New-Object System.Collections.Generic.List[object]   # first old value of every registry value this run changes
+$maxAge = 60                                                 # password limit in days; a shorter one that is already set is kept
+$want = [ordered]@{}                                         # the values this script wants, compared again after gpupdate
+function Save-Old($Key, [string]$Path, [string]$Name) {
+    foreach ($e in $undo) { if ($e.Path -eq $Path -and $e.Name -eq $Name) { return } }
+    $old = [pscustomobject]@{ Path = $Path; Name = $Name; Kind = ''; Value = $null }   # Kind '' = the value did not exist
+    if ($Key -and $Key.GetValueNames() -contains $Name) {
+        $old.Kind  = [string]$Key.GetValueKind($Name)
+        $old.Value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    }
+    $undo.Add($old)
+    $undo | Export-Clixml -Path (Join-Path $backup 'registry-before.xml') -ErrorAction Stop
+}
+# -Accept: values that are at least as strict and are left alone
+function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord', [string[]]$Accept = @()) {
     $old = $null
     $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
     if ($k) { $old = $k.GetValue($Name, $null) }
+    if ($null -ne $old -and $Accept -contains [string]$old) { $Value = $old }
+    $want["$Path|$Name"] = @{ Path = $Path; Name = $Name; Value = $Value; Type = $Type; Remove = $false }
     if ($null -ne $old -and [string]$old -eq [string]$Value) { return }
     $msg = "{0}\{1}: {2} -> {3}" -f $Path, $Name, $(if ($null -eq $old) { '(not set)' } else { $old }), $Value
     if ($DryRun) { Say "  would set $msg" 'Yellow'; return }
-    if (-not $k) { New-Item -Path $Path -Force | Out-Null }   # only when the key is missing (New-Item -Force on an existing key wipes it)
-    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
-    Say "  set $msg" 'Green'
+    try {
+        Save-Old $k $Path $Name
+        if (-not $k) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }   # only when the key is missing (New-Item -Force on an existing key wipes it)
+        New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+        Say "  set $msg" 'Green'
+    } catch { $want.Remove("$Path|$Name"); Say "  FAILED: set $msg - $($_.Exception.Message)" 'Red' }
 }
 function Remove-RegValue([string]$Path, [string]$Name) {
+    $want["$Path|$Name"] = @{ Path = $Path; Name = $Name; Remove = $true }
     $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $k -or $null -eq $k.GetValue($Name, $null)) { return }
     if ($DryRun) { Say "  would remove $Path\$Name (currently $($k.GetValue($Name)))" 'Yellow'; return }
-    Remove-ItemProperty -LiteralPath $Path -Name $Name -Force
-    Say "  removed $Path\$Name" 'Green'
+    try {
+        Save-Old $k $Path $Name
+        Remove-ItemProperty -LiteralPath $Path -Name $Name -Force -ErrorAction Stop
+        Say "  removed $Path\$Name" 'Green'
+    } catch { $want.Remove("$Path|$Name"); Say "  FAILED: remove $Path\$Name - $($_.Exception.Message)" 'Red' }
+}
+# Group Policy runs again at the end, so read every wanted value back and put it right once more
+function Repair-AfterPolicy {
+    $back = 0
+    foreach ($w in @($want.Values)) {
+        $k = Get-Item -LiteralPath $w.Path -ErrorAction SilentlyContinue
+        $now = if ($k) { $k.GetValue($w.Name, $null) } else { $null }
+        if ($w.Remove) { if ($null -eq $now) { continue } }
+        elseif ($null -ne $now -and [string]$now -eq [string]$w.Value) { continue }
+        $back++
+        $did = 'fixed again for now'
+        try {
+            Save-Old $k $w.Path $w.Name
+            if ($w.Remove) { Remove-ItemProperty -LiteralPath $w.Path -Name $w.Name -Force -ErrorAction Stop }
+            else {
+                if (-not $k) { New-Item -Path $w.Path -Force -ErrorAction Stop | Out-Null }
+                New-ItemProperty -LiteralPath $w.Path -Name $w.Name -Value $w.Value -PropertyType $w.Type -Force -ErrorAction Stop | Out-Null
+            }
+        } catch { $did = "NOT fixed: $($_.Exception.Message)" }
+        Say "  [!] Group Policy changed $($w.Path)\$($w.Name) back to $(if ($null -eq $now) { '(not set)' } else { "'$now'" }) - $did" 'Red'
+    }
+    if ($back) {
+        Say "  $back value(s) are set by a policy and WILL come back. Fix the policy itself: gpedit.msc > Computer Configuration >" 'Red'
+        Say '  Administrative Templates > All Settings, sort by State, set the bad ones to Not Configured (domain: gpmc.msc).' 'Red'
+    } else { Say '  Group Policy did not change anything back' 'Green' }
 }
 function Run([string]$what, [scriptblock]$action) {
     if ($DryRun) { Say "  would $what" 'Yellow'; return }
     try { & $action; Say "  $what" 'Green' } catch { Say "  FAILED: $what - $($_.Exception.Message)" 'Red' }
+}
+function Start-Needed([string]$n, [string]$mode) {
+    try { Set-Service $n -StartupType $mode -ErrorAction Stop }
+    catch { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -Value 2 -ErrorAction Stop }
+    Start-Service $n -ErrorAction Stop
 }
 
 # Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
@@ -88,10 +143,11 @@ function Get-IisAccounts {
     }
     return $found
 }
-# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services and IIS use
+# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services, tasks and IIS use
 function Get-UsedAccounts {
     $used = @{}
     foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
+    foreach ($st in Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.Principal.LogonType)" -match 'Password' }) { $w = "$($st.Principal.UserId)"; if ($w -and $w -notmatch '^S-1-') { $used[($w -split '\\')[-1]] = "the scheduled task $($st.TaskName)" } }
     $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
     $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
     if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
@@ -128,10 +184,38 @@ if (-not $DryRun) {
         'terminal'     = 'HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server'
     }
     foreach ($n in $keys.Keys) { reg export $keys[$n] "$backup\$n.reg" /y | Out-Null }
+    if (-not (Test-Path -LiteralPath "$backup\secpol-before.inf")) { Say "  The backup could not be made in $backup - stopping, nothing was changed" 'Red'; exit 1 }
+    if (Test-Path "$env:windir\System32\GroupPolicy") { Copy-Item "$env:windir\System32\GroupPolicy" "$backup\GroupPolicy" -Recurse -Force -ErrorAction SilentlyContinue }
+    # secedit leaves out rights nobody holds; list them as empty so the undo also takes away what this script gives
+    $before = @(Get-Content -LiteralPath "$backup\secpol-before.inf")
+    $empty  = @('SeDenyNetworkLogonRight','SeDenyInteractiveLogonRight','SeDenyRemoteInteractiveLogonRight','SeDenyBatchLogonRight','SeDenyServiceLogonRight' | Where-Object { -not ($before -match "^$_\s*=") } | ForEach-Object { "$_ =" })
+    $before | ForEach-Object { $_; if ($_ -eq '[Privilege Rights]') { $empty } } | Set-Content -LiteralPath "$backup\secpol-before.inf" -Encoding Unicode
+    @'
+# Puts back every registry value that Harden.ps1 changed in this run. Run it from an elevated PowerShell.
+$xml = Join-Path $PSScriptRoot 'registry-before.xml'
+if (-not (Test-Path -LiteralPath $xml)) { Write-Host '  This run changed no registry value'; exit }
+foreach ($e in Import-Clixml $xml) {
+    $root = if ($e.Path -like 'HKCU:*') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
+    $sub  = $e.Path -replace '^HK\w+:\\', ''
+    try {
+        if ($e.Kind) {
+            $v = $e.Value
+            if ($e.Kind -eq 'MultiString') { $v = [string[]]@($v) }
+            if ($e.Kind -eq 'Binary') { $v = [byte[]]@($v) }
+            $k = $root.CreateSubKey($sub)
+            $k.SetValue($e.Name, $v, [Microsoft.Win32.RegistryValueKind]$e.Kind)
+        } else {
+            $k = $root.OpenSubKey($sub, $true)
+            if ($k) { $k.DeleteValue($e.Name, $false) }
+        }
+        Write-Host "  restored $($e.Path)\$($e.Name)" -ForegroundColor Green
+    } catch { Write-Host "  FAILED: $($e.Path)\$($e.Name) - $($_.Exception.Message)" -ForegroundColor Red }
+}
+'@ | Set-Content -LiteralPath "$backup\undo-registry.ps1" -Encoding ASCII
     Say "  saved to $backup" 'Green'
     Say '  To undo security policy: secedit /configure /db undo.sdb /cfg "<backup>\secpol-before.inf"' 'DarkGray'
     Say '  To undo audit policy:    auditpol /restore /file:"<backup>\auditpol-before.csv"' 'DarkGray'
-    Say '  To undo a registry key:  reg import "<backup>\<name>.reg"' 'DarkGray'
+    Say '  To undo the registry:    & "<backup>\undo-registry.ps1"   (the .reg files only bring back old values, they do not remove added ones)' 'DarkGray'
 } else { Say '  (skipped in dry run)' 'Yellow' }
 
 # ------------------------------------------------------------------ 1. account policy + user rights
@@ -145,6 +229,16 @@ if ($isDC) {
     Say '  Then run: gpupdate /force   (values to use are in the checklist)' 'Yellow'
 } else {
     $delegation = ''   # workstations and member servers: nobody
+    # keep numbers that are already stricter
+    $now = @{}
+    $curInf = Join-Path $env:TEMP "cp-harden-$stamp.inf"
+    secedit /export /cfg $curInf /areas SECURITYPOLICY /quiet | Out-Null
+    foreach ($l in Get-Content $curInf -ErrorAction SilentlyContinue) { if ($l -match '^(\w+)\s*=\s*(-?\d+)\s*$') { $now[$Matches[1]] = [int]$Matches[2] } }
+    Remove-Item $curInf -Force -ErrorAction SilentlyContinue
+    $maxAge  = if ($now['MaximumPasswordAge'] -ge 2 -and $now['MaximumPasswordAge'] -lt 60) { $now['MaximumPasswordAge'] } else { 60 }
+    $minLen  = if ($now['MinimumPasswordLength'] -gt 14) { $now['MinimumPasswordLength'] } else { 14 }
+    $lockout = if ($now['LockoutBadCount'] -ge 5 -and $now['LockoutBadCount'] -lt 10) { $now['LockoutBadCount'] } else { 10 }
+    $lockMin = if ($now['LockoutDuration'] -gt 30) { $now['LockoutDuration'] } else { 30 }
     $inf = @"
 [Unicode]
 Unicode=yes
@@ -153,13 +247,13 @@ signature="`$CHICAGO`$"
 Revision=1
 [System Access]
 MinimumPasswordAge = 1
-MaximumPasswordAge = 60
-MinimumPasswordLength = 14
+MaximumPasswordAge = $maxAge
+MinimumPasswordLength = $minLen
 PasswordComplexity = 1
 PasswordHistorySize = 24
 ClearTextPassword = 0
-LockoutBadCount = 10
-LockoutDuration = 30
+LockoutBadCount = $lockout
+LockoutDuration = $lockMin
 ResetLockoutCount = 30
 EnableGuestAccount = 0
 LSAAnonymousNameLookup = 0
@@ -185,8 +279,8 @@ SeDenyRemoteInteractiveLogonRight = *S-1-5-32-546
 SeDenyBatchLogonRight = *S-1-5-32-546
 SeDenyServiceLogonRight = *S-1-5-32-546
 "@
-    Say '  Password: min age 1, max age 60, length 14, history 24, complexity on, reversible off'
-    Say '  Lockout:  10 attempts, 30 min duration, 30 min reset   (below 5 has been scored as a PENALTY)'
+    Say "  Password: min age 1, max age $maxAge, length $minLen, history 24, complexity on, reversible off"
+    Say "  Lockout:  $lockout attempts, $lockMin min duration, 30 min reset   (below 5 has been scored as a PENALTY)"
     Say '  Rights:   Act as OS / Credential Manager / Create token / Delegation = nobody; Debug, Take ownership, Load driver = Administrators; Guests denied logon'
     if (-not $DryRun) {
         $infPath = Join-Path $backup 'cp-hardened.inf'
@@ -202,7 +296,7 @@ Step 'Audit policy'
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'ProcessCreationIncludeCmdLine_Enabled' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging' 1
-Run 'enable Success+Failure auditing on every subcategory (auditpol)' {
+$auditAll = {
     auditpol /set /category:* /success:enable /failure:enable | Out-Null
     if ($LASTEXITCODE -ne 0) {
         # fallback: the nine audit categories by GUID (works on any language of Windows)
@@ -211,6 +305,7 @@ Run 'enable Success+Failure auditing on every subcategory (auditpol)' {
         if ($LASTEXITCODE -ne 0) { throw "auditpol exit $LASTEXITCODE" }
     }
 }
+Run 'enable Success+Failure auditing on every subcategory (auditpol)' $auditAll
 
 # ------------------------------------------------------------------ 3. security options
 Step 'Security options (Local Policies > Security Options)'
@@ -239,13 +334,20 @@ Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RequireSi
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'SealSecureChannel' 1
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'SignSecureChannel' 1
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RequireStrongKey' 1
-Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity' 1
+# safe by default, so only touched when somebody made them unsafe: path, name, unsafe value, safe value
+foreach ($o in @($L, 'ForceGuest', 1, 0), @('HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters', 'DisablePasswordChange', 1, 0), @('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager', 'ProtectionMode', 0, 1)) {
+    $k = Get-Item -LiteralPath $o[0] -ErrorAction SilentlyContinue
+    if ($k -and $k.GetValue($o[1], $null) -eq $o[2]) { Set-Reg $o[0] $o[1] $o[3] }
+}
+$k = Get-Item -LiteralPath $LS -ErrorAction SilentlyContinue
+if ($k -and @($k.GetValue('NullSessionShares', $null) | Where-Object { $_ }).Count) { Say "  Shares open to anonymous users: $(@($k.GetValue('NullSessionShares')) -join ', ')" 'Yellow'; Remove-RegValue $LS 'NullSessionShares' }
+Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity' 1 -Accept 2   # 2 = require signing
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Providers\LanMan Print Services\Servers' 'AddPrinterDrivers' 1
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' 'ClearPageFileAtShutdown' 1
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'AllocateCDRoms' '1' 'String'   # CD-ROM access for the local user only
 # UAC + logon screen
 Set-Reg $SY 'EnableLUA' 1
-Set-Reg $SY 'ConsentPromptBehaviorAdmin' 2     # prompt for consent on the secure desktop
+Set-Reg $SY 'ConsentPromptBehaviorAdmin' 2 -Accept 1   # 2 = consent, 1 = credentials, both on the secure desktop
 Set-Reg $SY 'ConsentPromptBehaviorUser' 0      # standard users: automatically deny elevation
 Set-Reg $SY 'PromptOnSecureDesktop' 1
 Set-Reg $SY 'FilterAdministratorToken' 1
@@ -254,7 +356,7 @@ Set-Reg $SY 'EnableSecureUIAPaths' 1
 Set-Reg $SY 'EnableVirtualization' 1
 Set-Reg $SY 'DisableCAD' 0                     # require CTRL+ALT+DEL
 Set-Reg $SY 'DontDisplayLastUserName' 1
-Set-Reg $SY 'InactivityTimeoutSecs' 900
+Set-Reg $SY 'InactivityTimeoutSecs' 900 -Accept (1..900)
 Set-Reg $SY 'ShutdownWithoutLogon' 0
 if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LDAPServerIntegrity' 2   # require LDAP signing
@@ -264,20 +366,25 @@ if ($isDC) {
 Step 'Credential protection'
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $wlKey = Get-Item -LiteralPath $wl -ErrorAction SilentlyContinue
-if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say "  Winlogon stored a plain-text password for '$($wlKey.GetValue('DefaultUserName', ''))' (write it down if a forensics question asks)" 'Yellow' }
+if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say "  Winlogon stored a plain-text password for '$($wlKey.GetValue('DefaultUserName', ''))': '$($wlKey.GetValue('DefaultPassword'))' (write it down, a forensics question may ask for it)" 'Yellow' }
 Remove-RegValue $wl 'DefaultPassword'
 if ($wlKey -and [string]$wlKey.GetValue('AutoAdminLogon', '') -eq '1') { Set-Reg $wl 'AutoAdminLogon' '0' 'String' }
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0
-Set-Reg $L 'RunAsPPL' 1                            # LSA protection, needs reboot
+Set-Reg $L 'RunAsPPL' 1 -Accept $(if ([Environment]::OSVersion.Version.Build -ge 22621) { 2 })   # LSA protection, needs reboot (2 = without UEFI lock, only works on Windows 11 22H2 and later)
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'AlwaysInstallElevated' 0
 Set-Reg 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'AlwaysInstallElevated' 0
 
 # ------------------------------------------------------------------ 5. firewall
 Step 'Windows Firewall (turn on; no ports are blocked)'
-Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogMaxSizeKilobytes 16384 }
+foreach ($n in 'BFE','MpsSvc') {   # the firewall cannot be configured while its services are off
+    $s = Get-Service $n -ErrorAction SilentlyContinue
+    if ($s -and $s.Status -ne 'Running') { Run "$n -> Automatic and started (was $($s.StartType)/$($s.Status))" { Start-Needed $n 'Automatic' } }
+}
+Run 'enable Domain/Private/Public profiles' { Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogMaxSizeKilobytes 16384 -ErrorAction Stop }
 foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
     $k = Get-Item -LiteralPath "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" -ErrorAction SilentlyContinue
     if ($k -and $null -ne $k.GetValue('EnableFirewall', $null)) { Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'EnableFirewall' 1 }
+    if ($k -and $k.GetValue('DefaultInboundAction', $null) -eq 0) { Set-Reg "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'DefaultInboundAction' 1 }   # 0 = allow everything in
 }
 
 # ------------------------------------------------------------------ 6. Defender
@@ -344,7 +451,11 @@ Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client' 'AllowDigest' 0
 $hp = 'HKLM\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths'
 foreach ($share in '\\*\SYSVOL','\\*\NETLOGON') {
     # reg.exe because the value name contains * (PowerShell would treat it as a wildcard)
-    Run "hardened UNC path $share" { reg add $hp /v $share /t REG_SZ /d 'RequireMutualAuthentication=1, RequireIntegrity=1' /f | Out-Null }
+    Run "hardened UNC path $share" {
+        Save-Old (Get-Item -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths' -ErrorAction SilentlyContinue) 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths' $share
+        reg add $hp /v $share /t REG_SZ /d 'RequireMutualAuthentication=1, RequireIntegrity=1' /f | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "reg add exit $LASTEXITCODE" }
+    }
 }
 
 # ------------------------------------------------------------------ 8. SMB
@@ -374,6 +485,11 @@ if ((Get-ItemProperty -LiteralPath $ts -ErrorAction SilentlyContinue).fDenyTSCon
     Say '  RDP is off - not touching it. If the README says RDP is required, turn it on in System Properties > Remote and run this again.'
     $tspKey = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction SilentlyContinue
     if ($tspKey -and $tspKey.GetValue('UserAuthentication', $null) -eq 0) { Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'UserAuthentication' 1 }
+}
+
+foreach ($p in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services', "$ts\WinStations\RDP-Tcp") {   # 2 and 4 let an administrator watch a session without asking
+    $k = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+    if ($k -and $k.GetValue('Shadow', $null) -in 2, 4) { Set-Reg $p 'Shadow' 1 }
 }
 
 # ------------------------------------------------------------------ 10. updates
@@ -442,11 +558,7 @@ foreach ($n in @($must.Keys)) {
     $s = Get-Service $n -ErrorAction SilentlyContinue
     if (-not $s -or ($s.StartType -ne 'Disabled' -and $s.Status -eq 'Running')) { continue }
     $mode = $must[$n]
-    Run "$n -> $mode and started (was $($s.StartType)/$($s.Status))" {
-        try { Set-Service $n -StartupType $mode -ErrorAction Stop }
-        catch { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -Value 2 -ErrorAction Stop }
-        Start-Service $n -ErrorAction Stop
-    }
+    Run "$n -> $mode and started (was $($s.StartType)/$($s.Status))" { Start-Needed $n $mode }
 }
 foreach ($n in 'W32Time','CryptSvc') {
     $s = Get-Service $n -ErrorAction SilentlyContinue
@@ -516,7 +628,7 @@ if (-not $isDC) {
                 Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
             }
         }
-        Say '  Note: other users whose password is older than 60 days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords).' 'DarkGray'
+        Say "  Note: other users whose password is older than $maxAge days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords)." 'DarkGray'
     }
 } else {
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
@@ -537,13 +649,19 @@ if (-not $isDC) {
 # ------------------------------------------------------------------ done
 Step 'Finish'
 if (-not $DryRun) {
-    Run 'gpupdate /force' { gpupdate /force | Out-Null }
+    'n','n' | gpupdate /force | Out-Null   # 'n' answers its hidden "OK to log off?" question
+    if ($LASTEXITCODE -eq 0) { Say '  gpupdate /force' 'Green' } else { Say "  gpupdate exit code $LASTEXITCODE (a domain that cannot be reached?)" 'Yellow' }
+    if (Test-Path "$env:windir\System32\GroupPolicy\Machine\Microsoft\Windows NT\Audit\audit.csv") {
+        Say '  Local Group Policy has its own audit policy (gpedit.msc > Security Settings > Advanced Audit Policy Configuration): check it there too' 'Yellow'
+        Run 'enable Success+Failure auditing again after gpupdate' $auditAll
+    }
+    Repair-AfterPolicy
     # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
     # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
     # Its password stays the same; only its age starts again today.
     foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
         if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
-        Run "$n ($($usedAccounts[$n])): the password was older than the new 60-day limit, so its 60 days start today and it can still sign in" {
+        Run "$n ($($usedAccounts[$n])): the password was older than the new $maxAge-day limit, so its $maxAge days start today and it can still sign in" {
             if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
             else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
             if (Test-PasswordExpired $n) {

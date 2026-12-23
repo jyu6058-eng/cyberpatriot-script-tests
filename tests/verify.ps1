@@ -6,6 +6,9 @@ $planted = Get-Content out\planted.json -Raw | ConvertFrom-Json
 function Read-Report([string]$p) { if (Test-Path $p) { @(Get-Content $p) } else { @() } }
 $before = Read-Report out\audit-before.txt
 $full   = Read-Report out\audit-full.txt
+$uDry   = Read-Report out\users-dryrun.txt
+$uDone  = Read-Report out\users-apply.txt
+$uAgain = Read-Report out\users-after.txt
 $after  = Read-Report out\audit-after.txt
 $fullDone = @($full | Where-Object { $_ -match 'DONE: \d+ \[!\] findings' }).Count -gt 0
 $results = New-Object System.Collections.Generic.List[object]
@@ -28,6 +31,26 @@ $detect = @(
     ,@('weak-policy','Act as OS given to a user','SeTcbPrivilege should be assigned to NO ONE',$true,'b')
     ,@('weak-policy','Debug programs given to Everyone','^\[!\] SeDebugPrivilege',$true,'b')
     ,@('weak-policy','Take ownership given to a local user (exported by name)','^\[!\] SeTakeOwnershipPrivilege\s.*\bhacker\b',$true,'b')
+    ,@('weak-policy','Shut down the system given to a user','^\[!\] SeShutdownPrivilege',$false,'b')
+    ,@('orphan-admin-sid','Dead SID in Administrators','S-1-5-21-1111111111-2222222222-3333333333-1105',$true,'b')
+    ,@('orphan-admin-sid','...and the other administrators are still listed','^\[\?\] Administrators .*hacker',$true,'b')
+    ,@('local-gpo','Setting in local Group Policy','WindowsUpdate \\ DisableWindowsUpdateAccess = 1',$false,'b')
+    ,@('local-gpo','Windows Update blocked','^\[!\] DisableWindowsUpdateAccess = 1',$true,'b')
+    ,@('odd-options','Guest-only sharing model','Guest only',$true,'b')
+    ,@('odd-options','Machine password changes off','DisablePasswordChange = 1',$true,'b')
+    ,@('odd-options','Weak permissions of system objects','ProtectionMode = 0',$true,'b')
+    ,@('odd-options','Anonymous share','NullSessionShares\): Data',$true,'b')
+    ,@('odd-options','RDP session watching without asking','watched without asking',$true,'b')
+    ,@('already-stricter','LDAP signing 2 is accepted','^\[ok\] LDAP client signing.*= 2',$false,'b')
+    ,@('fw-domain-off','Firewall lets everything in','Domain profile lets EVERYTHING in',$true,'b')
+    ,@('fw-domain-off','...also by Group Policy','lets EVERYTHING in through the firewall for DomainProfile',$true,'b')
+    ,@('lsa-package','LSA security package','LSA Security Packages contains .evilssp',$false,'b')
+    ,@('svc-dll','Service DLL outside Windows','dllsvc loads a DLL from outside',$false,'b')
+    ,@('policies-run','Run key under Policies','PolUp = C:\\Users\\Public\\up2\.exe',$false,'b')
+    ,@('task-in-microsoft','Task hidden between the Microsoft tasks','suspicious: .*ScheduledDefragX',$false,'b')
+    ,@('iis-weak','PHP web shell','^\[!\] Web shell\? .*\\s\.php',$false,'b')
+    ,@('iis-weak','Web shell in a site outside the usual folders','^\[!\] Web shell\? .*x\.phtml',$false,'b')
+    ,@('audit-cleared','Auditing only Success','record only Success or only Failure: .*Logon',$true,'b')
     ,@('audit-cleared','Auditing turned off','audit subcategories have No Auditing',$true,'b')
     ,@('reg-lsa','Anonymous enumeration allowed','anonymous enumeration of SAM accounts and shares\s+= 0',$true,'b')
     ,@('reg-lsa','LM auth level 2','LAN Manager auth level.*= 2',$true,'b')
@@ -96,12 +119,33 @@ foreach ($d in $detect) {
     if ($fixed) { Rec 'Fixed afterwards' $desc (-not (Has $after $rx)) 'not reported by Audit after Users+Harden' }
 }
 
+if (Planted 'iis-weak') { Rec 'Audit false alarms' 'Harmless PHP page is not reported' (-not (Has $before 'harmless\.php')) }
+if ((Planted 'harmless-names') -and $fullDone) { Rec 'Audit false alarms' 'ssh-keygen and cryptcatsvc are not called hacking tools' (-not (Has $full '^\[!\].*(ssh-keygen|cryptcatsvc)')) }
+$noise = @($before | Where-Object { $_ -match 'In a Microsoft folder but suspicious|loads a DLL from outside|LSA .* contains' -and $_ -notmatch 'ScheduledDefragX|dllsvc|evil' })
+Rec 'Audit false alarms' 'New persistence checks are quiet about stock Windows' ($noise.Count -eq 0) (($noise | Select-Object -First 3) -join ' | ')
+$x86 = Read-Report out\x86.txt
+Rec 'All scripts' '32-bit PowerShell is refused' ((Has $x86 'Harden\.ps1 exit 1') -and (Has $x86 'Audit\.ps1 exit 1')) ($x86 -join ', ')
+
 # ---------------------------------------------------------------- 2. Users.ps1 real state
 $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { ($_.Name -split '\\')[-1] })
 function U([string]$n) { Get-LocalUser -Name $n -ErrorAction SilentlyContinue }
 if (Planted 'user-hacker-admin')   { Rec 'Users.ps1' 'Unauthorized admin "hacker" deleted' (-not (U 'hacker')) }
 if (Planted 'user-svc$-hidden')    { Rec 'Users.ps1' 'Hidden user "svc$" deleted' (-not (U 'svc$')) }
 if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" kept but no longer an admin' ((U 'akim') -and ($admins -notcontains 'akim')) }
+if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" is in Users now, so can still sign in' (@(Get-LocalGroupMember -SID 'S-1-5-32-545' | ForEach-Object { ($_.Name -split '\\')[-1] }) -contains 'akim') }
+if (Planted 'orphan-admin-sid')    { Rec 'Users.ps1' 'Dead SID reported, and akim next to it' ((Has $uDry '\[!\] S-1-5-21-1111111111') -and (Has $uDry '\[!\] akim is an administrator')) }
+if (Planted 'orphan-admin-sid')    { Rec 'Users.ps1' 'Dead SID removed from Administrators' ($admins.Count -gt 0 -and -not (Has $uAgain 'S-1-5-21-1111111111')) }
+Rec 'Users.ps1' 'New README admin "zadmin" created and made an admin' ($admins -contains 'zadmin')
+Rec 'Users.ps1' 'Failed create says FAILED, not created' ((Has $uDone 'FAILED, nothing changed') -and -not (U 'a-name-that-is-much')) (($uDone | Where-Object { $_ -match 'FAILED' } | Select-Object -First 2) -join ' | ')
+Rec 'Users.ps1' 'README text after the lists is not a user name' (-not (Has $uDry 'RDP does not exist'))
+Rec 'Users.ps1' 'Bullet in front of a name is understood' (-not (Has $uDry '- carol'))
+if (Planted 'group-finance') {
+    $fin = @(Get-LocalGroupMember -Group Finance | ForEach-Object { ($_.Name -split '\\')[-1] })
+    Rec 'Users.ps1' '[group Finance]: akim added, carol removed' (($fin -contains 'akim') -and ($fin -notcontains 'carol')) ($fin -join ', ')
+}
+Rec 'Users.ps1' '[group Auditors] created with mlee' (@(Get-LocalGroupMember -Group Auditors -ErrorAction SilentlyContinue | ForEach-Object { ($_.Name -split '\\')[-1] }) -contains 'mlee')
+$left = @($uAgain | Where-Object { $_ -match '^\[[!?]\].*(akim|mlee|zadmin|carol|bwong|hacker|svc\$|1111111111)' })
+Rec 'Users.ps1' 'Nothing left to do on a second run' ($uAgain.Count -gt 5 -and $left.Count -eq 0) (($left | Select-Object -First 3) -join ' | ')
 if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
 $ur = Read-Report out\users-roles.txt
@@ -123,7 +167,7 @@ Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $
 $pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($pwFile) {
     $names = @(Get-Content $pwFile.FullName | ForEach-Object { ($_ -split "`t")[0] })
-    $okNames = ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and (@($names | Where-Object { $_ -eq 'bwong' }).Count -eq 1) -and ($names -notcontains $env:USERNAME)
+    $okNames = ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and (@($names | Where-Object { $_ -eq 'bwong' }).Count -eq 1) -and (@($names | Where-Object { $_ -eq 'mlee' }).Count -eq 1) -and ($names -notcontains 'a-name-that-is-much-too-long') -and ($names -notcontains $env:USERNAME)
     Rec 'Users.ps1' 'Password file: each user once, current user excluded' $okNames ($names -join ', ')
 } else { Rec 'Users.ps1' 'Password file written to Desktop' $false }
 function Compare-Snapshot([string]$a, [string]$b) {
@@ -227,7 +271,18 @@ Rec 'Harden.ps1 -ExploitProtection' 'System DEP, CFG, SEHOP, ASLR on' $epOk "DEP
 $nx = (bcdedit /enum '{current}' | Select-String -Pattern '^\s*nx\s+(\S+)').Matches | ForEach-Object { $_.Groups[1].Value }
 Rec 'Harden.ps1 -ExploitProtection' 'DEP set to OptOut' ("$nx" -eq 'OptOut') "nx = $nx"
 $h1 = Read-Report out\harden-1.txt; $h2 = Read-Report out\harden-2.txt
-$fails = @($h1 | Where-Object { $_ -match 'FAILED' })
+if (Planted 'refused-write') { Rec 'Harden.ps1' 'Refused registry write is called FAILED' ((Has $h1 'FAILED: set .*\\Edge\\SmartScreenEnabled') -and -not (Has $h1 '^\s+set .*\\Edge\\')) }
+if (Planted 'local-gpo') {
+    Rec 'Harden.ps1' 'Value put back by Group Policy is fixed again and reported' (($null -eq (RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DisableWindowsUpdateAccess')) -and (Has $h1 'Group Policy changed .*DisableWindowsUpdateAccess'))
+    Rec 'Harden.ps1' 'Audit policy put back by Group Policy is fixed again' (@(auditpol /get /subcategory:'{0CCE921B-69AE-11D9-BED3-505054503030}' | Where-Object { $_ -match 'Success and Failure' }).Count -eq 1)
+}
+if (Planted 'already-stricter') { Rec 'Harden.ps1' 'Stricter values are kept' (((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity') -eq 2) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'InactivityTimeoutSecs') -eq 300)) }
+if (Planted 'service-account') {
+    Rec 'Harden.ps1' 'Account of a service can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/svcacct,user").PasswordExpired.Value -eq 0)
+    Rec 'Harden.ps1' 'Normal account loses "password never expires"' ($null -ne (U 'mlee').PasswordExpires)
+}
+if (Planted 'autologon') { Rec 'Harden.ps1' 'Deleted plain-text password is shown first' (Has $h1 'Plain!Text1') }
+$fails = @($h1 | Where-Object { $_ -match 'FAILED' -and $_ -notmatch '\\Edge\\' })
 Rec 'Harden.ps1' 'No step reported FAILED' ($fails.Count -eq 0) (($fails | Select-Object -First 4) -join ' | ')
 $redo = @($h2 | Where-Object { $_ -match '^\s+set HK' })
 Rec 'Harden.ps1' 'Second run does not redo registry changes' ($redo.Count -eq 0) "$($redo.Count) re-set: $(($redo | Select-Object -First 3) -join ' | ')"

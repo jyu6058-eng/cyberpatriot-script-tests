@@ -3,12 +3,16 @@
 Runs `scripts/Audit.ps1`, `scripts/Harden.ps1` and `scripts/Users.ps1` on a throwaway
 GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
 
-1. `tests/plant.ps1` plants about 40 CyberPatriot-style vulnerabilities. It blocks inbound
+1. `tests/plant.ps1` plants about 60 CyberPatriot-style vulnerabilities. It blocks inbound
    test ports first, so nothing planted is reachable from the internet.
 2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing;
    then Users `-Apply` and Harden run; then Harden runs again with `-ExploitProtection`.
 3. `tests/verify.ps1` checks what Audit detected and the real Windows state afterwards,
    and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
+4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
+   registry value is what it was before.
+
+The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
 Not covered: the domain-controller paths (the VM cannot be promoted and rebooted). Harden's DNS
 block is extracted and run on a standalone DNS server instead. Its Defender block is also run against a
@@ -27,7 +31,8 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
     sudo bash scripts/ccp-script.sh --undo RUN_ID
 
 `tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
-Docker containers and checks the result. Not covered: running services (containers have no systemd), a real
+Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with
+systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered: a real
 desktop session and `dist-upgrade`.
 
 ## Linux: `scripts/ccp-evidence.py`
@@ -61,8 +66,8 @@ login.conf, pkg). The Linux script does not run there. **Practice only**, for th
     sh scripts/ccp-freebsd.sh --undo RUN_ID
 
 It does not read README web pages: type the user and service lists when asked, or use `--config FILE`
-(see the top of the script). It has no desktop or browser section.
-`tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
+(see the top of the script). It has no desktop or browser section. Settings of MySQL, PostgreSQL, Redis and NFS
+are only reported, not changed. `tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
 
 ## License
 

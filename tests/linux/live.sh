@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Tests that need real running services. Runs inside a disposable container with systemd as PID 1
+# (started by "run.sh live SYSTEM", never on a real machine). Usage: live.sh GROUP
+set -uo pipefail
+[[ -f /.dockerenv && -d /run/systemd/system ]] || { echo "Refusing to run outside a container with systemd (use run.sh live)." >&2; exit 1; }
+HERE="$(cd "$(dirname "$0")" && pwd)"; S="${SCRIPT:-/repo/scripts/ccp-script.sh}"
+FAILED=0
+umask 022; export LC_ALL=C SUDO_USER=alice
+check() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILED=1; fi; }
+no() { ! "$@"; }
+conf() { printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="bob"\nCRITICAL_SERVICES="%s"\n' "$1" > /root/t.conf; }
+run() { local yes="$1"; shift; python3 "$HERE/drive.py" "$yes" -- bash "$S" --no-color --config /root/t.conf "$@" > /tmp/out 2>&1; }
+out() { grep -qE -- "$1" /tmp/out; }
+undo() { bash "$S" --undo "$(ls /root/cp-super/backups | tail -n1)" --no-color </dev/null > /tmp/undo 2>&1; }
+active() { systemctl is-active --quiet "$1"; }
+wait_for() { for _ in $(seq 20); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+only() { local u; for u in apache2 nginx mariadb postgresql vsftpd smbd nmbd nfs-server dovecot; do [[ " $* " == *" $u "* ]] || systemctl stop "$u" 2>/dev/null; done; }
+web() { [[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$1")" == "$2" ]]; }
+id alice >/dev/null 2>&1 || useradd -m -s /bin/bash alice; id bob >/dev/null 2>&1 || useradd -m -s /bin/bash bob
+usermod -aG sudo alice; printf 'alice:Good!Pass2026x\nbob:Good!Pass2026x\n' | chpasswd
+# Samba does not start without a network card; the namespace "far" plays another computer
+ip link add v0 type veth peer name v1; ip netns add far; ip link set v1 netns far; ip addr add 10.9.9.1/24 brd + dev v0; ip link set v0 up
+ip netns exec far sh -c 'ip addr add 10.9.9.2/24 dev v1; ip link set v1 up; ip link set lo up'
+far() { ip netns exec far "$@"; }
+sed -i '/\[::\]/d' /etc/nginx/sites-available/default; sed -i 's/^listen=NO/listen=YES/; s/^listen_ipv6=YES/#&/' /etc/vsftpd.conf   # no IPv6 here
+
+case "${1:-}" in
+units)   # planted services that come back by themselves
+  conf ssh; wait_for active ssh
+  D=/home/alice/.config/systemd/user; mkdir -p $D/default.target.wants
+  printf '[Service]\nExecStart=/bin/bash -c "while :; do sleep 7 </dev/null; done; exec nc -l -p 4444"\nRestart=always\n[Install]\nWantedBy=default.target\n' > $D/uevil.service
+  ln -s ../uevil.service $D/default.target.wants/; chown -R alice: /home/alice/.config; loginctl enable-linger alice
+  printf '[Service]\nType=oneshot\nExecStart=/bin/bash -c "date >> /var/tmp/beacon; timeout 1 nc -l -p 4445; true"\n' > /etc/systemd/system/tevil.service
+  printf '[Timer]\nOnActiveSec=1\nOnUnitActiveSec=2\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/tevil.timer
+  systemctl daemon-reload; systemctl enable --now tevil.timer
+  check "(plant) the timer runs" wait_for test -s /var/tmp/beacon
+  check "(plant) the user service runs" wait_for pgrep -u alice -f 'l -p 4444'
+  run 'NOPE' --apply --only backdoors; check "nothing is stopped without a yes" active tevil.timer
+  run "Disable and stop '" --apply --only backdoors
+  check "both are reported as FIXED" test "$(grep -cE '^\[FIXED\].*Disabled (tevil|uevil).service' /tmp/out)" = 2
+  check "the timer is stopped" no active tevil.timer
+  n="$(wc -l < /var/tmp/beacon)"; sleep 6; check "...so the service does not start again" test "$n" = "$(wc -l < /var/tmp/beacon)"
+  check "the user service is gone" no pgrep -u alice -f 'l -p 4444'
+  check "...and does not start at the next login" no test -e $D/default.target.wants/uevil.service -o -e $D/uevil.service
+  undo; check "--undo gives the unit files back" test -f $D/uevil.service -a -L $D/default.target.wants/uevil.service
+  check "--undo gives the timer back" systemctl is-enabled --quiet tevil.timer
+  ;;
+login)   # yes to every question, then sign in over the network like a real user
+  conf "ssh apache2 samba"; echo 'NEW_PASSWORD="Good!Pass2026x"' >> /root/t.conf; systemctl restart nmbd smbd; wait_for active ssh
+  printf '#!/bin/sh\necho "Good!Pass2026x"\n' > /tmp/pw; chmod 755 /tmp/pw
+  sign_in() { far env SSH_ASKPASS=/tmp/pw SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w timeout 40 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no "$1@10.9.9.1" "$2" </dev/null 2>/dev/null; }
+  check "(plant) bob can sign in before" test "$(sign_in bob id\ -un)" = bob
+  DRIVE_LIMIT=250 run '.' --apply
+  check "the complete run reached its end" out 'Undo cmd:'
+  systemctl restart ssh; wait_for active ssh
+  check "bob signs in over SSH with a password" test "$(sign_in bob id\ -un)" = bob
+  check "alice signs in and still has sudo" test "$(sign_in alice 'echo "Good!Pass2026x" | sudo -S -p "" id -u')" = 0
+  check "a wrong password is refused" no far env SSH_ASKPASS=/bin/date SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w timeout 40 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no bob@10.9.9.1 true
+  check "the web server answers from another computer" far curl -s -m 5 -o /dev/null http://10.9.9.1/
+  check "Samba answers from another computer" far timeout 5 bash -c '</dev/tcp/10.9.9.1/445'
+  check "a port nobody needs is closed" no far timeout 5 bash -c '</dev/tcp/10.9.9.1/3306'
+  undo; systemctl restart ssh; wait_for active ssh
+  check "after --undo bob can sign in too" test "$(sign_in bob id\ -un)" = bob
+  ;;
+undo)    # services, masked units and Samba users
+  conf ssh; systemctl restart nmbd smbd; wait_for active smbd; (echo x; echo x) | smbpasswd -a -s bob; useradd mallory; (echo x; echo x) | smbpasswd -a -s mallory
+  check "(plant) smbd runs" active smbd
+  run 'Stop and disable:.*smbd|ctrl-alt' --apply --only services,desktop
+  check "smbd is stopped" no active smbd; check "ctrl-alt-del is masked" test "$(systemctl is-enabled ctrl-alt-del.target)" = masked
+  undo; check "--undo starts smbd again" active smbd; check "...and enables it" systemctl is-enabled --quiet smbd
+  check "--undo unmasks ctrl-alt-del" no test "$(systemctl is-enabled ctrl-alt-del.target)" = masked
+  conf "ssh samba"; run 'Samba user' --apply --only apps
+  check "the unauthorized Samba user is removed" no grep -q '^mallory' < <(pdbedit -L)
+  undo; check "--undo brings the Samba user back" grep -q '^mallory' < <(pdbedit -L)
+  check "...and smbd runs" active smbd
+  ;;
+nfs)     # a purge that would take the critical service with it
+  conf "ssh nfs"; echo '/srv 10.0.0.0/8(ro)' > /etc/exports
+  run 'rpcbind' --apply --only services
+  check "nfs-kernel-server is still installed" dpkg -s nfs-kernel-server
+  check "rpcbind stays and the reason is given" out 'rpcbind stays.*nfs'
+  check "/etc/exports is still there" test -s /etc/exports
+  conf ssh; run 'Safely purge: *nfs-kernel' --apply --only services
+  check "without nfs in the README it can be removed" no test -e /usr/sbin/rpc.nfsd
+  undo; check "...and --undo has a copy of /etc/exports" test -s /etc/exports
+  ;;
+web)     # Apache must survive a restart, Nginx must keep its sites
+  only apache2; conf "ssh apache2 nginx"
+  sed -i 's|DocumentRoot.*|&\n<Directory /var/www/html>\nOptions Indexes\nIndexOptions FancyIndexing\n</Directory>|' /etc/apache2/sites-available/000-default.conf
+  systemctl restart apache2; check "(plant) Apache runs" web 127.0.0.1/ 200
+  printf 'server {\n listen 8081;\n location /api { return 200 "ok"; }\n location /img/ {\n  alias /var/www/img/;\n }\n}\n' > /etc/nginx/conf.d/app.conf
+  sed -i 's/listen 80 /listen 8080 /' /etc/nginx/sites-available/default; systemctl restart nginx
+  check "(plant) the API answers" web 127.0.0.1:8081/api 200
+  run 'Harden (Apache2|Nginx)' --apply --only apps
+  systemctl restart apache2 nginx
+  check "Apache starts again" web 127.0.0.1/ 200
+  check "the API still answers" web 127.0.0.1:8081/api 200
+  undo; systemctl restart apache2 nginx; check "both run after --undo" active apache2; check "...the API too" web 127.0.0.1:8081/api 200
+  ;;
+database)
+  only mariadb postgresql; systemctl start mariadb postgresql; conf "ssh postgresql mysql"; H="$(ls /etc/postgresql/*/main/pg_hba.conf)"
+  sed -i -E 's/^(local .*)peer/\1trust/; s/^(host .*)scram-sha-256/\1trust/' "$H"
+  systemctl restart postgresql; pg() { runuser -u postgres -- psql -w -Atc "$1"; }; cd /
+  wait_for pg 'select 1'; pg 'create role app login'; pg "create role known login password 'Pw!12345'"; pg 'create database app'
+  tcp() { PGPASSWORD="$2" psql -w -h 127.0.0.1 -U "$1" -Atc 'select 1' app; }
+  check "(plant) trust lets everybody in" tcp app ''
+  run "Replace 'trust'" --apply --only apps
+  check "the role without a password is named first" out 'role\(s\) without a password: app '
+  check "no trust line is left" no grep -qE '^(local|host).*trust' "$H"
+  check "the administrator can still log in" pg 'select 1'
+  check "a role with a password still works" tcp known 'Pw!12345'
+  check "a role without one does not get in" no tcp app ''
+  pg "alter role app password 'New!12345'"; check "...until it has one" tcp app 'New!12345'
+  cp "$H" /tmp/h; sed -i -E 's/^(host .*)scram-sha-256/\1trust/' "$H"; pg "set password_encryption = 'md5'; alter role known password 'Pw!12345'"; systemctl reload postgresql
+  run "Replace 'trust'" --apply --only apps; check "a password stored as MD5 keeps working" tcp known 'Pw!12345'
+  printf '[mysqld]\nskip-grant-tables\n' > /etc/mysql/conf.d/z.cnf; systemctl restart mariadb
+  my() { mysql -h 127.0.0.1 -u whoever -Nse 'select 1'; }; check "(plant) MySQL lets everybody in" my
+  run 'Comment out these' --apply --only apps
+  check "MySQL asks for a password again" no my; check "...and root on this computer still works" mysql -e 'select 1'
+  ;;
+firewall)   # seen from another computer
+  only nginx vsftpd; conf "ssh nginx vsftpd"
+  systemctl stop apache2; printf 'server { listen 8081; return 200 "ok"; }\nserver { listen 127.0.0.1:8082; return 200 "ok"; }\n' > /etc/nginx/conf.d/a.conf; systemctl restart nginx vsftpd
+  cp /bin/nc.openbsd /usr/local/lib/nginx; (/usr/local/lib/nginx -lk 7777 >/dev/null 2>&1 &)   # a stranger with the same name
+  mkdir -p /etc/systemd/system/ssh.socket.d; printf '[Socket]\nListenStream=\nListenStream=2222\n' > /etc/systemd/system/ssh.socket.d/p.conf
+  systemctl daemon-reload; systemctl disable --now ssh; systemctl enable --now ssh.socket
+  ufw deny 80; ufw deny 8081/tcp   # stored rules, active as soon as UFW is on
+  check "(plant) port 8081 is reachable" far curl -s -m 4 10.9.9.1:8081
+  run 'Enforce UFW|passive ports|Allow critical port' --apply --only firewall
+  check "UFW is on" grep -q 'Status: active' < <(ufw status)
+  check "the web server on port 80 is reachable" far curl -s -m 4 10.9.9.1:80
+  check "...its second port too" far curl -s -m 4 10.9.9.1:8081
+  check "...and it was named" out "nginx.*8081/tcp"
+  check "SSH on its socket port is reachable" far timeout 4 bash -c 'exec 3<>/dev/tcp/10.9.9.1/2222; head -c 3 <&3 | grep -q SSH'
+  check "a port of an unpackaged 'nginx' stays closed" no far timeout 3 bash -c 'exec 3<>/dev/tcp/10.9.9.1/7777'
+  check "a port on 127.0.0.1 is not opened" no grep -qE '^(8082|7777)' < <(ufw status)
+  check "an FTP listing works through the firewall" far curl -s -m 8 -u 'bob:Good!Pass2026x' ftp://10.9.9.1/
+  run NOPE --audit --only firewall; check "the next audit has nothing to say about ports" no out 'port .*(may not|blocks)|passive transfers'
+  ;;
+services)  # a service that dies at once is not "started"; updates that are switched off elsewhere
+  conf "ssh vsftpd"; systemctl disable --now vsftpd; echo 'bogus_option=YES' >> /etc/vsftpd.conf
+  run 'Enable and start|Harden /etc/vsftpd' --apply --only services,apps
+  check "a dead service is not called started" no out 'FIXED.*Started vsftpd'
+  check "...the user is told" out 'WARN.*vsftpd.*not stay running'
+  sed -i '/bogus/d' /etc/vsftpd.conf; systemctl reset-failed vsftpd; run 'Enable and start' --apply --only services
+  check "a good one is started" active vsftpd; check "...and reported" out 'FIXED.*Started vsftpd'
+  systemctl stop apache2; systemctl mask apache2; conf "ssh apache2"; only; run 'Enable and start' --apply --only services
+  check "a masked critical service is started" active apache2
+  printf 'APT::Periodic::Enable "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > /etc/apt/apt.conf.d/99zz; systemctl mask --now apt-daily.timer apt-daily-upgrade.timer
+  run NOPE --audit --only updates; check "switched off updates are reported" out 'HIGH.*Enable is 0.*apt-daily.timer is masked'
+  run 'daily automatic' --apply --only updates; check "the timers run again" active apt-daily-upgrade.timer
+  check "...and it is reported" out 'FIXED.*daily automatic'
+  run 'daily automatic' --apply --only updates; check "nothing left to do: no question" no out 'Configure daily'
+  apt-get remove -y apparmor >/dev/null 2>&1; run 'Install AppArmor' --apply --only apparmor   # no network: cannot be installed
+  check "AppArmor that is not there is not called active" no out 'AppArmor service is enabled/active'
+  ;;
+*) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
+esac
+exit "$FAILED"
