@@ -16,9 +16,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           foreach ($n in 'MpsSvc','BFE','mpsdrv','EventLog','WinDefend','Schedule','LanmanServer','W3SVC') { reg export "HKLM\SYSTEM\CurrentControlSet\Services\$n" "out\svc-$n.reg" /y | Out-Null; sc.exe sdshow $n > "out\sd-$n.txt" }
-          foreach ($p in "$env:windir\System32\winevt\Logs", "$env:windir\System32\LogFiles\WMI\RtBackup", "$env:windir\System32\wevtsvc.dll", "$env:windir\ServiceProfiles\LocalService") { icacls $p } *> out\acl.txt
-          (Get-Acl 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog').Sddl > out\acl-eventlog-key.txt
-          (Get-Acl 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc').Sddl > out\acl-mpssvc-key.txt
+          $ErrorActionPreference = 'Continue'
+          cmd /c "icacls C:\Windows\System32\winevt\Logs > out\acl.txt 2>&1 & icacls C:\Windows\System32\winevt >> out\acl.txt 2>&1 & icacls C:\Windows\System32\LogFiles\WMI\RtBackup >> out\acl.txt 2>&1 & icacls C:\Windows\System32\wevtsvc.dll >> out\acl.txt 2>&1"
+          foreach ($n in 'EventLog','EventLog\Security','EventLog\System','MpsSvc') { "$n " + (Get-Acl "HKLM:\SYSTEM\CurrentControlSet\Services\$n").Sddl | Add-Content out\acl-keys.txt }
           $global:LASTEXITCODE = 0
       - name: Does a website survive Harden and a fresh start?
         run: |
