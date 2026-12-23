@@ -51,10 +51,10 @@ Rec 'Preview reports the policy that blocks Windows Update' (Has $p '\[!\] the p
 foreach ($v in 'DoNotConnectToWindowsUpdateInternetLocations', 'DisableWindowsUpdateAccess') { Remove-ItemProperty $wu $v -ErrorAction SilentlyContinue }      # as Harden.ps1 does
 $p = Update 'update-preview2' @{ SkipApps = $true }
 # Long update names wrap onto a second line in this output, so look at all lines together
-Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or ("$($p -join ' ')" -match '\[!\] [^\[]*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
+Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or ("$($p -join ' ')" -match '\[!\] [^\[]*\((up to \d+ MB|big, usually)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\((up to \d+ MB|big, usually)').Count) updates listed")
 
 # Really install, but only when nothing except Defender's own small updates is offered: they need no restart
-$offered = @([regex]::Matches(($p -join ' '), '\[!\] ([^\[]*?)\(up to \d+ MB\)') | ForEach-Object { $_.Groups[1].Value })
+$offered = @([regex]::Matches(($p -join ' '), '\[!\] ([^\[]*?)\((?:up to \d+ MB|big, usually)') | ForEach-Object { $_.Groups[1].Value })
 if ($offered.Count -and -not @($offered | Where-Object { $_ -notmatch 'KB2267602|KB4052623' }).Count) {
     $w = Update 'update-windows' @{ Apply = $true; SkipApps = $true }
     Rec 'Windows updates are really installed' ((Has $w 'done: .*KB2267602') -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
