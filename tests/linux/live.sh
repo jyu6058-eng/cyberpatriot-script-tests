@@ -45,6 +45,23 @@ units)   # planted services that come back by themselves
   undo; check "--undo gives the unit files back" test -f $D/uevil.service -a -L $D/default.target.wants/uevil.service
   check "--undo gives the timer back" systemctl is-enabled --quiet tevil.timer
   ;;
+login)   # yes to every question, then sign in over the network like a real user
+  conf "ssh apache2 samba"; echo 'NEW_PASSWORD="Good!Pass2026x"' >> /root/t.conf; systemctl restart nmbd smbd; wait_for active ssh
+  printf '#!/bin/sh\necho "Good!Pass2026x"\n' > /tmp/pw; chmod 755 /tmp/pw
+  sign_in() { far env SSH_ASKPASS=/tmp/pw SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w timeout 40 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no "$1@10.9.9.1" "$2" </dev/null 2>/dev/null; }
+  check "(plant) bob can sign in before" test "$(sign_in bob id\ -un)" = bob
+  DRIVE_LIMIT=250 run '.' --apply
+  check "the complete run reached its end" out 'Undo cmd:'
+  systemctl restart ssh; wait_for active ssh
+  check "bob signs in over SSH with a password" test "$(sign_in bob id\ -un)" = bob
+  check "alice signs in and still has sudo" test "$(sign_in alice 'echo "Good!Pass2026x" | sudo -S -p "" id -u')" = 0
+  check "a wrong password is refused" no far env SSH_ASKPASS=/bin/date SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w timeout 40 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no bob@10.9.9.1 true
+  check "the web server answers from another computer" far curl -s -m 5 -o /dev/null http://10.9.9.1/
+  check "Samba answers from another computer" far timeout 5 bash -c '</dev/tcp/10.9.9.1/445'
+  check "a port nobody needs is closed" no far timeout 5 bash -c '</dev/tcp/10.9.9.1/3306'
+  undo; systemctl restart ssh; wait_for active ssh
+  check "after --undo bob can sign in too" test "$(sign_in bob id\ -un)" = bob
+  ;;
 undo)    # services, masked units and Samba users
   conf ssh; systemctl restart nmbd smbd; wait_for active smbd; (echo x; echo x) | smbpasswd -a -s bob; useradd mallory; (echo x; echo x) | smbpasswd -a -s mallory
   check "(plant) smbd runs" active smbd

@@ -28,11 +28,11 @@ RUN apt-get update -q && apt-get install -y -q --allow-downgrades --no-install-r
 D
 OUT="$(mktemp -d)"
 if (( LIVE == 1 )); then
-  TESTS=(units undo nfs web database firewall services)
+  TESTS=(units undo nfs web database firewall services login)
   docker build --network host -q -t "ccp-live:$V" - >/dev/null <<D || exit 1
 FROM ccp-test:$V
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd rsyslog curl smbclient mariadb-server postgresql vsftpd nfs-kernel-server unattended-upgrades netcat-openbsd
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd rsyslog curl smbclient mariadb-server postgresql vsftpd nfs-kernel-server unattended-upgrades netcat-openbsd openssh-client
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 D
