@@ -115,12 +115,13 @@ if (-not $SkipApps) {
         $label = "$($a.App)$(if ($a.Esr) { ' ESR' }) $($a.Version)"
         if ((ConvertTo-Ver $a.Version) -ge (ConvertTo-Ver $new)) { Say "    $label is up to date   ($($a.Dir))" 'Green'; continue }
         $script:old++; Say "  [!] $label is old, the newest is $new   ($($a.Dir))" 'Yellow'
-        if ($Apply -and (Yes "Update $($a.App) to $new?")) { Update-MozillaApp $a $new }
+        if ($Apply -and (Yes "Update $($a.App) to ${new}?")) { Update-MozillaApp $a $new }
     }
 
     Step 'OTHER PROGRAMS: update these by hand (Help > About, or the maker''s own site)'
-    $handRx = '(?i)^(Google Chrome|Brave|Opera|Notepad\+\+|7-Zip|WinRAR|VLC|PuTTY|WinSCP|FileZilla|Wireshark|Nmap|Git\b|TortoiseGit|Python 3|Node\.js|Java|OpenJDK|Eclipse|LibreOffice|Apache|XAMPP|MySQL|MariaDB|PostgreSQL|PHP|hMailServer|OpenSSL|OpenVPN|TeamViewer|AnyDesk|RealVNC|TightVNC|UltraVNC|KeePass|Adobe|Foxit|GIMP|Audacity|Paint\.NET|Microsoft SQL Server Management Studio|Microsoft Visual Studio Code)'
-    $hand = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    $handRx = '(?i)^(Google Chrome|Brave|Opera|Notepad\+\+|7-Zip|WinRAR|VLC|PuTTY|WinSCP|FileZilla|Wireshark|Nmap|Git\b|TortoiseGit|Python 3|Node\.js|Java|OpenJDK|Eclipse|LibreOffice|Apache|XAMPP|MySQL|MariaDB|PostgreSQL|PHP|hMailServer|OpenSSL|OpenVPN|TeamViewer|AnyDesk|RealVNC|TightVNC|UltraVNC|KeePass|Adobe|Foxit|GIMP|Audacity|Paint\.NET|Microsoft SQL Server Management Studio|Microsoft Visual Studio Code|Brackets|Atom|Sublime Text|Discord|Slack|Zoom|Spotify|Vivaldi)'
+    # HKEY_USERS too: Opera GX and others install for one user only (System Hardening 9)
+    $hand = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'Registry::HKEY_USERS\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -match $handRx -and $_.SystemComponent -ne 1 } | ForEach-Object { "$($_.DisplayName)  $($_.DisplayVersion)".Trim() } | Sort-Object -Unique)
     if ($hand.Count) { $hand | ForEach-Object { Say "  [?] $_" 'Yellow' } } else { Say '    none that I know' 'Green' }
 }

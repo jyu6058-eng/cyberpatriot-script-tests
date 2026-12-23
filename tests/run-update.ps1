@@ -32,20 +32,28 @@ New-Item -ItemType Directory -Force "$esr\distribution" | Out-Null; '{"policies"
 $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; New-Item "$wu\AU" -Force | Out-Null
 Set-ItemProperty $wu WUServer 'http://10.9.9.9:8530'; Set-ItemProperty $wu WUStatusServer 'http://10.9.9.9:8530'; Set-ItemProperty "$wu\AU" UseWUServer 1 -Type DWord
 
+# A program installed for one user only
+$hk = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CP Fake Opera'; New-Item $hk -Force | Out-Null; Set-ItemProperty $hk DisplayName 'Opera GX Stable 100.0.4815.44'
+
 $p = Update 'update-preview' @{}
 Rec 'Preview finds the old ESR and compares it with the newest ESR' (Has $p '\[!\] Firefox ESR 115\.0 is old, the newest is \d+\.\d+(\.\d+)?esr')
 Rec 'Preview finds the old 32-bit German Firefox' (Has $p '\[!\] Firefox 118\.0 is old.*Mozilla Firefox DE')
 Rec 'Preview finds the old Thunderbird' (Has $p '\[!\] Thunderbird 102\.0\.1 is old')
 Rec 'Preview changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $de) -eq '118.0' -and (Ver $tb) -eq '102.0.1' -and (Has $p '^PREVIEW ONLY'))
-Rec 'Preview names programs to update by hand' (Has $p '\[\?\] .*(Chrome|Git|7-Zip)')
+Rec 'Preview names programs to update by hand, also those of one user' ((Has $p '\[\?\] .*(Chrome|Git|7-Zip)') -and (Has $p '\[\?\] Opera GX Stable'))
 # GitHub's VM has Windows Update switched off, like a planted image: the preview must say so and leave it
 $off = "$((Get-Service wuauserv).StartType)" -eq 'Disabled'
 Rec 'Preview reports a disabled Windows Update service and leaves it' (-not $off -or (Has $p 'the service (wuauserv|UsoSvc|BITS) is Disabled')) "wuauserv $((Get-Service wuauserv).StartType)"
 foreach ($s in 'wuauserv', 'UsoSvc', 'BITS') { Set-Service $s -StartupType Manual }
+Set-ItemProperty $wu DoNotConnectToWindowsUpdateInternetLocations 1 -Type DWord
+$p = Update 'update-policy' @{ SkipApps = $true }
+Rec 'Preview reports the policy that blocks Windows Update' (Has $p '\[!\] the policy DoNotConnectToWindowsUpdateInternetLocations blocks')
+foreach ($v in 'DoNotConnectToWindowsUpdateInternetLocations', 'DisableWindowsUpdateAccess') { Remove-ItemProperty $wu $v -ErrorAction SilentlyContinue }      # as Harden.ps1 does
 $p = Update 'update-preview2' @{ SkipApps = $true }
 Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or (Has $p '\[!\] .*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
 
 $n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
+Rec 'The question names the new version' (Has $n 'Update Firefox to \d+\.\d+[\d.]*(esr)?\? \[y/N\]')
 Rec 'Answering no changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $tb) -eq '102.0.1' -and (Has $n '-> n$') -and (Has $n 'DONE: 0 updated, 0 failed'))
 
 $null = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless'; Start-Sleep 6
