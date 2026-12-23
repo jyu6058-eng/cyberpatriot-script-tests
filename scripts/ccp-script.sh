@@ -1137,7 +1137,7 @@ users_unknown() { [[ -n "$AUTHORIZED_ADMINS" && -z "$AUTHORIZED_USERS" && $READM
 
 README_KEEP_RE="(not|never|don't|do not|without)( [a-z]+){0,3} (delet|remov|uninstall|chang|stop|disabl|touch|mov|modif|interrupt|break|los)[a-z]*|(must|should|has to|have to|needs? to|shall)( (also|always|still|all|both|only)){0,2} (stay|remain|keep|be kept|be available|be installed)|\\bkeep\\b|belongs? to"
 README_YES_RE="\\b(must|needs?|needed|requires?|required|critical|uses?|used|using|may|can|allowed|permitted|installed|stay|stays|remain|remains|approved|legitimate|business|work)\\b"
-README_NO_RE="\\b(not|no|never|none|nobody|nothing|prohibited|forbidden|unauthori[sz]ed|banned|remove|removed|uninstall|delete|disallowed|illegal|against|violat[a-z]*)\\b|n't\\b"
+README_NO_RE="\\b(not|no|never|none|nobody|nothing|prohibited|forbidden|unauthori[sz]ed|banned|remove|removed|uninstall|delete|disallowed|illegal|against|violat[a-z]*|malware|malicious|suspicious|infected|virus|hacked|attackers?|intruders?)\\b|n't\\b"
 readme_about() {
   # What does the README say about these words? 0 = it needs them, 1 = nothing or forbidden, 2 = unclear.
   # README_SAYS is the sentence, README_STRONG=1 if it says "keep" or "do not remove"
@@ -1148,6 +1148,13 @@ readme_about() {
     [[ -n "$README_TEXT" && ${#w} -ge 3 ]] && ! in_users "$w" "$AUTHORIZED_ADMINS $AUTHORIZED_USERS" || continue
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
+      # "The tablet has no account; the share must stay readable for guests": only the part with the word counts
+      if [[ "$line" == *";"* ]]; then
+        rest="${line##* > }"
+        rest="$(tr ';' '\n' <<< "$rest" | grep -iwF -m1 -- "$w")"
+        [[ "$line" == *" > "* && -n "$rest" ]] && rest="${line% > *} > $rest"
+        [[ -n "$rest" ]] && line="$rest"
+      fi
       rest="$(sed -E "s/$README_KEEP_RE/ /Ig" <<< "$line")"
       if grep -qiE "$README_NO_RE" <<< "$rest"; then
         # "Nmap is not allowed" is clear. "We use Nmap, no other scanner is allowed" is not
@@ -1156,6 +1163,9 @@ readme_about() {
       elif [[ "$rest" != "$line" ]]; then
         README_SAYS="$line"; README_STRONG=1; return 0
       elif grep -qiE "$README_YES_RE" <<< "$rest"; then
+        README_SAYS="$line"; return 0
+      elif [[ "$w" == /*/* ]]; then
+        # The README names exactly this file or folder and says nothing bad about it: it belongs there
         README_SAYS="$line"; return 0
       else
         result=2; README_SAYS="$line"
@@ -3373,7 +3383,25 @@ sec_sudoers() {
           if [[ "$mb" == "root" ]] || in_users "$mb" "$AUTHORIZED_ADMINS"; then mb_ok+=" $mb"; else mb_bad+=" $mb"; fi
         done
         if [[ -n "$mb_ok" ]]; then
-          [[ -n "$mb_bad" ]] && finding HIGH "'$who' in $f gives sudo to$mb_bad, not authorized. It also covers$mb_ok, so take them out by hand: $line"
+          [[ -n "$mb_bad" ]] || continue
+          finding HIGH "'$who' in $f gives sudo to$mb_bad, not authorized. It also covers$mb_ok: $line"
+          if ask_yes_no "Comment out this rule? It comes back if$mb_ok would lose their admin rights" destructive; then
+            backup_file "$f"
+            tmp="$(mktemp)"
+            cat "$f" > "$tmp"
+            comment_exact "$f" "$line" || EDIT_ERR=1
+            mb_bad=""
+            for mb in $mb_ok; do
+              [[ "$mb" == root ]] || LC_ALL=C sudo -l -U "$mb" 2>/dev/null | grep -qE '^[[:space:]]+\((ALL|root)[^)]*\) ALL$' || mb_bad+=" $mb"
+            done
+            if [[ -n "$mb_bad" ]] || ! visudo -c >/dev/null 2>&1; then
+              cat "$tmp" > "$f"
+              finding WARN "The rule is back, because these admins need it:$mb_bad. Put them into the group sudo first."
+            else
+              finding FIXED "Commented out the rule for '$who' in $f. The admins keep their rights through the group sudo."
+            fi
+            rm -f "$tmp"
+          fi
           continue
         fi
         finding HIGH "Unexpected sudoers rule in $f: $line"
@@ -3594,7 +3622,7 @@ sec_permissions() {
       finding HIGH "World-writable file: $f"
     done
     if ask_yes_no "Remove world-writable bit (chmod o-w) on ${#ww_files[@]} listed file(s)?"; then
-      for f in "${ww_files[@]}"; do record_mode "$f"; try chmod o-w "$f"; done
+      for f in "${ww_files[@]}"; do record_mode "$f"; if [[ -x "$f" && "$(stat -c %G "$f")" == root ]]; then try chmod go-w "$f"; else try chmod o-w "$f"; fi; done
       finding FIXED "Removed world-writable bit on ${#ww_files[@]} file(s)."
     fi
   fi
@@ -4407,6 +4435,10 @@ sec_services() {
 # -----------------------------------------------------------------------------
 # SECTION 8: Critical Service Hardening
 # -----------------------------------------------------------------------------
+smb_guest_shares() {
+  awk '/^[ \t]*\[/ {h = $0; gsub(/^[ \t]*\[|\][ \t]*$/, "", h)} tolower($0) ~ /^[ \t]*(guest ok|public)[ \t]*=[ \t]*(yes|true|1)/ && tolower(h) != "global" {print h}' "$1" | sort -u
+}
+
 sec_apps() {
   banner "8. Critical Service Hardening"
 
@@ -4828,10 +4860,21 @@ PYALIAS
     fi
     if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*yes|public[[:space:]]*=[[:space:]]*yes|map to guest[[:space:]]*=[[:space:]]*bad user|((server|client)[[:space:]]+)?min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE))' /etc/samba/smb.conf; then
       finding HIGH "Samba (/etc/samba/smb.conf) allows guest/public access or deprecated SMB1/LANMAN protocol!"
-      local smb_guest=0 smb_q="restrict anonymous=2, map to guest=never, SMB2, disable guest shares" smb_risk=""
+      local smb_close="" smb_guest=0 smb_q="restrict anonymous=2, map to guest=never, SMB2, disable guest shares" smb_risk=""
       readme_about guest guests "without an account" "no account" anonymous
       case $? in
-        0) smb_guest=1; smb_q="only SMB2: guests keep their access"; finding WARN "Guest access to the shares stays, the README says: $README_SAYS" ;;
+        0) smb_guest=1
+           # Guests for one share are not guests for all: the README has to name the share and the guests in one sentence
+           local smb_share
+           while IFS= read -r smb_share; do
+             [[ -n "$smb_share" ]] || continue
+             if grep -iwF -- "$smb_share" <<< "$README_TEXT" | grep -qiE '\bguests?\b|no account|without (an )?account|anonymous|everybody|everyone|visitors?|public'; then
+               finding WARN "Guests keep their access to the share '$smb_share', the README says: $README_SAYS"
+             else
+               smb_close+="$smb_share"$'\n'
+             fi
+           done <<< "$(smb_guest_shares /etc/samba/smb.conf)"
+           smb_q="SMB2${smb_close:+, no guests in: $(tr '\n' ' ' <<< "$smb_close")}, guests stay where the README wants them" ;;
         2) smb_risk=destructive; finding WARN "The README mentions guests: $README_SAYS" ;;
       esac
       if ask_yes_no "Harden /etc/samba/smb.conf ($smb_q)?" "$smb_risk"; then
@@ -4847,6 +4890,11 @@ PYALIAS
         fi
         set_ini_key "$_tmp_smb" global "server min protocol" "SMB2"
         set_ini_key "$_tmp_smb" global "client min protocol" "SMB2"
+        while IFS= read -r smb_share; do
+          [[ -n "$smb_share" ]] || continue
+          S="[$smb_share]" awk '/^[ \t]*\[/ {h = $0; gsub(/^[ \t]+|[ \t]+$/, "", h); on = (tolower(h) == tolower(ENVIRON["S"]))} on && tolower($0) ~ /^[ \t]*(guest ok|public|guest only)[ \t]*=[ \t]*(yes|true|1)/ {sub(/=.*/, "= no")} {print}' "$_tmp_smb" > "$_tmp_smb.new" && cat "$_tmp_smb.new" > "$_tmp_smb"
+          rm -f "$_tmp_smb.new"
+        done <<< "$smb_close"
         (( smb_guest == 1 )) || sed_i 's/^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*yes/\t\1 = no/I' "$_tmp_smb"
         _STAGE_QUIET=0
         if ! command -v testparm >/dev/null 2>&1 || testparm -s "$_tmp_smb" >/dev/null 2>&1; then
@@ -4863,7 +4911,9 @@ PYALIAS
     # Enforce SMB encryption (required) when missing or weakened
     if ! grep -qiE '^[[:space:]]*smb encrypt[[:space:]]*=[[:space:]]*(required|mandatory)' /etc/samba/smb.conf; then
       finding WARN "Samba (/etc/samba/smb.conf) does not require SMB encryption (smb encrypt = required)."
-      if ask_yes_no "Require SMB encryption (smb encrypt = required) in /etc/samba/smb.conf?"; then
+      if readme_about guest guests "without an account" "no account" anonymous; then
+        finding WARN "Encryption stays optional, because guests cannot encrypt. The README says: $README_SAYS"
+      elif ask_yes_no "Require SMB encryption (smb encrypt = required) in /etc/samba/smb.conf?" "${README_SAYS:+destructive}"; then
         local _tmp_smb
         _tmp_smb="$(mktemp)"
         cp -a /etc/samba/smb.conf "$_tmp_smb"
@@ -5015,6 +5065,25 @@ PYALIAS
 
   # Bind9
   if is_critical_service bind9 && [[ -f /etc/bind/named.conf.options ]]; then
+    local bf bhits
+    for bf in /etc/bind/named.conf*; do
+      [[ -f "$bf" ]] || continue
+      bhits="$(grep -nE '^[[:space:]]*allow-transfer[[:space:]]*\{[^}]*(/[0-9]+|localnets)[^}]*\}' "$bf")"
+      [[ -n "$bhits" ]] || continue
+      finding HIGH "A whole network may copy the DNS zones ($bf): $(cut -d: -f2- <<< "$bhits" | xargs -d'\n')"
+      readme_about secondary slave "zone transfer" "zone transfers" "second name server"
+      [[ -n "$README_SAYS" ]] && finding WARN "The README mentions it: $README_SAYS"
+      if ask_yes_no "Allow no zone transfer in $bf (n if there is a second name server)?" destructive; then
+        backup_file "$bf"
+        sed_i 's/^([[:space:]]*allow-transfer[[:space:]]*\{)[^}]*(\/[0-9]+|localnets)[^}]*\}/\1 none; }/' "$bf"
+        if named-checkconf >/dev/null 2>&1; then
+          restart_active "$bf" named bind9 && finding FIXED "Nobody can copy the zones in $bf any more."
+        else
+          restore_backup "$bf"
+          finding WARN "named-checkconf refused the change, so $bf was restored."
+        fi
+      fi
+    done
     if grep -rqE 'allow-transfer[[:space:]]*\{[[:space:]]*any' /etc/bind/ 2>/dev/null; then
       finding HIGH "Bind9 allows zone transfers to 'any'!"
       if ask_yes_no "Restrict Bind9 allow-transfer from 'any' to 'none' in /etc/bind/named.conf*?"; then
@@ -5497,7 +5566,8 @@ install_hooks() {
 foreign_programs() {
   # Programs and scripts named in a command that belong to no package
   local tok prog
-  for tok in $(grep -oE '[A-Za-z0-9._/+-]+' <<< "$1" | sort -u); do
+  # systemd allows - + @ ! : in front of a path
+  for tok in $(grep -oE '[A-Za-z0-9._/+-]+' <<< "$1" | sed -E 's~^[-+]+/~/~' | sort -u); do
     if [[ "$tok" == /* ]]; then prog="$tok"; else prog="$(type -P "$tok" 2>/dev/null)" || continue; fi
     [[ -f "$prog" ]] && not_owned "$prog" && not_owned "$(readlink -f "$prog")" || continue
     [[ -x "$prog" || "$(head -c2 "$prog" 2>/dev/null | tr -d '\0')" == '#!' ]] || grep -qE "(sh|python3?|perl|source|\\.)[[:space:]]+([^;|&]*[[:space:]])?${prog//./\\.}" <<< "$1" || continue
@@ -5760,7 +5830,7 @@ media_place() {
       if [[ ${#part} -ge 5 && ! "${part,,}" =~ ^(music|musik|videos?|movies?|films?|songs?|audio|media|pictures|images|downloads?|documents?|desktop|public|private|shares?|shared|files?|backups?|local|cache|config|data|archive|share|templates|samba|apache2?|nginx|users?|staff)$ ]]; then
         readme_about "$part"
         case $? in
-          0) [[ $README_STRONG -eq 1 ]] && echo "keep"$'\t'"$README_SAYS" || echo "ask"$'\t'"$dir"$'\t'"the README says: $README_SAYS"; return ;;
+          0) echo "keep"$'\t'"$README_SAYS"; return ;;
           2) echo "ask"$'\t'"$dir"$'\t'"the README says: $README_SAYS"; return ;;
         esac
       fi
@@ -5826,7 +5896,7 @@ sec_files() {
       if [[ "${f%/*}" != "$last_dir" ]]; then
         last_dir="${f%/*}"
         last_place="$(media_place "$f")"
-        [[ "$last_place" == keep* ]] && finding INFO "Kept the media in $last_dir: the README says: ${last_place#*$'\t'}"
+        [[ "$last_place" == keep* ]] && finding WARN "Kept the media in $last_dir (delete by hand what does not belong there): the README says: ${last_place#*$'\t'}"
       fi
       case "$last_place" in
         keep*) ;;
@@ -5973,7 +6043,7 @@ sec_backdoors() {
         finding WARN "The critical service '$pname' (PID $pid) runs a program that belongs to no package: $unpk"
         unpk=""
       fi
-      if [[ "$pname" =~ $re_listen || -n "$unpk" ]]; then
+      if [[ "$pname" =~ $re_listen || "${pexe##*/}" =~ $re_listen || -n "$unpk" ]]; then
         [[ " $seen_pids " == *" $pid "* ]] && continue
         seen_pids+=" $pid"
         pcmd=""
@@ -6016,6 +6086,8 @@ sec_backdoors() {
             in_list "$_rtok" "${bscripts[*]:-}" || bscripts+=("$_rtok")
           fi
         done
+        # A packaged program that is written in Python or Perl is normal
+        if [[ ! "$pname" =~ $re_listen && -z "$unpk" && ${#bscripts[@]} -eq 0 ]]; then continue; fi
         finding CRITICAL "Suspicious listening process '$pname' (PID $pid, cmd: ${pcmd:-unknown}): $lline"
         (( ${#bscripts[@]} > 0 )) && finding CRITICAL "Non-packaged file(s) behind listener PID $pid: ${bscripts[*]}"
         readme_about ${lunit:+"$lunit"} "${bscripts[@]}" "${bscripts[@]##*/}"
@@ -6774,7 +6846,32 @@ sec_updates() {
     [[ -f "$sf" ]] || continue
     active_sources+=$'\n'"$(grep -v '^#' "$sf" | awk -v RS= '{l = tolower("\n" $0 "\n")} l !~ /\nenabled:[ \t]*(no|false|0|off|without|disable)[ \t]*\n/ && l ~ /\ntypes:[^\n]*deb([ \t]|\n)/' | grep -E '^(URIs:|Suites:)')"
     pentest_hit="$(grep -v '^#' "$sf" | awk -v RS= '{l = tolower("\n" $0 "\n")} l ~ /\nenabled:[ \t]*(no|false|0|off|without|disable)[ \t]*\n/' | grep -E '^Suites:' | cut -d: -f2- | xargs)"
-    [[ -n "$pentest_hit" ]] && finding WARN "Package source(s) switched off with 'Enabled: no' in $sf: $pentest_hit"
+    if [[ -n "$pentest_hit" ]]; then
+      finding WARN "Package source(s) switched off with 'Enabled: no' in $sf: $pentest_hit"
+      if ask_yes_no "Switch the official ones of them on again?"; then
+        backup_file "$sf"
+        local _tmp_en
+        _tmp_en="$(mktemp)"
+        CODES="${OS_CODENAME:-none}|${UBUNTU_CODENAME:-none}" awk '
+          function flush(  i, off) {
+            off = (host && suite)
+            for (i = 1; i <= n; i++) if (!(off && tolower(buf[i]) ~ /^enabled:[ \t]*(no|false|0|off|without|disable)[ \t]*$/)) print buf[i]
+            n = host = suite = 0
+          }
+          /^[[:space:]]*$/ { flush(); print; next }
+          { buf[++n] = $0
+            if (tolower($0) ~ /^uris:.*\.(debian\.org|ubuntu\.com|linuxmint\.com)/) host = 1
+            if (tolower($0) ~ ("^suites:.*(" ENVIRON["CODES"] ")")) suite = 1 }
+          END { flush() }' "$sf" > "$_tmp_en" 2>/dev/null
+        if [[ -s "$_tmp_en" ]] && ! cmp -s "$_tmp_en" "$sf"; then
+          cat "$_tmp_en" > "$sf" || EDIT_ERR=1
+          APT_UPDATED=0
+          active_sources+=$'\n'"$(grep -E '^(URIs:|Suites:)' "$sf")"
+          finding FIXED "Switched the official source(s) in $sf on again."
+        fi
+        rm -f "$_tmp_en"
+      fi
+    fi
   done
 
   local src_hosts

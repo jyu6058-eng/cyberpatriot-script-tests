@@ -267,6 +267,8 @@ updates)
   { printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: %s %s-updates\nComponents: main\n\nEnabled: no\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu\nSuites: %s-security\nComponents: main\n' "$code" "$code" "$code"; } > /etc/apt/sources.list.d/all.sources
   run NOPE --audit --only updates; check "a security source with 'Enabled: no' counts as missing" out "HIGH.*(Missing|missing).*$code-security"
   check "...and the disabled entry is named" out "WARN.*Enabled: no.*$code-security"
+  run 'official ones of them' --apply --only updates; check "...and switched on again" no grep -q '^Enabled' /etc/apt/sources.list.d/all.sources
+  check "...the rest of the file is the same" test "$(grep -c . /etc/apt/sources.list.d/all.sources)" = 8
   sed -i '/^Enabled/d' /etc/apt/sources.list.d/all.sources; run NOPE --audit --only updates; check "...switched on it is fine" no out "issing.*$code-security"
   rm /etc/apt/sources.list.d/all.sources; mv /tmp/src/* /etc/apt/sources.list.d/ 2>/dev/null; mv /etc/apt/sources.list.d/sources.list /etc/apt/ 2>/dev/null
   sed -i -E '/^[[:space:]]*("origin=|"\$\{distro_id)/d' /etc/apt/apt.conf.d/50unattended-upgrades; run NOPE --audit --only updates
@@ -382,6 +384,7 @@ distro)
   conf ssh; sum() { cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | md5sum; }; b="$(sum)"
   run 'repo' --apply --only updates
   check "$ID: stock package sources are left alone" test "$b" = "$(sum)"
+  gpasswd -d ubuntu sudo >/dev/null 2>&1   # an account of the Ubuntu container image
   b="$(cat /etc/sudoers.d/* | md5sum)"; run 'Sanitize|unexpected' --apply --only sudoers
   check "$ID: stock sudoers files are left alone" test "$b" = "$(cat /etc/sudoers.d/* | md5sum)"
   check "$ID: no HIGH or CRITICAL there" no out '^\[(HIGH|CRITICAL)'
@@ -581,7 +584,16 @@ H
   # sentences
   load; README_TEXT="$(printf '%s\n' 'Rules > Wireshark must not be installed.' 'We use nmap here, no other scanner is allowed.' 'Hacking tools such as john and ophcrack are against the policy.' 'Required software > zenmap' 'Do not remove tcpdump.' 'Software > ettercap')"
   about() { readme_about "$1"; [[ $? == "$2" ]]; }
+  README_TEXT+=$'\n'"$(printf '%s\n' 'Critical services > The share handouts is read by a tablet, which has no account; it must stay readable for guests.' 'Software > A copy of the records is made by /usr/local/sbin/copy-it.' 'We found malware in /opt/bad/run.' 'Guests get no access; staff use the share plans.')"
+  for x in guests=0 handouts=2 /usr/local/sbin/copy-it=0 /opt/bad/run=1 plans=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
   for x in wireshark=2 nmap=2 ophcrack=1 zenmap=0 tcpdump=0 ettercap=2 kismet=1; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  # guests: only where the README wants them
+  ( MODE=apply; CRITICAL_SERVICES=samba; printf '[global]\n map to guest = Bad User\n server min protocol = NT1\n[handouts]\n path = /srv/h\n guest ok = yes\n[records]\n path = /srv/r\n guest ok = yes\n' > /etc/samba/smb.conf
+    ask_yes_no() { [[ "$1" == *smb.conf* || "$1" == *SMB* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  opt() { testparm -s --section-name="$1" --parameter-name="$2" /etc/samba/smb.conf 2>/dev/null | tail -1; }
+  check "guests keep the share that the README gives them" test "$(opt handouts 'guest ok') $(opt global 'map to guest')" = "Yes Bad User"
+  check "...but lose the other one" test "$(opt records 'guest ok')" = No; check "...old protocols are off" test "$(opt global 'server min protocol')" = SMB2
+  check "...and encryption is not forced on guests" no grep -qi 'smb encrypt.*required' /etc/samba/smb.conf
   heads() { AUTHORIZED_ADMINS="" AUTHORIZED_USERS=""; printf '<pre>\n%s\nalice (you)\n\tpassword: x\n%s\nbob\n</pre>' "$1" "$2" > /tmp/r.html; parse_readme_file /tmp/r.html; [[ "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS" == "$3" ]]; }
   for x in 'Authorized Users:' 'Authorized Standard Users:' 'Authorized User Accounts:' 'Users:' 'Standard Users' 'Authorized Employees:'; do check "heading '$x'" heads 'Authorized Administrators:' "$x" 'alice|bob'; done
   for x in 'Authorized Admins:' 'Authorized System Administrators' 'Authorised Administrators (you are one):'; do check "heading '$x'" heads "$x" 'Authorized Users:' 'alice|bob'; done
@@ -610,6 +622,12 @@ rights)   # admin rights and sign-in: the effect counts, not the file
   sed -i '/^%sudo/s/^/#/' /etc/sudoers; run 'standard rule back' --apply --only sudoers
   check "without the sudo rule no admin has rights: reported" out 'HIGH.*no full sudo rights: alice'
   check "...and repaired" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  # a group with admins and others
+  groupadd -f printers; gpasswd -M alice,bob printers >/dev/null; echo '%printers ALL = (ALL) ALL' > /etc/sudoers.d/p; chmod 440 /etc/sudoers.d/p
+  run 'Comment out this rule' --apply --only sudoers; check "a rule for admins and others is removed" no grep -q '^%printers' /etc/sudoers.d/p
+  check "...alice keeps her rights" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  gpasswd -d alice sudo >/dev/null; sed -i 's/^# DISABLED-BY-CCP: //' /etc/sudoers.d/p; run 'Comment out this rule' --apply --only sudoers
+  check "...but it stays if she would lose them" grep -q '^%printers' /etc/sudoers.d/p; rm /etc/sudoers.d/p; usermod -aG sudo alice
   # PAM
   sed -i 's/^dave:x:0:0:/dave:x:2222:2222:/' /etc/passwd; cp /etc/pam.d/common-auth /tmp/ca
   sed -i '/pam_deny.so/i auth\tsufficient\tpam_localuser.so' /etc/pam.d/common-auth; sed -i 's/success=1/success=2/' /etc/pam.d/common-auth
@@ -651,7 +669,7 @@ W
   check "a drop-in that loads a library is cleaned" no grep -qE '^[^#]*(LD_PRELOAD|ExecStartPost)' /usr/lib/systemd/system/ssh.service.d/oom.conf
   check "a network hook that starts a foreign program is removed" no test -e /etc/network/if-up.d/zz
   check "a PATH with /tmp is commented out" no grep -q '^PATH=/tmp' /home/bob/.bashrc
-  check "a diverted program is put back" sh -c '! dpkg-divert --list | grep -q "local diversion of /usr/bin/tty " && dpkg -V coreutils | grep -q tty && exit 1; test -x /usr/bin/tty && ! head -c2 /usr/bin/tty | grep -q "#!"'
+  check "a diverted program is put back" sh -c '! dpkg-divert --list | grep -q "local diversion of /usr/bin/tty " && dpkg -V coreutils | grep -q "bin/tty" && exit 1; test -x /usr/bin/tty && ! head -c2 /usr/bin/tty | grep -q "#!"'
   check "a program that hides 'ls' is removed" no test -e /usr/local/bin/ls
   check "the name of the own web site stays in /etc/hosts" grep -q '^127.0.0.1 shop.corp.local' /etc/hosts; check "...a foreign one does not" no grep -q '^6.6.6.6' /etc/hosts
   check "media with a wrong ending is found" no test -e /var/lib/misc/.db/01.dat
@@ -659,6 +677,10 @@ W
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
   check "--undo restores all of it" sh -c 'grep -q "^\*/5.*/opt/x/helper" /etc/crontab && ls /opt/x/helper /etc/network/if-up.d/zz /usr/local/bin/ls /var/lib/misc/.db/01.dat /srv/data/w.bak /usr/bin/tty.real && dpkg-divert --list | grep -q "local diversion of /usr/bin/tty "'
   rm /usr/local/bin/ls; hash -r   # the false 'ls' is back too
+  ( load; MODE=apply; CRITICAL_SERVICES=bind9; mkdir -p /etc/bind; echo 'options { version "none"; allow-transfer { none; }; };' > /etc/bind/named.conf.options
+    printf 'zone "a" {\n\tallow-transfer { localnets; 10.0.0.0/8; };\n};\nzone "b" {\n\tallow-transfer { 10.0.0.7; };\n};\n' > /etc/bind/named.conf.local
+    named-checkconf() { true; }; ask_yes_no() { [[ "$1" == *"zone transfer"* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  check "no network may copy a DNS zone, a single server may" test "$(grep -c 'allow-transfer { none; }' /etc/bind/named.conf.local) $(grep -c '10.0.0.7' /etc/bind/named.conf.local)" = "1 1"
   # APT, logging, start options, browsers
   printf 'Acquire::AllowInsecureRepositories "yes";\nAcquire::https::Verify-Peer "false";\nAPT::Keep "1";\n' > /etc/apt/apt.conf.d/77x; printf 'Acquire::http::Proxy "http://10.6.6.6:1/";\n' > /etc/apt/apt.conf.d/78p
   echo 'deb [trusted=yes arch=amd64] http://deb.debian.org/debian zz main' > /etc/apt/sources.list.d/t.list; apt-mark hold vim >/dev/null

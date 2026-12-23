@@ -186,7 +186,8 @@ boot)     # what a restart would change, options outside sshd_config, and servic
   printf 'from http.server import *\nHTTPServer(("0.0.0.0", 9000), SimpleHTTPRequestHandler).serve_forever()\n' > /opt/shop/app.py
   printf '[Service]\nExecStart=/usr/bin/python3 /opt/shop/app.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/shopd.service; sed 's/shop.app/evil\/e/; s/shop/evil/' /etc/systemd/system/shopd.service > /dev/null
   mkdir -p /opt/evil; sed 's/9000/9001/' /opt/shop/app.py > /opt/evil/e.py; sed 's~/opt/shop/app.py~/opt/evil/e.py~' /etc/systemd/system/shopd.service > /opt/evil/helperd.service; systemctl link /opt/evil/helperd.service
-  sed 's/9000/9002/' /opt/shop/app.py > /usr/lib/openssh/relay; mkdir -p /usr/lib/systemd/system/ssh.service.d; printf '[Service]\nExecStartPost=/bin/sh -c "python3 /usr/lib/openssh/relay &"\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
+  sed 's/9000/9002/' /opt/shop/app.py > /usr/lib/openssh/relay; mkdir -p /usr/lib/systemd/system/ssh.service.d; sed -i '1i #!/usr/bin/python3\nimport os\nif os.fork(): os._exit(0)\nos.setsid()' /usr/lib/openssh/relay; chmod 755 /usr/lib/openssh/relay   # listens as "relay", not as python3
+  printf '[Service]\nExecStartPost=-/usr/lib/openssh/relay\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
   systemctl daemon-reload; systemctl enable --now shopd helperd; echo 'SSHD_OPTS="-o PermitRootLogin=yes"' > /etc/default/ssh; systemctl disable ufw; systemctl restart ssh; sleep 2
   check "(plant) three programs listen" sh -c 'for p in 9000 9001 9002; do curl -s -o /dev/null 127.0.0.1:$p/ || exit 1; done'
   run 'Enforce UFW|SSHD_OPTS|Harden /etc/ssh|Kill|Stop|Disable|Remove|delete|Comment out' --apply --only firewall,ssh,backdoors
