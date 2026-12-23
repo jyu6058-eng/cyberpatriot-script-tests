@@ -116,6 +116,7 @@ function Wait-Ready {
         } until ($ok -or ((Get-Date) - $t0).TotalMinutes -gt 15)
         Log "Active Directory ready: $ok after $([int]((Get-Date) - $t0).TotalSeconds)s"
     }
+    foreach ($es in Get-Service CSSClient, 'Scoring Engine' -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) { try { Start-Service $es.Name -ErrorAction Stop; Log "the scoring service $($es.Name) was stopped: started it" } catch { Log "the scoring service $($es.Name) does not start: $($_.Exception.Message)" } }
     Log 'waiting 4 min so the scoring engine finishes a pass after boot'
     Start-Sleep 240      # let the scoring engine finish a pass after boot
 }
@@ -149,6 +150,9 @@ function Snap([string]$tag) {
         }
     }
     Log "score snapshot '$tag': $i file(s)"
+    foreach ($es in Get-Service CSSClient, 'Scoring Engine', magistrate -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) {
+        try { Start-Service $es.Name -ErrorAction Stop; Log "  the scoring service $($es.Name) was stopped: started it" } catch { Log "  the scoring service $($es.Name) is stopped and does not start: $($_.Exception.Message)" }
+    }
     Get-Process | Where-Object { $_.Name -match '(?i)phocus|aeacus|scor|ccs|minos' } | ForEach-Object { Log "  engine process: $($_.Name) pid $($_.Id)" }
 }
 
@@ -186,6 +190,8 @@ function Probe([string]$tag) {
     }
     $L.Add('-- event log permissions')
     foreach ($q in 'winevt', 'winevt\Logs', 'winevt\Logs\System.evtx', 'winevt\Logs\Application.evtx', 'winevt\Logs\Security.evtx', 'LogFiles', 'LogFiles\WMI', 'LogFiles\WMI\RtBackup', 'wevtsvc.dll') { & icacls.exe "$env:windir\System32\$q" 2>&1 | Where-Object { "$_".Trim() -and "$_" -notmatch 'Successfully processed' } | ForEach-Object { $L.Add("   $_") } }
+    function List-Acl([string]$k, [int]$depth) { $a = Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue; $L.Add("   ACL $k $(if ($a) { $a.Sddl } else { 'not readable' })"); if ($depth -gt 0) { Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue | ForEach-Object { List-Acl "$k\$($_.PSChildName)" ($depth - 1) } } }
+    List-Acl 'Services\MpsSvc' 2; List-Acl 'Services\SharedAccess' 4; List-Acl 'Services\BFE' 1; List-Acl 'Services\mpsdrv' 1
     foreach ($q in 'Services\EventLog', 'Services\EventLog\System', 'Services\EventLog\Parameters', 'Control\WMI\Autologger\EventLog-System', 'Control\WMI\Autologger\EventLog-Application') { $L.Add("   $q $((Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Sddl)  Start=$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Start)") }
     $L | Set-Content "$out\probe-$tag.txt" -Encoding UTF8
     $L | Where-Object { $_ -match '^http|^Invoke' } | ForEach-Object { Log "  [$tag] $_" }

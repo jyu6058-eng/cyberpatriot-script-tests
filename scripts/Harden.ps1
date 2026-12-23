@@ -182,6 +182,34 @@ function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.
         if ([string]$bd.bindingInformation -match '^(.*):(\d+):([^:]*)$') { @{ Url = "http://$(if ($Matches[1] -in '*', '', '0.0.0.0') { 'localhost' } else { $Matches[1] }):$($Matches[2])/"; HostName = $Matches[3] } }
     }
 }
+# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
+function Get-IisAccounts {
+    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
+    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
+    $where = 'IIS'
+    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
+        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
+        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+    }
+    return $found
+}
+# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services and IIS use
+function Get-UsedAccounts {
+    $used = @{}
+    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
+    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
+    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
+    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
+    return $used
+}
+function Test-PasswordExpired([string]$n) {   # $null = no such account
+    try {
+        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
+        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
+        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
+    } catch { return $null }
+}
 function Get-AllWebAnswers {
     $all = [ordered]@{}
     if ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -ne 'Running') { return $all }
@@ -219,6 +247,8 @@ if (-not $DryRun) {
 } else { Say '  (skipped in dry run)' 'Yellow' }
 
 $webBefore = Get-AllWebAnswers   # compared again at the end: hardening must not take a web site down
+$usedAccounts = Get-UsedAccounts
+$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
 
 # ------------------------------------------------------------------ 0b. missing core tools
 # A "broken" image can delete Windows tools (My Little Pony deleted cmd.exe). sfc restores one file from Windows' own store.
@@ -880,6 +910,25 @@ if ($ExploitProtection) {
 
 # ------------------------------------------------------------------ 12c. services that must run
 Step 'Services that must not be off'
+# Planted trick (The New York Times): the Event Log's registry key closed to everyone but SYSTEM, so the service stops with "Access is denied"
+$evKey = 'SYSTEM\CurrentControlSet\Services\EventLog'
+$evStock = @{ $evKey = 'D:PAI(A;;KR;;;AU)(A;CIIO;GR;;;AU)(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;;KA;;;BA)(A;CIIO;GA;;;BA)(A;CIIO;GR;;;SO)(A;;KR;;;SO)'
+              "$evKey\Security" = 'D:PAI(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;CIIO;GA;;;BA)(A;;KA;;;BA)(A;;KR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)(A;CIIO;GR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)' }
+function Get-KeySddl([string]$sub) {
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
+          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
+}
+if ((Get-KeySddl $evKey) -notmatch '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)') {
+    foreach ($sub in @($evKey, "$evKey\Security")) {
+        $sub2 = $sub
+        Run "registry key $sub2 was closed to the Event Log service: permissions put back as in a clean Server 2022" {
+            $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub2, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions')
+            if (-not $k) { throw 'cannot open it. In regedit: right-click the key > Permissions > Advanced > take ownership, then give Authenticated Users Read' }
+            $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm($evStock[$sub2], 'Access'); $k.SetAccessControl($acl); $k.Close()
+            if ((Get-KeySddl $sub2) -notmatch '\(A;[^;]*;KR;;;') { throw 'the permissions did not change' }
+        }
+    }
+}
 $must = [ordered]@{ 'EventLog'='Automatic'; 'MpsSvc'='Automatic'; 'BFE'='Automatic'; 'LanmanWorkstation'='Automatic' }
 if ($isDC) {
     foreach ($n in 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','W32Time','DFSR','DNS') { if (Get-Service $n -ErrorAction SilentlyContinue) { $must[$n] = 'Automatic' } }
@@ -1236,12 +1285,29 @@ if (-not $DryRun) {
             Say '  Look in gpmc.msc at Default Domain Policy: Scope (links, security filtering, WMI filter) and Details (GPO status). Event Viewer > Application, source SceCli, shows security policy errors.' 'Yellow'
         }
     }
+    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
+    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
+    # Its password stays the same; only its age starts again today.
+    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
+        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
+        Run "$n ($($usedAccounts[$n])): the password was older than the new 60-day limit, so its 60 days start today and it can still sign in" {
+            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
+            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
+            if (Test-PasswordExpired $n) {
+                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
+                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
+            }
+        }
+    }
     if ($webBefore.Count) {
+        # A running worker process keeps its old sign-in, so start fresh ones: this is what happens after a restart
+        foreach ($ap in Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | Where-Object { [string]$_.State -eq 'Started' }) { try { Restart-WebAppPool $ap.Name -ErrorAction Stop } catch { } }
+        Start-Sleep -Seconds 3
         $webAfter = Get-AllWebAnswers
         foreach ($w in $webBefore.Keys) {
             $b4 = $webBefore[$w]; $now = $webAfter[$w]
             if (-not $now) { continue }
-            if ($b4.Code -ge 200 -and $b4.Code -lt 400 -and ($now.Code -eq 0 -or $now.Code -ge 400)) { Say "  WARNING: the web site $w worked before Harden ($($b4.Text)) and now answers: $($now.Text). If the README needs it, undo the IIS step first." 'Red' }
+            if ($b4.Code -ge 200 -and $b4.Code -lt 400 -and ($now.Code -eq 0 -or $now.Code -ge 400)) { Say "  WARNING: the web site $w worked before Harden ($($b4.Text)) and now answers: $($now.Text). $(if ($now.Code -eq 401) { ' 401 = the account the site uses for visitors cannot sign in: Audit.ps1 shows which one.' } else { ' If the README needs it, undo the IIS step first.' })" 'Red' }
             else { Say "  web site ${w}: $($b4.Text) before, $($now.Text) now" 'DarkGray' }
         }
         Say '  Check the web sites once more AFTER the reboot (Audit.ps1 shows what each one answers).' 'Yellow'

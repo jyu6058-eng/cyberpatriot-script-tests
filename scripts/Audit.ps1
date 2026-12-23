@@ -1549,6 +1549,10 @@ if (Get-Service W3SVC) {
         if (-not (Get-IISVal (Get-ItemProperty $ps -Name logFile.enabled))) { Flag "Site '$n': logging is off" }
         if ($bind -match 'http') {
             $ah = 'MACHINE/WEBROOT/APPHOST'
+            $anon = 'system.webServer/security/authentication/anonymousAuthentication'; $au = [string](Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter $anon -Name userName))
+            if ($au -and $au -ne 'IUSR' -and (Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter $anon -Name enabled))) {
+                Flag "Site '$n' signs every visitor in as the account '$au' (normal: IUSR). A hole in the site then has that user's rights, and the site stops (401) when that password changes or expires. Fix: IIS Manager > the site > Authentication > Anonymous > Edit > Specific user IUSR with an empty password, then open the site to check it"
+            }
             if ((Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter system.webServer/security/authentication/basicAuthentication -Name enabled)) -and $bind -notmatch 'https') { Flag "Site '$n': Basic authentication over plain HTTP (passwords cross the network readable)" }
             if (Get-IISVal (Get-WebConfigurationProperty -PSPath $ah -Location $n -Filter system.webServer/webdav/authoring -Name enabled)) { Flag "Site '$n': WebDAV authoring is ON (clients can upload files to the site)" }
             $apol = [string](Get-IISVal (Get-WebConfigurationProperty -PSPath $ps -Filter system.webServer/handlers -Name accessPolicy))

@@ -215,6 +215,17 @@ Rec 'Harden.ps1' 'Web site checked before and after, and still works' ((Has (Rea
 function Top-Key([string]$f) { $on = $false; foreach ($l in Get-Content $f) { if ($l -like '`[*') { if ($on) { break }; $on = $true }; if ($on) { $l } } }
 $ms = @(Top-Key out\mpssvc-stock.reg); $ma = @(Top-Key out\mpssvc-after.reg); $md = @(Compare-Object $ms $ma)
 Rec 'Harden.ps1' 'Damaged firewall service rebuilt exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'MpsSvc was damaged \(ImagePath, Type') -and $ms.Count -gt 20 -and $md.Count -eq 0) (($md | Select-Object -First 4 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
+$es = @(Get-Content out\evkey-stock.txt); $ea = @(Get-Content out\evkey-after.txt)
+Rec 'Harden.ps1' 'Event Log registry key opened again exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'was closed to the Event Log service') -and ($es -join '|') -eq ($ea -join '|')) "stock $($es -join ' ## ') after $($ea -join ' ## ')"
+if (Planted 'site-old-password') {
+    Restart-WebAppPool CI_OldPw; Start-Sleep 3
+    $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
+    Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
+    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    Rec 'Harden.ps1' 'Ordinary old passwords are not given a new start' (-not (Has (Read-Report out\harden-1.txt) '(akim|carol|mlee|bwong|IME_USER) \(.*its 60 days start today'))
+    Rec 'Audit detects' 'Web site signs visitors in as a normal user' (Has $before "\[!\] Site 'CI OldPw' signs every visitor in as the account 'webuser'")
+    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
+}
 Rec 'Harden.ps1' '-MinPasswordLength 10 is used' (Has (Read-Report out\harden-dryrun.txt) 'length 10, history')
 if (Planted 'user-blankpw') { Rec 'Harden.ps1' 'User with a blank password: password now expires' ([bool](Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) }
 $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-post-dry.txt)

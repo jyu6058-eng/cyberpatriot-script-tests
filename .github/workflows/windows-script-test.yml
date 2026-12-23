@@ -88,6 +88,11 @@ jobs:
           # The New York Times image: the firewall service's settings overwritten with nonsense. The second run must rebuild them.
           $m = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
           foreach ($v in @('ImagePath','ExpandString','i forgot'), @('Type','DWord',0x6767676), @('ErrorControl','DWord',0x67), @('ObjectName','String','ME'), @('DisplayName','String','????'), @('RequiredPrivileges','MultiString',@('idk')), @('DependOnService','MultiString',@('spooler'))) { New-ItemProperty $m -Name $v[0] -PropertyType $v[1] -Value $v[2] -Force | Out-Null }
+          # ... and the Event Log's registry key closed to everyone but SYSTEM
+          $ev = 'SYSTEM\CurrentControlSet\Services\EventLog'
+          "$((Get-Acl "HKLM:\$ev").Sddl)`r`n$((Get-Acl "HKLM:\$ev\Security").Sddl)`r`n$((Get-Acl "HKLM:\$ev\System").Sddl)" | Set-Content out\evkey-stock.txt
+          $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ev, 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions')
+          $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm('D:PAI(A;CI;KA;;;SY)', 'Access'); $k.SetAccessControl($acl); $k.Close()
           & .\scripts\Harden.ps1 -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
           $global:LASTEXITCODE = 0
 
@@ -107,6 +112,11 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           reg export HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc out\mpssvc-after.reg /y | Out-Null
+          $ev = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
+          "$((Get-Acl $ev).Sddl)`r`n$((Get-Acl "$ev\Security").Sddl)`r`n$((Get-Acl "$ev\System").Sddl)" | Set-Content out\evkey-after.txt
+          # What a clean Server 2022 has, to compare a sabotaged firewall with
+          & { function A([string]$k, [int]$d) { $a = Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue; "ACL $k $($a.Sddl)"; if ($d -gt 0) { Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue | ForEach-Object { A "$k\$($_.PSChildName)" ($d - 1) } } }
+              A 'Services\MpsSvc' 2; A 'Services\SharedAccess' 4; A 'Services\BFE' 1; A 'Services\mpsdrv' 1 } | Set-Content out\stock-acl.txt
           .\tests\verify.ps1
 
       - name: Collect Desktop reports and backups
