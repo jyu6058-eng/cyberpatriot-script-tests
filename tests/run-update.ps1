@@ -77,7 +77,15 @@ $fake = & { function Failed-It([string]$t) { "FAILED: $t" }; function Done-It([s
     . ([scriptblock]::Create($fn)); Update-MozillaApp ([pscustomobject]@{ App = 'Firefox'; Dir = 'C:\none'; Exe = 'C:\none\firefox.exe'; Version = '1.0'; Bits = 'win64'; Lang = 'en-US' }) '2.0' }
 Rec 'A download not signed by Mozilla is never run' ("$fake" -match 'not signed by Mozilla.*was not run' -and -not (Get-Process notepad -ErrorAction SilentlyContinue)) "$fake"
 
+# A new Windows version must never count as an update
+. ([scriptblock]::Create([regex]::Match($src, '(?s)function Test-Upgrade.*?\r?\n\}\r?\n').Value))
+function U([string]$t, [string]$cat = '0fa1201d-4330-4fa8-8ae9-b877473b6441') { [pscustomobject]@{ Title = $t; Categories = @([pscustomobject]@{ CategoryID = $cat }) } }
+$up = @((U 'Feature update to Windows 11, version 25H2'), (U 'Windows 11, version 25H2'), (U 'Windows Server 2025'), (U 'Windows Server 2025 (KB5044284)'), (U 'Upgrade to Windows 11'), (U 'Some new name' '3689BDC8-B205-4AF4-8D4A-A63924C5E9D5'))
+$ok = @((U '2026-12 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5071547)'), (U '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5072033)'), (U '2026-12 Security Update (KB5072033) (26200.7462)'),
+    (U 'Windows Malicious Software Removal Tool x64 - v5.138 (KB890830)'), (U '2026-12 Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for Windows Server 2022 for x64 (KB5072000)'), (U 'Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.443.1.0)'), (U 'Update for Windows Server 2022 for x64-based Systems (KB5012170)'))
+Rec 'A new Windows version is left out, every normal update is kept' (@($up | Where-Object { Test-Upgrade $_ }).Count -eq $up.Count -and @($ok | Where-Object { Test-Upgrade $_ }).Count -eq 0) "$($up.Count) upgrades, $($ok.Count) updates"
+
 $rows | Set-Content out\update-verify.txt
-"### Update.ps1`n`n``````text`n$($rows -join "`n")`n``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+"### Update.ps1 on $((Get-CimInstance Win32_OperatingSystem).Caption)`n`n``````text`n$($rows -join "`n")`n``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 "$($rows.Count - $script:bad) passed, $script:bad failed"
 exit $script:bad
