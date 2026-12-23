@@ -538,6 +538,146 @@ hidden)   # hooks of the package tools, update policies, SSH keys
   check "key files outside the home folders are found" out 'HIGH.*outside the home folders.*/etc/ssh/keys/bob'
   check "...and removed" no test -e /etc/ssh/keys/bob
   ;;
+needed)   # what the README needs must survive "yes" to every question
+  mkdir -p /srv/library /srv/shares/field-recordings /srv/shares/pub /home/bob/Music /srv/films; for f in /srv/library/a.mp3 /srv/shares/field-recordings/b.wav /srv/shares/pub/c.mp3 /home/bob/Music/d.mp3 /srv/films/e.avi; do echo x > $f; done
+  printf '[pub]\n path = /srv/shares/pub\n' >> /etc/samba/smb.conf
+  useradd -m -s /bin/bash carol; useradd -m -s /bin/bash dora; useradd -m -s /bin/bash mallory; passwd -d carol; passwd -d mallory
+  cat > /tmp/r.html <<'H'
+<h2>Critical services</h2><ul><li>SSH</li></ul><h2>Rules</h2><p>The recordings in <code>/srv/library</code> belong to the station and must
+not be deleted. The sounds of field-recordings must stay. Films in /srv/films are not allowed.</p>
+<p>These programs must stay installed:</p><ul><li>Hydra</li><li>LightDM</li></ul>
+<h2>Authorized Administrators</h2><pre>
+alice (you)
+	password: x
+</pre><h2>Authorized Standard Users</h2><pre>
+bob
+carol
+</pre><h2>Volunteers:</h2><pre>
+dora
+</pre><p>Create a new user account named "frank". mallory has been fired.</p>
+H
+  python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only users,software,files --readme /tmp/r.html > /tmp/out 2>&1
+  check "a program that the README needs is kept" dpkg -s hydra
+  check "...with the reason" out "Kept 'hydra'.*must stay installed"
+  check "media that must stay is kept" ls /srv/library/a.mp3 /srv/shares/field-recordings/b.wav
+  check "media in a share is asked about separately" out 'Delete the 1 media file.*in /srv/shares/pub.*a server offers'
+  check "ordinary media is deleted" no ls /home/bob/Music/d.mp3
+  check "...also in a folder that the README forbids" no ls /srv/films/e.avi
+  check "an authorized user without a password gets one" grep -qE '^carol:\$6\$' /etc/shadow
+  check "...which root can read" grep -qE '^carol .{14,}' /root/cp-super/new-passwords-*.txt
+  check "...and it works" sh -c 'pw="$(sed -n "s/^carol //p" /root/cp-super/new-passwords-*.txt)"; echo "$pw" | su bob -c "su carol -c true"'
+  check "...in a file only for root" test "$(stat -c %a /root/cp-super/new-passwords-*.txt)" = 600
+  check "standard users are not admins" no sh -c 'id -nG bob carol | grep -qw sudo'
+  check "a person in an unclear list is not deleted" id dora
+  check "...and the list is named" out 'HIGH.*did not understand.*Volunteers.*dora'
+  check "an account that is in no list is deleted" no id mallory
+  check "...after showing what the README says" out "README mentions 'mallory': .*fired"
+  check "requests in the text are shown" out 'Create a new user account named .frank'
+  printf 'AUTHORIZED_ADMINS="alice"\nCRITICAL_SERVICES="ssh"\n' > /root/t.conf; run . --apply --only users
+  check "unknown users: nobody is deleted" id bob
+  check "...and the script says why" out 'No authorized standard users were found'
+  printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="none"\nCRITICAL_SERVICES="ssh"\nREQUIRED_SOFTWARE="hydra"\n' > /root/t.conf
+  run . --apply --only users,software; check "'none' means none" no id bob; check "REQUIRED_SOFTWARE is kept" dpkg -s hydra
+  # sentences
+  load; README_TEXT="$(printf '%s\n' 'Rules > Wireshark must not be installed.' 'We use nmap here, no other scanner is allowed.' 'Hacking tools such as john and ophcrack are against the policy.' 'Required software > zenmap' 'Do not remove tcpdump.' 'Software > ettercap')"
+  about() { readme_about "$1"; [[ $? == "$2" ]]; }
+  for x in wireshark=2 nmap=2 ophcrack=1 zenmap=0 tcpdump=0 ettercap=2 kismet=1; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  heads() { AUTHORIZED_ADMINS="" AUTHORIZED_USERS=""; printf '<pre>\n%s\nalice (you)\n\tpassword: x\n%s\nbob\n</pre>' "$1" "$2" > /tmp/r.html; parse_readme_file /tmp/r.html; [[ "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS" == "$3" ]]; }
+  for x in 'Authorized Users:' 'Authorized Standard Users:' 'Authorized User Accounts:' 'Users:' 'Standard Users' 'Authorized Employees:'; do check "heading '$x'" heads 'Authorized Administrators:' "$x" 'alice|bob'; done
+  for x in 'Authorized Admins:' 'Authorized System Administrators' 'Authorised Administrators (you are one):'; do check "heading '$x'" heads "$x" 'Authorized Users:' 'alice|bob'; done
+  check "names below 'Unauthorized Users:' are not authorized" heads 'Authorized Administrators:' 'Unauthorized Users:' 'alice|'
+  ;;
+rights)   # admin rights and sign-in: the effect counts, not the file
+  conf ssh; useradd -m -s /bin/bash eve; useradd -m -s /bin/bash dave; printf '%s:Good!Pass2026x\n' alice bob eve dave | chpasswd -c SHA512
+  printf 'AUTHORIZED_ADMINS="alice dave"\nAUTHORIZED_USERS="bob eve"\nCRITICAL_SERVICES="ssh"\n' > /root/t.conf; usermod -aG sudo dave
+  sed -i 's/^dave:x:[0-9]*:[0-9]*:/dave:x:0:0:/' /etc/passwd; chown -R root:root /home/dave
+  G="$(getent group sudo | cut -d: -f3)"; echo "helpers:x:$G:bob" >> /etc/group; groupadd ops; usermod -g ops eve; echo '%ops ALL=(ALL:ALL) ALL' > /etc/sudoers.d/ops; chmod 440 /etc/sudoers.d/ops
+  printf 'x\nx\n' | gpasswd adm >/dev/null 2>&1 || sed -i 's/^adm:[^:]*:/adm:$6$abc$def:/' /etc/gshadow
+  sed -i 's/^games:\(.*\):[^:]*$/games:\1:/' /etc/passwd; usermod -s /usr/sbin/nologin eve; chown bob /etc/profile
+  check "(plant) bob is root through a second group with the same number" su bob -c 'echo "Good!Pass2026x" | sudo -S -p "" id -u | grep -qx 0'
+  run NOPE --audit --only sudoers; check "sudo rights of bob are reported" out "HIGH.*'bob' is not an authorized admin, but may run everything"
+  check "...and those of eve by her primary group" out "HIGH.*'eve' is not an authorized admin, but may run everything"
+  run 'number of its own|password of the group|to nologin|shell /bin/bash|ordinary user ID|to root' --apply --only users,permissions
+  check "bob has no admin rights any more" no su bob -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u 2>/dev/null | grep -qx 0'
+  check "...alice still has" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  check "the admin with UID 0 still exists" id dave; check "...with an ordinary number" test "$(id -u dave)" -ge 1000
+  check "...and can write in the own home" su dave -c 'touch ~/x'
+  check "a group password is removed" grep -qE '^adm:[!*]?:' /etc/gshadow
+  check "a system account has no shell" grep -q '^games:.*:/usr/sbin/nologin$' /etc/passwd
+  check "an authorized user can sign in again" su eve -c true
+  check "/etc/profile belongs to root" test "$(stat -c %U /etc/profile)" = root
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores the accounts" sh -c 'grep -q "^dave:x:0:0:" /etc/passwd && grep -q "^helpers:x:'"$G"':" /etc/group && test "$(stat -c %U /etc/profile)" = bob'
+  sed -i '/^%sudo/s/^/#/' /etc/sudoers; run 'standard rule back' --apply --only sudoers
+  check "without the sudo rule no admin has rights: reported" out 'HIGH.*no full sudo rights: alice'
+  check "...and repaired" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  # PAM
+  sed -i 's/^dave:x:0:0:/dave:x:2222:2222:/' /etc/passwd; cp /etc/pam.d/common-auth /tmp/ca
+  sed -i '/pam_deny.so/i auth\tsufficient\tpam_localuser.so' /etc/pam.d/common-auth; sed -i 's/success=1/success=2/' /etc/pam.d/common-auth
+  try_pw() { printf '%s\n' "$2" | pamtester login "$1" authenticate >/dev/null 2>&1; }
+  check "(plant) any password works" try_pw bob wrong
+  run 'Ignore the answer' --apply --only passwords
+  check "a wrong password does not work any more" no try_pw bob wrong; check "...the right one does" try_pw bob 'Good!Pass2026x'
+  cp /tmp/ca /etc/pam.d/common-auth; cp "$(ls /lib/*/security/pam_permit.so | head -1)" /usr/local/lib/pam_x.so; echo 'auth sufficient /usr/local/lib/pam_x.so' | cat - /etc/pam.d/su > /tmp/su; cat /tmp/su > /etc/pam.d/su
+  check "(plant) su needs no password" su bob -c 'su alice -c true </dev/null'
+  run 'Ignore the answer' --apply --only passwords; check "a module without a package is found" out 'CRITICAL.*no package \(/usr/local/lib/pam_x.so\)'
+  check "...and has no effect any more" no su bob -c 'su alice -c true </dev/null'
+  # lockout that never counts
+  cp /tmp/ca /etc/pam.d/common-auth; sed -i '/pam_deny.so/a auth\t[default=die]\tpam_faillock.so authfail deny=5 unlock_time=900' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\trequired\tpam_faillock.so preauth deny=5 unlock_time=900\nauth/; s/success=1/success=2/' /etc/pam.d/common-auth; echo 'account required pam_faillock.so' >> /etc/pam.d/common-account
+  for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "(plant) six wrong passwords do not lock" try_pw bob 'Good!Pass2026x'
+  run 'Move the authfail' --apply --only passwords; check "the useless lockout is reported" out 'HIGH.*never reached'
+  check "...the right password works" try_pw bob 'Good!Pass2026x'
+  for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "...and six wrong ones lock now" no try_pw bob 'Good!Pass2026x'
+  faillock --user bob --reset; check "...until the reset" try_pw bob 'Good!Pass2026x'
+  ;;
+places)   # where malware and settings hide
+  conf ssh; mkdir -p /opt/x /etc/lightdm/lightdm.conf.d /etc/systemd/user /usr/lib/systemd/system/ssh.service.d /etc/network/if-up.d /var/lib/misc/.db /usr/share/doc/zz /srv/data
+  P() { printf '#!/bin/sh\nsleep 1\n' > "$1"; chmod 755 "$1"; }
+  for f in /opt/x/helper /opt/x/drop /opt/x/shopd /usr/local/bin/ls; do P $f; done
+  echo '*/5 * * * * root /opt/x/helper' >> /etc/crontab; echo '0 1 * * * rsync -e "ssh -i /root/.ssh/k" a: /b' > /etc/cron.d/sync
+  printf '[Service]\nEnvironment=LD_PRELOAD=/opt/x/a.so\nExecStartPost=/opt/x/drop\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
+  printf '#!/bin/sh\n/opt/x/helper &\n' > /etc/network/if-up.d/zz; echo 'PATH=/tmp:$PATH' >> /home/bob/.bashrc
+  dpkg-divert --local --rename --divert /usr/bin/tty.real --add /usr/bin/tty >/dev/null; P /usr/bin/tty
+  echo '127.0.0.1 shop.corp.local' >> /etc/hosts; echo '6.6.6.6 www.example.org' >> /etc/hosts; printf 'ServerName shop.corp.local\n' > /etc/apache2/conf-enabled/n.conf
+  python3 - <<'W'
+import struct
+d = b"\0" * 60000
+open("/var/lib/misc/.db/01.dat", "wb").write(b"RIFF" + struct.pack("<I", 36 + len(d)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", len(d)) + d)
+W
+  printf 'a;4111 1111 1111 1111\nb;5500 0000 0000 0004\n' > /srv/data/w.bak; printf 'order 1234 5678 9012 3456\norder 1111 2222 3333 4445\n' > /srv/data/orders.txt
+  run 'Comment out|Put the real|Remove |Delete|Disable' --apply --only files,backdoors
+  check "a cron job without an ending is found" no grep -qE '^[^#]*/opt/x/helper' /etc/crontab
+  check "'ssh -i' in a cron job is harmless" grep -qE '^0 1.*ssh -i' /etc/cron.d/sync
+  check "a drop-in that loads a library is cleaned" no grep -qE '^[^#]*(LD_PRELOAD|ExecStartPost)' /usr/lib/systemd/system/ssh.service.d/oom.conf
+  check "a network hook that starts a foreign program is removed" no test -e /etc/network/if-up.d/zz
+  check "a PATH with /tmp is commented out" no grep -q '^PATH=/tmp' /home/bob/.bashrc
+  check "a diverted program is put back" sh -c '! dpkg-divert --list | grep -q "local diversion of /usr/bin/tty " && dpkg -V coreutils | grep -q tty && exit 1; test -x /usr/bin/tty && ! head -c2 /usr/bin/tty | grep -q "#!"'
+  check "a program that hides 'ls' is removed" no test -e /usr/local/bin/ls
+  check "the name of the own web site stays in /etc/hosts" grep -q '^127.0.0.1 shop.corp.local' /etc/hosts; check "...a foreign one does not" no grep -q '^6.6.6.6' /etc/hosts
+  check "media with a wrong ending is found" no test -e /var/lib/misc/.db/01.dat
+  check "card numbers are found" out 'HIGH.*Private data in /srv/data/w.bak: 2 card'; check "...other long numbers are not" test -e /srv/data/orders.txt
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo restores all of it" sh -c 'grep -q "^\*/5.*/opt/x/helper" /etc/crontab && ls /opt/x/helper /etc/network/if-up.d/zz /usr/local/bin/ls /var/lib/misc/.db/01.dat /srv/data/w.bak /usr/bin/tty.real && dpkg-divert --list | grep -q "local diversion of /usr/bin/tty "'
+  rm /usr/local/bin/ls; hash -r   # the false 'ls' is back too
+  # APT, logging, start options, browsers
+  printf 'Acquire::AllowInsecureRepositories "yes";\nAcquire::https::Verify-Peer "false";\nAPT::Keep "1";\n' > /etc/apt/apt.conf.d/77x; printf 'Acquire::http::Proxy "http://10.6.6.6:1/";\n' > /etc/apt/apt.conf.d/78p
+  echo 'deb [trusted=yes arch=amd64] http://deb.debian.org/debian zz main' > /etc/apt/sources.list.d/t.list; apt-mark hold vim >/dev/null
+  run 'insecure APT|this proxy|trust flag|Unhold' --apply --only updates
+  check "unsafe APT settings are off" test "$(apt-config dump | grep -cE 'AllowInsecure.*yes|Verify-Peer "false"|10.6.6.6') $(apt-config dump | grep -c '^APT::Keep')" = "0 1"
+  check "a source is not trusted blindly" grep -qx 'deb \[arch=amd64\] http://deb.debian.org/debian zz main' /etc/apt/sources.list.d/t.list
+  check "vim is not held" test -z "$(apt-mark showhold)"; bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo holds it again" test "$(apt-mark showhold)" = vim
+  rm /etc/apt/apt.conf.d/7[78]* /etc/apt/sources.list.d/t.list
+  mkdir -p /etc/chromium/policies/managed /etc/firefox/policies; echo '{"SafeBrowsingProtectionLevel": 0, "HomepageLocation": "http://a/"}' > /etc/chromium/policies/managed/z.json
+  echo '{"policies": {"PopupBlocking": {"Default": false}, "Preferences": {"browser.safebrowsing.malware.enabled": {"Value": false}}, "Homepage": {"URL": "http://b/"}}}' > /etc/firefox/policies/policies.json
+  run 'weak settings|these settings' --apply --only browser
+  check "weak Chromium settings are gone" python3 -c 'import json; assert json.load(open("/etc/chromium/policies/managed/z.json")) == {"HomepageLocation": "http://a/"}'
+  check "weak Firefox settings are gone" python3 -c 'import json; assert json.load(open("/etc/firefox/policies/policies.json"))["policies"] == {"Preferences": {}, "Homepage": {"URL": "http://b/"}}'
+  printf '[XDMCPServer]\nenabled=true\n[Seat:*]\ngreeter-setup-script=/opt/x/helper\n' > /etc/lightdm/lightdm.conf.d/z.conf
+  run 'Switch that off|Comment out' --apply --only desktop; check "the login screen is not offered to the network" no grep -qE '^(enabled=true|greeter-setup)' /etc/lightdm/lightdm.conf.d/z.conf
+  mkdir -p /etc/default/grub.d; echo 'GRUB_CMDLINE_LINUX="quiet apparmor=0 mitigations=off"' > /etc/default/grub.d/99-x.cfg
+  ( load; MODE=apply; pkg_installed() { true; }; ask_yes_no() { [[ "$1" == *start\ menu* ]]; }; update-grub() { true; }; sec_apparmor ) > /tmp/out 2>&1 </dev/null
+  check "start options that switch protection off are removed" grep -qx 'GRUB_CMDLINE_LINUX="quiet"' /etc/default/grub.d/99-x.cfg
+  ;;
 readme)
   # What the README names as critical services: a missed one would be stopped
   load; is() { [[ "$1" == "$2" ]]; }

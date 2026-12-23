@@ -15,6 +15,7 @@ undo() { bash "$S" --undo "$(ls /root/cp-super/backups | tail -n1)" --no-color <
 active() { systemctl is-active --quiet "$1"; }
 wait_for() { for _ in $(seq 20); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
 only() { local u; for u in apache2 nginx mariadb postgresql vsftpd smbd nmbd nfs-server dovecot; do [[ " $* " == *" $u "* ]] || systemctl stop "$u" 2>/dev/null; done; }
+web2() { [[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X "$1" "$2")" == "$3" ]]; }
 web() { [[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$1")" == "$2" ]]; }
 id alice >/dev/null 2>&1 || useradd -m -s /bin/bash alice; id bob >/dev/null 2>&1 || useradd -m -s /bin/bash bob
 usermod -aG sudo alice; printf 'alice:Good!Pass2026x\nbob:Good!Pass2026x\n' | chpasswd
@@ -158,6 +159,43 @@ services)  # a service that dies at once is not "started"; updates that are swit
   run 'daily automatic' --apply --only updates; check "nothing left to do: no question" no out 'Configure daily'
   apt-get remove -y apparmor >/dev/null 2>&1; run 'Install AppArmor' --apply --only apparmor   # no network: cannot be installed
   check "AppArmor that is not there is not called active" no out 'AppArmor service is enabled/active'
+  ;;
+effect)   # a setting counts only if the running service uses it
+  only apache2 nginx mariadb postgresql; systemctl start mariadb postgresql; conf "ssh apache2 nginx mysql postgresql"; pg() { runuser -u postgres -- psql -w -Atc "$1"; }; cd /
+  printf 'ServerTokens Full\nTraceEnable On\n' > /etc/apache2/conf-enabled/zz-local.conf; systemctl restart apache2
+  sed -i 's/listen 80 /listen 8080 /' /etc/nginx/sites-available/default; mkdir -p /home/bob/public_html; echo SHOP > /home/bob/public_html/index.html; chmod 755 /home/bob
+  printf 'server {\n listen 8081;\n server_tokens on;\n root /home/bob/public_html;\n}\n' > /etc/nginx/conf.d/s.conf; systemctl restart nginx
+  printf '[mysqld]\nbind_address = 0.0.0.0\n' > /etc/mysql/mariadb.conf.d/99-app.cnf; systemctl restart mariadb; mysql -e "create user app@'%'; grant all on *.* to app@'%'"
+  pg "alter system set listen_addresses='*'"; pg "create role export superuser login password 'x'"; systemctl restart postgresql
+  printf 'net/ipv4/ip_forward=1\n' >> /etc/ufw/sysctl.conf; printf 'net/ipv4/tcp_syncookies = 0\n-net.ipv4.conf.all.log_martians=0\n' > /etc/sysctl.d/zz-x.conf
+  open_to() { ss -tlnH | awk '{print $4}' | grep -qE "^(0.0.0.0|\\*|\\[::\\]):$1\$"; }
+  check "(plant) the databases listen to the network" sh -c 'ss -tlnH | grep -q "0.0.0.0:3306" && ss -tlnH | grep -q "0.0.0.0:5432"'
+  run 'Harden (Apache2|Nginx)|accept only connections|superuser right|Delete the database account|sysctl settings' --apply --only apps,kernel
+  sleep 1; check "Apache hides its version" no sh -c 'curl -sI 127.0.0.1/ | grep -i "^server:.*[0-9]"'; check "...and refuses TRACE" web2 TRACE 127.0.0.1/ 405
+  check "Nginx hides its version" no sh -c 'curl -sI 127.0.0.1:8081/ | grep -i "^server:.*[0-9]"'; check "...and still offers the site in a home folder" sh -c 'curl -s 127.0.0.1:8081/ | grep -q SHOP'
+  check "MariaDB listens only here" no open_to 3306; check "...and runs" mysql -e 'select 1'
+  check "PostgreSQL listens only here" no open_to 5432; check "...and runs" pg 'select 1'
+  check "the open database account is gone" test "$(mysql -N -e "select count(*) from mysql.user where user='app'")" = 0
+  check "'export' is no superuser" test "$(pg "select rolsuper from pg_roles where rolname='export'")" = f
+  check "no file switches forwarding on" no grep -rhE '^-?net[./]ipv4[./]ip_forward *= *1' /etc/sysctl.conf /etc/sysctl.d /etc/ufw/sysctl.conf
+  check "...or syncookies off" no grep -rhE '^-?net[./]ipv4[./]tcp_syncookies *= *0' /etc/sysctl.conf /etc/sysctl.d /etc/ufw/sysctl.conf
+  undo; systemctl restart mariadb postgresql; check "--undo: the databases are open again" open_to 5432; check "...both" open_to 3306
+  ;;
+boot)     # what a restart would change, options outside sshd_config, and services that belong to no package
+  only; conf "ssh shopd"; mkdir -p /opt/shop
+  printf 'from http.server import *\nHTTPServer(("0.0.0.0", 9000), SimpleHTTPRequestHandler).serve_forever()\n' > /opt/shop/app.py
+  printf '[Service]\nExecStart=/usr/bin/python3 /opt/shop/app.py\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/shopd.service; sed 's/shop.app/evil\/e/; s/shop/evil/' /etc/systemd/system/shopd.service > /dev/null
+  mkdir -p /opt/evil; sed 's/9000/9001/' /opt/shop/app.py > /opt/evil/e.py; sed 's~/opt/shop/app.py~/opt/evil/e.py~' /etc/systemd/system/shopd.service > /opt/evil/helperd.service; systemctl link /opt/evil/helperd.service
+  sed 's/9000/9002/' /opt/shop/app.py > /usr/lib/openssh/relay; mkdir -p /usr/lib/systemd/system/ssh.service.d; printf '[Service]\nExecStartPost=/bin/sh -c "python3 /usr/lib/openssh/relay &"\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
+  systemctl daemon-reload; systemctl enable --now shopd helperd; echo 'SSHD_OPTS="-o PermitRootLogin=yes"' > /etc/default/ssh; systemctl disable ufw; systemctl restart ssh; sleep 2
+  check "(plant) three programs listen" sh -c 'for p in 9000 9001 9002; do curl -s -o /dev/null 127.0.0.1:$p/ || exit 1; done'
+  run 'Enforce UFW|SSHD_OPTS|Harden /etc/ssh|Kill|Stop|Disable|Remove|delete|Comment out' --apply --only firewall,ssh,backdoors
+  check "the critical service that is a script still runs" web 127.0.0.1:9000/ 200; check "...its port is open in the firewall" grep -q '^9000/tcp *ALLOW' < <(ufw status)
+  sleep 3; check "a linked foreign service is gone for good" no web 127.0.0.1:9001/ 200; check "...also after a restart" no systemctl is-enabled helperd
+  systemctl restart ssh; sleep 1; check "a program started by a drop-in of SSH is gone, also after restarting SSH" no web 127.0.0.1:9002/ 200; check "...SSH runs" active ssh
+  check "SSH starts without options that win over its file" no sh -c 'tr "\0" " " < /proc/$(systemctl show -p MainPID --value ssh)/cmdline | grep -q PermitRootLogin'
+  check "UFW starts at boot" systemctl is-enabled ufw
+  undo; sleep 2; check "--undo starts the foreign service again" web 127.0.0.1:9001/ 200
   ;;
 *) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
 esac
