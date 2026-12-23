@@ -10,6 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  update:
+    # Update.ps1 with old Mozilla programs, on the open internet of a throwaway VM. It only lists Windows
+    # updates here, because installing them needs a restart.
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update.ps1 preview, apply, and again
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\run-update.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update-reports
+          path: out/
+
   test:
     # Windows Server 2022 with Windows PowerShell 5.1, like CyberPatriot images.
     runs-on: windows-2022

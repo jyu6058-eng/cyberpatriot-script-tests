@@ -1,7 +1,7 @@
 # CyberPatriot script tests
 
 Tests the **Windows Server 2022** versions of `scripts/Audit.ps1`, `scripts/Harden.ps1`,
-`scripts/Users.ps1` and `scripts/Cleanup.ps1`. The scripts stop on Windows 10/11 unless run with `-Force`; the earlier
+`scripts/Users.ps1`, `scripts/Cleanup.ps1` and `scripts/Update.ps1`. The first four stop on Windows 10/11 unless run with `-Force`; the earlier
 general Windows versions are in this repo's history at commit `68899c8`.
 
 ## Windows script test (every push to `scripts/` or `tests/`)
@@ -18,6 +18,9 @@ FTP, DNS and the Telnet client installed so those code paths run.
 3. `tests/verify.ps1` checks what Audit detected, that it raised no false positives on stock
    Windows items, and the real Windows state afterwards. It writes a pass/fail table to the job
    summary. Reports are uploaded as the `test-reports` artifact.
+
+A second job runs `tests/run-update.ps1`: it installs old Firefox and Thunderbird versions and checks what
+`Update.ps1` finds, installs, keeps and refuses. It only lists Windows updates, because installing them needs a restart.
 
 Not covered here: the domain-controller paths, because the VM cannot be promoted and rebooted.
 Those run on real practice-image domain controllers instead (below).
