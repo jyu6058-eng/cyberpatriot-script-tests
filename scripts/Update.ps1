@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  CyberPatriot WINDOWS SERVER 2022 UPDATE script: finds what is out of date.
+  CyberPatriot WINDOWS UPDATE script: finds what is out of date.
+  Made for Server 2022, also runs on Windows 11.
   Preview by default: it changes nothing without -Apply.
 
 .DESCRIPTION
@@ -9,7 +10,8 @@
             policies.json stay. An ESR copy gets the newest ESR.
   others    names the other programs you should update by hand
   windows   Windows updates straight from Microsoft, even when a planted policy
-            points to another update server. Smallest first.
+            points to another update server. Smallest first. Never a new Windows
+            version (Server 2022 to 2025): that is an upgrade, and not undoable.
 
   With -Apply it asks before each app and once for the Windows updates.
   Every download from Mozilla must carry Mozilla's own valid signature, or it is not run.
@@ -104,7 +106,11 @@ function Update-MozillaApp($a, [string]$new) {
         foreach ($i in 1..24) { $now = Get-MozillaVersion $a.Dir $a.Exe; if ((ConvertTo-Ver $now) -ge $want) { break }; Start-Sleep 5 }
         if ((ConvertTo-Ver $now) -ge $want) { Done-It "$name $($a.Version) -> $now   ($($a.Dir))" } else { throw "it still says version $now (installer exit code $($p.ExitCode))" }
     } catch { Failed-It "$name in $($a.Dir): $($_.Exception.Message)" }
-    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    finally {
+        # Windows sometimes still holds the installer for a few seconds after it ends
+        foreach ($i in 1..15) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $tmp)) { break }; Start-Sleep 2 }
+        if (Test-Path -LiteralPath $tmp) { Say "    the download could not be deleted, you can delete it later: $tmp" 'DarkGray' }
+    }
 }
 
 if (-not $SkipApps) {
@@ -127,6 +133,11 @@ if (-not $SkipApps) {
 }
 
 # ---------------------------------------------------------------- windows
+# Microsoft also offers whole new Windows versions here (Server 2025 on a Server 2022, a newer Windows 11). Those are never installed.
+function Test-Upgrade($u) {
+    foreach ($c in $u.Categories) { if ("$($c.CategoryID)" -eq '3689bdc8-b205-4af4-8d4a-a63924c5e9d5') { return $true } }     # Microsoft's category "Upgrades"
+    return ([string]$u.Title -match '(?i)^(feature update|upgrade) to |^(Microsoft )?Windows (10|11|Server,? (version )?\w+)(,? version \w+)?\s*(\(KB\d+\))?\s*$')
+}
 if (-not $SkipWindows) {
     Step 'WINDOWS UPDATES, straight from Microsoft'
     $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
@@ -149,7 +160,8 @@ if (-not $SkipWindows) {
             Say '    asking Microsoft (this can take 10 minutes on an old image)...' 'DarkGray'
             $found = $finder.Search("IsInstalled=0 and IsHidden=0 and Type='Software' and BrowseOnly=0")
             $list = @(foreach ($u in $found.Updates) { [pscustomobject]@{ Update = $u; Title = [string]$u.Title; MB = [math]::Round([double]$u.MaxDownloadSize / 1MB) } }) | Sort-Object MB
-            $list = @($list)
+            foreach ($x in @($list | Where-Object { Test-Upgrade $_.Update })) { Say "  [?] left out: $($x.Title)   (a new Windows version, not an update)" 'Yellow' }
+            $list = @($list | Where-Object { -not (Test-Upgrade $_.Update) })
             if (-not $list.Count) { Say '    Windows is up to date' 'Green' }
             else {
                 $script:old += $list.Count

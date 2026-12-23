@@ -20,7 +20,8 @@ FTP, DNS and the Telnet client installed so those code paths run.
    summary. Reports are uploaded as the `test-reports` artifact.
 
 A second job runs `tests/run-update.ps1`: it installs old Firefox and Thunderbird versions and checks what
-`Update.ps1` finds, installs, keeps and refuses. It only lists Windows updates, because installing them needs a restart.
+`Update.ps1` finds, installs, keeps and refuses, on Server 2022 and Windows 11. Of the Windows updates it installs only
+Defender's own, because the others need a restart.
 
 Not covered here: the domain-controller paths, because the VM cannot be promoted and rebooted.
 Those run on real practice-image domain controllers instead (below).
