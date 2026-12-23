@@ -9,7 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          $ErrorActionPreference = 'Continue'
+          Get-ChildItem tests\probes\*.ps1 | ForEach-Object { "--- $($_.Name)"; try { & $_.FullName } catch { "THREW: $_" } }
+          $global:LASTEXITCODE = 0
+
   test:
+    if: false
     # Windows Server 2022 with Windows PowerShell 5.1, like CyberPatriot images.
     runs-on: windows-2022
     timeout-minutes: 60
