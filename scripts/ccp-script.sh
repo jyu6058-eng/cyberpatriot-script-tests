@@ -71,6 +71,7 @@ FTP_ANON_ROOT=""
 NEW_PASSWORD=""
 EXTRA_PORTS=""
 README_LOADED=0
+README_FILE=""        # the README that was read
 README_NEW_USERS=""   # accounts the README text seems to ask for; only used after a yes
 README_NEW_ADMINS=""
 README_ODD=""         # README lines about accounts that were not understood
@@ -666,6 +667,14 @@ is_stock_conffile() {
   [[ -n "$want" && "$(md5sum "$file" 2>/dev/null | cut -d' ' -f1)" == "$want" ]]
 }
 
+is_stock_file() {
+  # The same for every packaged file
+  is_stock_conffile "$1" && return 0
+  local want
+  want="$(cat /var/lib/dpkg/info/*.md5sums 2>/dev/null | F="${1#/}" awk 'index($0, "  " ENVIRON["F"]) == 33 && length($0) == 34 + length(ENVIRON["F"]) {print $1; exit}')"
+  [[ -n "$want" && "$(md5sum "$1" 2>/dev/null | cut -d' ' -f1)" == "$want" ]]
+}
+
 in_list() {
   local needle="$1"; shift
   local haystack="$*"
@@ -1102,6 +1111,7 @@ readme_service() {
 parse_readme_file() {
   local file="$1"
   [[ -r "$file" ]] || return 1
+  README_FILE="$file"
 
   local admins="" users="" services="" prohib=""
 
@@ -3402,6 +3412,31 @@ backup_ufw() {
   for uf in /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw; do backup_file "$uf"; done
 }
 
+review_ufw_files() {
+  # Rules in these files apply, but "ufw status" does not show them. Compare with the files that ufw came with
+  local f file stock hits
+  for f in before before6 after after6; do
+    file="/etc/ufw/$f.rules"; stock="/usr/share/ufw/iptables/$f.rules"
+    [[ -f "$file" && -f "$stock" ]] || continue
+    hits="$(awk '{k = $0; gsub(/[ \t]+/, " ", k); sub(/^ /, "", k); sub(/ $/, "", k)} FNR == NR {known[k] = 1; next}
+      !(k in known) && k ~ /^-[AI] .*(-j|-g|--jump|--goto) ACCEPT( |$)/ {print FNR ":" k}' "$stock" "$file")"
+    [[ -n "$hits" ]] || continue
+    finding HIGH "Extra rules in $file let traffic through that 'ufw status' does not show: $(cut -d: -f2- <<< "$hits" | tr '\n' ';')"
+    services_unknown && continue
+    if ask_yes_no "Comment out these rules in $file (backed up first; n if your README needs them, for example for a VPN)?" destructive; then
+      backup_ufw
+      comment_hits "$file" "$hits" || EDIT_ERR=1
+      if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null && ! ufw reload >/dev/null 2>&1; then
+        restore_backup "$file"
+        ufw reload >/dev/null 2>&1
+        finding WARN "UFW could not load $file after the change, so it was restored: edit it by hand."
+      else
+        finding FIXED "Removed the hidden firewall rules from $file."
+      fi
+    fi
+  done
+}
+
 review_ufw_rules() {
   local rule
   while IFS= read -r rule; do
@@ -3486,6 +3521,7 @@ sec_firewall() {
   ufw_out="$(ufw status verbose 2>/dev/null || true)"
   [[ "$ufw_out" == *"Status: active"* ]] && ufw_active=1
 
+  review_ufw_files
   if services_unknown && [[ "$MODE" != "audit" ]]; then
     [[ $ufw_active -eq 1 ]] || finding HIGH "UFW firewall is NOT active."
     finding WARN "The critical services are not known, so the firewall is not changed: it could cut them off. Give their names and run this section again."
@@ -3572,10 +3608,22 @@ sshd_value() {
   done | head -n1
 }
 
+sshd_dump() {
+  # The settings that SSH really uses. Without /run/sshd (SSH not started yet) sshd refuses: give it one in a private namespace
+  sshd -T 2>/dev/null || unshare -m sh -c 'mount -t tmpfs tmpfs /run && mkdir -m 755 /run/sshd && exec sshd -T' 2>/dev/null
+}
+
+shared_key_files() {
+  # Key files outside the home folders with a place for the user name, for example /etc/ssh/keys/%u
+  local pat f
+  for pat in $(awk '$1 == "authorizedkeysfile" {for (i = 2; i <= NF; i++) if ($i ~ /^\// && $i ~ /%[uU]/) print $i}' <<< "${SSHD_T:-$(sshd_dump)}"); do
+    for f in ${pat//%[uU]/*}; do [[ -s "$f" ]] && echo "$f"; done
+  done
+}
+
 audit_sshd() {
   # Usage: audit_sshd "Key value"...
-  # Without /run/sshd (SSH not started yet) sshd refuses: give it one in a private namespace
-  SSHD_T="$(sshd -T 2>/dev/null || unshare -m sh -c 'mount -t tmpfs tmpfs /run && mkdir -m 755 /run/sshd && exec sshd -T' 2>/dev/null || echo unavailable)"
+  SSHD_T="$(sshd_dump || echo unavailable)"
   local d k v cur other="" m u err=""
   if [[ "$SSHD_T" == "unavailable" ]]; then
     err="$(sshd_error)"
@@ -3598,6 +3646,8 @@ audit_sshd() {
   if [[ "$SSHD_T" != "unavailable" ]]; then
     m="$(awk '$1 == "authorizedkeysfile" {for (i = 2; i <= NF; i++) if ($i ~ /^\// && $i !~ /%[uhU]/) print $i}' <<< "$SSHD_T" | tr '\n' ' ')"
     [[ -n "$m" ]] && finding HIGH "SSH accepts the keys in one file for every account (AuthorizedKeysFile): $m"
+    m="$(shared_key_files | tr '\n' ' ')"
+    [[ -n "$m" ]] && finding HIGH "SSH also accepts keys from files outside the home folders (AuthorizedKeysFile): $m"
     m="$(awk '$1 == "authorizedkeyscommand" && tolower($2) != "none" {$1 = ""; print}' <<< "$SSHD_T")"
     [[ -n "$m" ]] && finding WARN "SSH asks a program for the allowed keys (AuthorizedKeysCommand), check it:$m"
     m="$(awk '$1 == "ciphers" || $1 == "macs" {n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] ~ /cbc|arcfour|3des|md5/) print a[i]}' <<< "$SSHD_T" | tr '\n' ' ')"
@@ -3980,8 +4030,9 @@ p = sys.argv[1]
 with open(p, "r", encoding="utf-8", errors="replace") as f:
     lines = f.readlines()
 changed, i = False, 0
+taken = set(re.findall(r"^\s*location\s+((?:=\s*)?/\S*?)\s*\{", "".join(lines), re.M))
 while i < len(lines):
-    m = re.match(r"^(\s*location\s+)(/[A-Za-z0-9._-]+)(\s*\{.*)$", lines[i])
+    m = re.match(r"^(\s*location\s+(?:\^~\s+)?)(/[A-Za-z0-9._-]+)(\s*\{.*)$", lines[i])
     if m:
         # only what stands directly in this location, up to its closing brace
         depth, own = 0, ""
@@ -3997,6 +4048,11 @@ while i < len(lines):
         if re.search(r"\balias\s+[^;]+/\s*;", own):
             lines[i] = f"{m.group(1)}{m.group(2)}/{m.group(3)}\n"
             changed = True
+            if not any(re.fullmatch(r"=\s*" + re.escape(m.group(2)), x) for x in taken):
+                # /foo without the slash went to /foo/ before: keep that
+                indent = re.match(r"\s*", lines[i]).group(0)
+                lines.insert(i, f"{indent}location = {m.group(2)} {{ return 301 {m.group(2)}/$is_args$args; }}\n")
+                i += 1
     i += 1
 if changed:
     with open(p, "w", encoding="utf-8") as f:
@@ -4779,7 +4835,103 @@ sec_kernel() {
 # -----------------------------------------------------------------------------
 # SECTION 10: Prohibited Software (APT, Snap, Flatpak & Loose Binaries)
 # -----------------------------------------------------------------------------
+install_hooks() {
+  # install_hooks show FILE: the commands that APT or dpkg run at every installation, one per line as "N<TAB>command"
+  # install_hooks off FILE N: comment out number N
+  local mode="$1" file="$2" n="${3:-0}" tmp
+  if [[ "$file" == /etc/dpkg/* ]]; then
+    if [[ "$mode" == show ]]; then
+      grep -nE '^[[:space:]]*(pre-invoke|post-invoke|status-logger)[[:space:]=]' "$file" | sed -E 's/^([0-9]+):[[:space:]]*[a-z-]+[[:space:]=]+/\1\t/'
+    else
+      comment_hits "$file" "$n:"
+    fi
+    return
+  fi
+  tmp="$(mktemp)"
+  MODE_="$mode" N="$n" perl -0777 -ne '
+    my ($src, $n) = ($_, 0);
+    my $q = qr/"[^"]*"/;
+    (my $s = $src) =~ s{($q)|(//[^\n]*|/\*.*?\*/|^[ \t]*\#[^\n]*)}{ defined $1 ? $1 : do { (my $c = $2) =~ s/[^\n]/ /g; $c } }gmse;
+    my @cut;
+    while ($s =~ m{((?:[\w-]+::)*(?:Pre|Post)-(?:Invoke[\w-]*|Install-Pkgs)\s*(\{(?:[^{}"]|$q)*\}|(?:::)?\s*$q)\s*;)}gi) {
+      my ($from, $to, $body) = ($-[1], $+[1], $2);
+      $n++;
+      if ($ENV{MODE_} eq "show") {
+        my @c = map { s/^"|"$//gr } $body =~ /$q/g;
+        next unless @c;
+        (my $c = join(" ; ", @c)) =~ s/\s+/ /g;
+        print "$n\t$c\n";
+      } elsif ($n == $ENV{N}) { @cut = ($from, $to) }
+    }
+    if ($ENV{MODE_} eq "off") {
+      my ($a, $m, $z) = @cut ? (substr($src, 0, $cut[0]), substr($src, $cut[0], $cut[1] - $cut[0]), substr($src, $cut[1])) : ($src, "", "");
+      if (@cut) {
+        $m =~ s{^}{// DISABLED-BY-CCP: }gm;
+        $a .= "\n" if $a =~ /[^\n]\z/ && $a !~ /(?:\A|\n)[ \t]*\z/;
+        $z = "\n$z" if $z =~ /\A[^\n]*\S/;
+      }
+      print $a, $m, $z;
+    }' "$file" > "$tmp" 2>/dev/null
+  if [[ "$mode" == show ]]; then
+    cat "$tmp"
+  else
+    backup_file "$file"
+    cat "$tmp" > "$file" || EDIT_ERR=1
+    if ! apt-config dump >/dev/null 2>&1; then restore_backup "$file"; rm -f "$tmp"; return 1; fi
+  fi
+  rm -f "$tmp"
+}
+
+foreign_programs() {
+  # Programs and scripts named in a command that belong to no package
+  local tok prog
+  for tok in $(grep -oE '[A-Za-z0-9._/+-]+' <<< "$1" | sort -u); do
+    if [[ "$tok" == /* ]]; then prog="$tok"; else prog="$(type -P "$tok" 2>/dev/null)" || continue; fi
+    [[ -f "$prog" ]] && not_owned "$prog" && not_owned "$(readlink -f "$prog")" || continue
+    [[ -x "$prog" || "$(head -c2 "$prog" 2>/dev/null | tr -d '\0')" == '#!' ]] || grep -qE "(sh|python3?|perl|source|\\.)[[:space:]]+([^;|&]*[[:space:]])?${prog//./\\.}" <<< "$1" || continue
+    echo "$prog"
+  done
+}
+
+HOOKS_CHECKED=0
+check_install_hooks() {
+  # Runs before the first section that installs or removes packages: that would start the hooks
+  (( HOOKS_CHECKED == 1 )) && return
+  HOOKS_CHECKED=1
+  local file n cmd progs prog
+  for file in /etc/apt/apt.conf /etc/apt/apt.conf.d/* /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d/*; do
+    [[ -f "$file" ]] && ! is_stock_file "$file" || continue
+    while IFS=$'\t' read -r n cmd <&4; do
+      [[ -n "$cmd" ]] || continue
+      # What Debian, Ubuntu and Docker put there themselves
+      [[ "$cmd" =~ ^(/usr/sbin/dpkg-preconfigure\ --apt|rm\ -f(\ /var/cache/apt/[a-z/]*\*\.(deb|bin))+)(\ \|\|\ true)?$ ]] && continue
+      progs="$(foreign_programs "$cmd" | xargs)"
+      if [[ -n "$progs" ]]; then
+        finding CRITICAL "Every installation or update of a package runs a program that belongs to no package ($progs): $cmd ($file)"
+      else
+        finding WARN "Every installation or update of a package runs this, check it: $cmd ($file)"
+      fi
+      if ask_yes_no "Switch this command off in $file (backed up first)?" destructive; then
+        if install_hooks off "$file" "$n"; then
+          finding FIXED "Switched off in $file: $cmd"
+        else
+          finding WARN "Could not change $file: edit it by hand."
+          continue
+        fi
+        for prog in $progs; do
+          ask_yes_no "Remove $prog too, and stop it if it runs (backed up first)?" destructive || continue
+          backup_file "$prog"
+          chattr -ia "$prog" 2>/dev/null
+          pkill -f -- "$prog" 2>/dev/null
+          rm -f -- "$prog" && finding FIXED "Removed $prog."
+        done
+      fi
+    done 4< <(install_hooks show "$file" | sort -t$'\t' -k1,1nr)   # from the end, so that the numbers stay right
+  done
+}
+
 sec_software() {
+  check_install_hooks
   banner "10. Prohibited Software (Auto DB + Section:games + Snap/Flatpak/Loose)"
 
   local found_hacking=() found_games=() found_p2p=() found_remote=() found_readme=() found_rc=() review=()
@@ -5305,6 +5457,8 @@ sec_backdoors() {
     fi
   done
 
+  check_install_hooks
+
   # 3b. Other places that run commands: unit overrides, login messages, device rules, APT hooks
   local hookf
   for hookf in /etc/systemd/system/*.d/*.conf /etc/systemd/system/*.wants/*.service /etc/update-motd.d/* /etc/udev/rules.d/*.rules /etc/apt/apt.conf.d/* /etc/NetworkManager/dispatcher.d/*; do
@@ -5446,11 +5600,23 @@ sec_backdoors() {
   done
 
   # 6. SSH authorized_keys & authorized_keys2
-  local ak
-  for ak in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2; do
+  local ak ak_names ak_name ak_known
+  for ak in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2 $(shared_key_files); do
     [[ -s "$ak" ]] || continue
-    finding WARN "SSH authorized_keys present: $ak ($(wc -l < "$ak") line(s))"
-    if ask_yes_no "Remove $ak (backed up first)?" destructive; then
+    # Whose keys? The comment at the end of a key often names the person or computer
+    ak_names="$(grep -vE '^[[:space:]]*(#|$)' "$ak" | sed -E 's/.*(ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*//; s/^$/(no name)/')"
+    [[ -n "$ak_names" ]] || continue
+    ak_known=1
+    while IFS= read -r ak_name; do
+      # "alice@office" can be the key that the README means. Just "alice" proves nothing: the README lists all users
+      [[ "$ak_name" == ?*@?* && -r "$README_FILE" ]] && grep -qF -- "$ak_name" "$README_FILE" || ak_known=0
+    done <<< "$ak_names"
+    if (( ak_known == 1 )); then
+      finding INFO "SSH key(s) in $ak are named in the README, so they stay: $(tr '\n' ';' <<< "$ak_names")"
+      continue
+    fi
+    finding WARN "SSH authorized_keys present: $ak ($(wc -l < "$ak") line(s)), names in the keys: $(tr '\n' ';' <<< "$ak_names")"
+    if ask_yes_no "Remove $ak (backed up first; n if the README or its owner needs a key in it)?" destructive; then
       backup_file "$ak"
       rm -f "$ak" && finding FIXED "Removed $ak."
     fi
@@ -5667,6 +5833,24 @@ periodic_state() {
   fi
 }
 
+upgrade_blacklist() { apt-config dump 2>/dev/null | sed -nE 's/^Unattended-Upgrade::Package-Blacklist(::)? "(.+)";$/\2/Ip' | tr '\n' ' '; }
+
+blocking_pins() {
+  # Entries of an APT preferences file that hide or freeze updates, as "N<TAB>text". Normal and not listed:
+  # snapd (Mint), the paid Ubuntu ESM archives, and low priorities for another release or for backports
+  awk -v RS= -v own="${OS_CODENAME:-none}|${UBUNTU_CODENAME:-none}" '
+    { pkg = pin = pri = ""; n = split($0, l, "\n")
+      for (i = 1; i <= n; i++) {
+        v = l[i]; sub(/^[A-Za-z-]+:[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v)
+        if (l[i] ~ /^Package:/) pkg = v; else if (l[i] ~ /^Pin:/) pin = v; else if (l[i] ~ /^Pin-Priority:/) pri = v
+      }
+      if (pkg == "" || pri == "" || pkg == "snapd" || pin ~ /UbuntuESM/) next
+      rel = ""
+      if (match(pin, /[ ,](a|n)=[^, ]+/)) { rel = substr(pin, RSTART, RLENGTH); sub(/.*=/, "", rel) }
+      if (rel != "" && (rel !~ ("^([*]|(old)?stable|" own ")") || rel ~ /backports|proposed/)) next
+      if (pri + 0 < 100 || (pin ~ /^version/ && pin !~ /^version[ \t]*[*]$/)) print NR "\t" "Package " pkg "; Pin " pin "; Pin-Priority " pri }' "$1"
+}
+
 sec_updates() {
   banner "13. APT Sources, Daily Updates & Upgrades"
 
@@ -5714,7 +5898,14 @@ sec_updates() {
       fi
     fi
   done
-  active_sources="$(grep -hE '^[[:space:]]*(deb[[:space:]]|URIs:|Suites:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)"
+  active_sources="$(grep -hE '^[[:space:]]*deb[[:space:]]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true)"
+  # In .sources files an entry counts only if it is switched on and offers packages, not only source code
+  for sf in /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$sf" ]] || continue
+    active_sources+=$'\n'"$(grep -v '^#' "$sf" | awk -v RS= '{l = tolower("\n" $0 "\n")} l !~ /\nenabled:[ \t]*(no|false|0|off|without|disable)[ \t]*\n/ && l ~ /\ntypes:[^\n]*deb([ \t]|\n)/' | grep -E '^(URIs:|Suites:)')"
+    pentest_hit="$(grep -v '^#' "$sf" | awk -v RS= '{l = tolower("\n" $0 "\n")} l ~ /\nenabled:[ \t]*(no|false|0|off|without|disable)[ \t]*\n/' | grep -E '^Suites:' | cut -d: -f2- | xargs)"
+    [[ -n "$pentest_hit" ]] && finding WARN "Package source(s) switched off with 'Enabled: no' in $sf: $pentest_hit"
+  done
 
   if [[ -f /etc/os-release ]]; then
     local os_id="" os_codename="" ubuntu_codename="" has_cdrom=0
@@ -5826,25 +6017,64 @@ sec_updates() {
   fi
 
   # 4. Daily automatic updates (20auto-upgrades, 10periodic, 50unattended-upgrades, Mint)
-  local per_state per_black pf timers_start=()
+  local per_state per_black pf tmp timers_start=()
   per_state="$(periodic_state)"
   if grep -qE ' (0|masked|disabled)$|no package source' <<< "$per_state"; then
     finding HIGH "Automatic updates are switched off: $(tr '\n' ';' <<< "$per_state")"
   elif [[ -n "$per_state" ]]; then
     finding WARN "Automatic updates are not set up: $(tr '\n' ';' <<< "$per_state")"
   fi
-  per_black="$(apt-config dump 2>/dev/null | sed -nE 's/^Unattended-Upgrade::Package-Blacklist:: "(.+)";$/\1/p' | tr '\n' ' ')"
-  [[ -n "$per_black" ]] && finding WARN "These packages are kept out of automatic upgrades (Unattended-Upgrade::Package-Blacklist): $per_black"
-  # A negative priority hides packages from every upgrade (Mint itself does that for snapd only)
-  for pf in /etc/apt/preferences /etc/apt/preferences.d/*; do
-    [[ -f "$pf" ]] && grep -qE '^Pin-Priority:[[:space:]]*-' "$pf" || continue
-    [[ "$(grep -hE '^Package:' "$pf" | sort -u)" =~ ^Package:[[:space:]]*snapd[[:space:]]*$ ]] && continue
-    not_owned "$pf" || continue
-    finding HIGH "APT is told never to install or update: $(sed -nE 's/^(Package|Pin|Pin-Priority):[[:space:]]*/\1 /p' "$pf" | tr '\n' ';') ($pf)"
-    if ask_yes_no "Remove $pf (backed up first)?" destructive; then
-      backup_file "$pf"
-      rm -f -- "$pf" && finding FIXED "Removed $pf."
+  per_black="$(upgrade_blacklist)"
+  if [[ -n "$per_black" ]]; then
+    finding HIGH "These packages are kept out of automatic upgrades (Unattended-Upgrade::Package-Blacklist): $per_black"
+    if ask_yes_no "Let automatic upgrades update these packages again (n if your README wants to keep a version)?"; then
+      for pf in /etc/apt/apt.conf /etc/apt/apt.conf.d/*; do
+        [[ -f "$pf" ]] && grep -qi 'Package-Blacklist' "$pf" || continue
+        backup_file "$pf"
+        tmp="$(mktemp)"
+        perl -0777 -pe '
+          s{^([ \t]*(?:Unattended-Upgrade::)?Package-Blacklist\s*\{)(.*?)(\}\s*;)}{
+            my ($a, $m, $z) = ($1, $2, $3);
+            $m = join "\n", map { m{^\s*(?://|\#)} ? $_ : s/"[^"]*"\s*;?//gr } split /\n/, $m, -1;
+            "$a$m$z" }gmsei;
+          s{^([ \t]*(?:Unattended-Upgrade::)?Package-Blacklist\s*(?:::)?\s*")}{// DISABLED-BY-CCP: $1}gmi;' "$pf" > "$tmp" && cat "$tmp" > "$pf" || EDIT_ERR=1
+        rm -f "$tmp"
+        apt-config dump >/dev/null 2>&1 || { restore_backup "$pf"; EDIT_ERR=1; }
+      done
+      per_black="$(upgrade_blacklist)"
+      if [[ -z "$per_black" ]]; then finding FIXED "No package is kept out of automatic upgrades any more."
+      else finding WARN "Still kept out of automatic upgrades, edit /etc/apt/apt.conf.d by hand: $per_black"; fi
     fi
+  fi
+  # A low priority hides packages from every upgrade, a version pin freezes them
+  local pin_no pin_text
+  for pf in /etc/apt/preferences /etc/apt/preferences.d/*; do
+    [[ -f "$pf" ]] && ! is_stock_file "$pf" || continue
+    while IFS=$'\t' read -r pin_no pin_text <&4; do
+      [[ -n "$pin_no" ]] || continue
+      finding HIGH "APT is told never to install or update: $pin_text ($pf)"
+      if ask_yes_no "$([[ "$(grep -c '^Package:' "$pf")" -le 1 ]] && echo "Remove $pf" || echo "Remove this entry from $pf") (backed up first)?" destructive; then
+        backup_file "$pf"
+        tmp="$(mktemp)"
+        awk -v RS= -v ORS='\n\n' -v no="$pin_no" 'NR != no' "$pf" > "$tmp" && cat "$tmp" > "$pf" || EDIT_ERR=1
+        rm -f "$tmp"
+        grep -q '^Package:' "$pf" || rm -f -- "$pf"
+        finding FIXED "Removed from $pf: $pin_text"
+      fi
+    done 4< <(blocking_pins "$pf" | sort -t$'\t' -k1,1nr)
+  done
+  # Units of the daily updates that were changed by a drop-in or a copy in /etc
+  local ud
+  for pf in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service unattended-upgrades.service; do
+    for ud in /etc/systemd/system/"$pf" {/etc,/run,/usr/local/lib,/usr/lib}/systemd/system/"$pf".d/*.conf; do
+      [[ -f "$ud" && ! -L "$ud" ]] && not_owned "$ud" || continue
+      finding HIGH "$ud changes how or when automatic updates run: $(grep -vE '^[[:space:]]*(#|;|$)' "$ud" | head -n 12 | tr '\n' ' ')"
+      if ask_yes_no "Remove $ud (backed up first; n if your README asks for it)?" destructive; then
+        backup_file "$ud"
+        rm -f -- "$ud" && finding FIXED "Removed $ud."
+        [[ $HAS_SYSTEMD -eq 1 ]] && systemctl daemon-reload >/dev/null 2>&1
+      fi
+    done
   done
   if [[ -z "$per_state" ]]; then
     finding INFO "Daily automatic updates are already on."
@@ -6338,8 +6568,66 @@ EOF
 # -----------------------------------------------------------------------------
 # SECTION 17: Firefox prefs.js/user.js & Locked Security Policies
 # -----------------------------------------------------------------------------
+policy_updates() {
+  # policy_updates show|fix FILE: settings of a Firefox or Thunderbird policy file that switch updates off
+  python3 - "$1" "$2" <<'PYPOL'
+import json, sys
+mode, path = sys.argv[1:3]
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    pol = data["policies"]
+except Exception as e:
+    sys.exit(f"cannot read it: {e}")
+found = []
+for key, bad in (("DisableAppUpdate", True), ("AppAutoUpdate", False), ("ManualAppUpdateOnly", True),
+                 ("BackgroundAppUpdate", False), ("ExtensionUpdate", False)):
+    if key in pol and pol[key] is bad:
+        found.append(key)
+        del pol[key]
+if "AppUpdateURL" in pol:
+    found.append("AppUpdateURL=" + str(pol.pop("AppUpdateURL")))
+prefs = pol.get("Preferences")
+if isinstance(prefs, dict):
+    for key in ("app.update.auto", "app.update.enabled", "extensions.update.enabled", "extensions.update.autoUpdateDefault"):
+        v = prefs.get(key)
+        if (v.get("Value") if isinstance(v, dict) else v) is False:
+            found.append(key)
+            del prefs[key]
+ext = pol.get("ExtensionSettings")
+if isinstance(ext, dict):
+    for name, v in ext.items():
+        if isinstance(v, dict) and v.get("updates_disabled") is True:
+            found.append(f"updates_disabled for {name}")
+            del v["updates_disabled"]
+if mode == "fix":
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+else:
+    print(", ".join(found))
+PYPOL
+}
+
 sec_browser() {
   banner "17. Firefox, Chromium & Chrome Security Policies"
+
+  # 0. Policies that switch updates off. Files as their package delivered them are fine: there APT does the updates
+  local upf ubad
+  for upf in /etc/{firefox,firefox-esr,thunderbird}/policies/policies.json {/usr/lib,/usr/share,/opt}/{firefox,firefox-esr,thunderbird}/distribution/policies.json; do
+    [[ -f "$upf" ]] && ! is_stock_file "$upf" || continue
+    if ! ubad="$(policy_updates show "$upf" 2>&1)"; then
+      finding WARN "Policy file $upf: ${ubad##*$'\n'}"
+      continue
+    fi
+    [[ -n "$ubad" ]] || continue
+    finding HIGH "Updates are switched off in $upf: $ubad"
+    if ask_yes_no "Allow the updates again in $upf?"; then
+      backup_file "$upf"
+      policy_updates fix "$upf" >/dev/null 2>&1 || EDIT_ERR=1
+      finding FIXED "Updates are allowed again in $upf (restart the program to apply)."
+    fi
+  done
 
   local has_ff=0
   if command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1 || [[ -d /etc/firefox || -d /etc/firefox-esr ]]; then
@@ -6350,7 +6638,7 @@ sec_browser() {
     finding INFO "Firefox is not installed."
   else
     # 1. Scan & fix all 7 scored Firefox prefs in user profiles (deb & snap) + system pref files
-    local scored_prefs='(dom\.disable_open_during_load|xpinstall\.whitelist\.required|xpinstall\.signatures\.required|extensions\.blocklist\.enabled|browser\.safebrowsing\.malware\.enabled|browser\.safebrowsing\.phishing\.enabled|browser\.safebrowsing\.downloads\.enabled)'
+    local scored_prefs='(extensions\.update\.(enabled|autoUpdateDefault)|app\.update\.auto|dom\.disable_open_during_load|xpinstall\.whitelist\.required|xpinstall\.signatures\.required|extensions\.blocklist\.enabled|browser\.safebrowsing\.malware\.enabled|browser\.safebrowsing\.phishing\.enabled|browser\.safebrowsing\.downloads\.enabled)'
     local pf powner bad_pref
     for pf in /root/.mozilla/firefox/*/prefs.js /root/.mozilla/firefox/*/user.js \
               /home/*/.mozilla/firefox/*/prefs.js /home/*/.mozilla/firefox/*/user.js \

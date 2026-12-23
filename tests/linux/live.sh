@@ -88,13 +88,18 @@ web)     # Apache must survive a restart, Nginx must keep its sites
   only apache2; conf "ssh apache2 nginx"
   sed -i 's|DocumentRoot.*|&\n<Directory /var/www/html>\nOptions Indexes\nIndexOptions FancyIndexing\n</Directory>|' /etc/apache2/sites-available/000-default.conf
   systemctl restart apache2; check "(plant) Apache runs" web 127.0.0.1/ 200
-  printf 'server {\n listen 8081;\n location /api { return 200 "ok"; }\n location /img/ {\n  alias /var/www/img/;\n }\n}\n' > /etc/nginx/conf.d/app.conf
+  printf 'server {\n listen 8081;\n location /api { return 200 "ok"; }\n location /img/ {\n  alias /var/www/img/;\n }\n location /doc {\n  alias /var/www/doc/;\n }\n}\n' > /etc/nginx/conf.d/app.conf
+  mkdir -p /var/www/doc; echo page > /var/www/doc/index.html; echo secret > /var/www/secret.txt
   sed -i 's/listen 80 /listen 8080 /' /etc/nginx/sites-available/default; systemctl restart nginx
   check "(plant) the API answers" web 127.0.0.1:8081/api 200
+  paths() { local u; for u in /doc /doc?a=1 /doc/ /doc/index.html /doc/none; do curl -s -o /dev/null --path-as-is -w "$u %{http_code} %{redirect_url}\n" "127.0.0.1:8081$u"; done; }
+  paths > /tmp/before; check "(plant) files outside the folder can be read" web 127.0.0.1:8081/doc../secret.txt 200
   run 'Harden (Apache2|Nginx)' --apply --only apps
   systemctl restart apache2 nginx
   check "Apache starts again" web 127.0.0.1/ 200
   check "the API still answers" web 127.0.0.1:8081/api 200
+  check "the hole is closed" web 127.0.0.1:8081/doc../secret.txt 404
+  paths > /tmp/after; check "...and every other address answers as before, also without the last slash" diff /tmp/before /tmp/after
   undo; systemctl restart apache2 nginx; check "both run after --undo" active apache2; check "...the API too" web 127.0.0.1:8081/api 200
   ;;
 database)

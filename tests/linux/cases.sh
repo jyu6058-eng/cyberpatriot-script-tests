@@ -237,6 +237,38 @@ updates)
   check "a pin that blocks updates is removed" no test -e /etc/apt/preferences.d/zz
   check "Mint's own snapd pin is kept" test -e /etc/apt/preferences.d/nosnap.pref
   check "packages kept out of automatic upgrades are reported" out 'Package-Blacklist\): openssh-server'
+  # Hidden places that stop updates
+  bl() { apt-config dump | grep -ci 'package-blacklist.*"."*;' ; }
+  mkdir -p /etc/apt/preferences.d /usr/lib/systemd/system/apt-daily-upgrade.service.d /etc/systemd/system/apt-daily.timer.d
+  sed -i 's|^Unattended-Upgrade::Package-Blacklist {|&\n    "nginx"; // "x"\n    "samba";|' /etc/apt/apt.conf.d/50unattended-upgrades
+  printf 'unattended-upgrade::package-blacklist:: "vim";\n' > /etc/apt/apt.conf.d/53bl
+  code="$(. /etc/os-release; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
+  printf 'Package: *\nPin: release a=%s-backports\nPin-Priority: 50\n\n# note\nPackage: *\nPin: release a=%s-security\nPin-Priority: -10\n\nPackage: *\nPin: release a=unstable\nPin-Priority: 1\n' "$code" "$code" > /etc/apt/preferences.d/mix.pref
+  printf 'Package: openssl\nPin: version 1.0.*\nPin-Priority: 1001\n' > /etc/apt/preferences.d/ssl
+  printf '[Unit]\nConditionPathExists=/run/on-ac\n' > /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf
+  printf '[Timer]\nOnCalendar=\nOnCalendar=2040-01-01\n' > /etc/systemd/system/apt-daily.timer.d/o.conf
+  cp /etc/apt/apt.conf.d/50unattended-upgrades /tmp/50u; run NOPE --audit --only updates
+  for w in 'nginx' 'samba' 'vim' 'openssh-server'; do check "audit names the excluded package $w" out "Package-Blacklist\\): .*$w"; done
+  check "audit finds the pin against security updates" out "HIGH.*a=$code-security; Pin-Priority -10"
+  check "...and the frozen version" out 'HIGH.*Package openssl; Pin version 1.0'
+  check "...but not pins for backports or another release" no out 'HIGH.*(backports|unstable)'
+  check "audit finds changed units of the daily updates" out 'HIGH.*apt-daily-upgrade.service.d/10-power.conf.*on-ac'
+  run 'update these packages|Remove /etc/apt/pref|Remove this entry|Remove /(usr/lib|etc)/systemd' --apply --only updates
+  check "no package is excluded any more" test "$(bl)" = 0
+  check "...and APT can read its settings" apt-config dump
+  check "...comments and examples are still there" grep -qE '^//  "libc6\$";|^[[:space:]]*// *"libc6' /etc/apt/apt.conf.d/50unattended-upgrades
+  check "only the bad entry is removed" test "$(grep -c '^Package:' /etc/apt/preferences.d/mix.pref) $(grep -c security /etc/apt/preferences.d/mix.pref)" = "2 0"
+  check "the version pin is gone" no test -e /etc/apt/preferences.d/ssl
+  check "the changed units are gone" no ls /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf /etc/systemd/system/apt-daily.timer.d/o.conf
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo brings all of it back" sh -c 'cmp /tmp/50u /etc/apt/apt.conf.d/50unattended-upgrades && grep -q security /etc/apt/preferences.d/mix.pref && ls /etc/apt/preferences.d/ssl /etc/systemd/system/apt-daily.timer.d/o.conf /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf'
+  rm -rf /etc/apt/preferences.d/mix.pref /etc/apt/preferences.d/ssl /etc/apt/apt.conf.d/53bl /etc/systemd/system/apt-daily.timer.d /usr/lib/systemd/system/apt-daily-upgrade.service.d
+  mkdir /tmp/src; mv /etc/apt/sources.list /etc/apt/sources.list.d/* /tmp/src/ 2>/dev/null
+  { printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: %s %s-updates\nComponents: main\n\nEnabled: no\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu\nSuites: %s-security\nComponents: main\n' "$code" "$code" "$code"; } > /etc/apt/sources.list.d/all.sources
+  run NOPE --audit --only updates; check "a security source with 'Enabled: no' counts as missing" out "HIGH.*(Missing|missing).*$code-security"
+  check "...and the disabled entry is named" out "WARN.*Enabled: no.*$code-security"
+  sed -i '/^Enabled/d' /etc/apt/sources.list.d/all.sources; run NOPE --audit --only updates; check "...switched on it is fine" no out "issing.*$code-security"
+  rm /etc/apt/sources.list.d/all.sources; mv /tmp/src/* /etc/apt/sources.list.d/ 2>/dev/null; mv /etc/apt/sources.list.d/sources.list /etc/apt/ 2>/dev/null
   sed -i -E '/^[[:space:]]*("origin=|"\$\{distro_id)/d' /etc/apt/apt.conf.d/50unattended-upgrades; run NOPE --audit --only updates
   check "automatic upgrades without a package source are reported" out 'HIGH.*no package source'
   run 'daily automatic' --apply --only updates; check "...and get the security updates back" out 'FIXED.*daily'
@@ -374,6 +406,13 @@ firewall)
   bash "$S" --undo "$(last_run)" --no-color </dev/null > /tmp/undo
   check "--undo turns UFW off again" grep -q 'Status: inactive' < <(ufw status)
   check "--undo removes the rules" no grep -q '22/tcp' < <(ufw show added)
+  run NOPE --audit --only firewall; check "the files of a new UFW have no hidden rules" no out 'Extra rules in /etc/ufw'
+  sed -i 's/^# ok icmp codes for INPUT/# helpers\n-A ufw-before-input -p tcp -j ACCEPT\n\n&/' /etc/ufw/before.rules; cp /etc/ufw/before.rules /tmp/br
+  run 'Enforce UFW|Comment out these rules' --apply --only firewall
+  check "a hidden rule in before.rules is reported" out 'HIGH.*Extra rules in /etc/ufw/before.rules.*-A ufw-before-input -p tcp -j ACCEPT'
+  check "...and does not apply any more" no grep -qx -- '-A ufw-before-input -p tcp -j ACCEPT' < <(iptables -S)
+  check "...while UFW is on" grep -q 'Status: active' < <(ufw status)
+  bash "$S" --undo "$(last_run)" --no-color </dev/null > /tmp/undo; check "--undo restores before.rules" cmp /tmp/br /etc/ufw/before.rules
   ;;
 accounts)
   for u in carol MAY may peter dave; do useradd -m -s /bin/bash "$u"; done
@@ -434,6 +473,7 @@ configs)
   run 'Harden Nginx|Comment out these|protected-mode' --apply --only apps
   check "an unrelated nginx location is left alone" grep -q 'location /api {' /etc/nginx/conf.d/app.conf
   check "the alias traversal is closed" grep -q 'location /doc/ {' /etc/nginx/conf.d/app.conf
+  check "...and /doc still leads to /doc/" grep -q 'location = /doc { return 301 /doc/$is_args$args; }' /etc/nginx/conf.d/app.conf
   check "nginx does not run as root" grep -q '^user www-data;' /etc/nginx/nginx.conf
   check "only the server section of MySQL is changed" test "$(grep -v '^#' /etc/mysql/conf.d/z.cnf | tr '\n' ';')" = '[client];user = root;[mysqld];port=3306;'
   check "bad Samba lines are off" no grep -qE '^[[:space:]]*(null pass|guest account = root|force user)' /etc/samba/smb.conf
@@ -451,6 +491,52 @@ configs)
   run "from 'docker'" --apply --only apps; check "bob is out of the docker group" no grep -qw docker < <(id -nG bob)
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "...and --undo knows it" grep -qw docker < <(id -nG bob)
   ( umask 000; run NOPE --audit --only apps ); check "a loose umask does not open the script's own files" find /root/cp-super -perm -0002 ! -type l -exec false {} +
+  ;;
+hidden)   # hooks of the package tools, update policies, SSH keys
+  conf ssh; H=/etc/apt/apt.conf.d
+  run NOPE --audit --only software,backdoors,browser; check "a clean system has no suspicious package hook" no out 'installation or update of a package runs'
+  check "...and no policy against updates" no out 'Updates are switched off in'
+  printf '#!/bin/sh\ntouch /tmp/ran\n' > /usr/share/debconf/frontend-cache; chmod 755 /usr/share/debconf/frontend-cache
+  printf '#!/bin/sh\ntouch /tmp/ran2\n' > /usr/local/lib/x.sh
+  printf 'DPkg::Post-Invoke {"if [ -x /usr/share/debconf/frontend-cache ]; then /usr/share/debconf/frontend-cache || true; fi";};\n' >> $H/70debconf
+  printf '// DPkg::Pre-Invoke {"old";};\nAcquire::http::Pipeline-Depth "0"; DPkg {\n  Pre-Invoke {\n    "sh /usr/local/lib/x.sh"; # http://a/b\n    "true";\n  };\n};\nAPT::Keep "1";\n' > $H/98two
+  printf 'APT::Update::Post-Invoke:: "chmod u+s /bin/dash";\n' > $H/97inline; printf 'post-invoke=/usr/local/lib/x.sh\n' > /etc/dpkg/dpkg.cfg.d/zz
+  mkdir /tmp/h; cp $H/* /tmp/h/; (exec -a /usr/share/debconf/frontend-cache sleep 500) & sleep 0.3
+  run NOPE --audit --only software
+  check "a hook with a foreign program is critical" out 'CRITICAL.*belongs to no package \(/usr/share/debconf/frontend-cache\).*70debconf'
+  check "...also over several lines" out 'CRITICAL.*\(/usr/local/lib/x.sh\): sh /usr/local/lib/x.sh ; true .*98two'
+  check "...also for dpkg" out 'CRITICAL.*x.sh.*dpkg.cfg.d/zz'
+  check "a hook with normal programs is shown" out 'WARN.*chmod u\+s /bin/dash.*97inline'
+  check "a hook in a comment is not" no out 'package runs.*old'
+  check "the normal debconf hook is not reported" no out 'package runs.*dpkg-preconfigure'
+  run 'Switch this command off|Remove /usr' --apply --only software
+  check "no hook is left" test "$(apt-config dump | grep -cE 'frontend-cache|x\.sh|u\+s')" = 0
+  check "...but the normal one and other settings are" test "$(apt-config dump | grep -cE 'dpkg-preconfigure|^APT::Keep "1"|Pipeline-Depth "0"')" = 3
+  check "...dpkg works" dpkg --audit
+  check "the programs are removed" no ls /usr/share/debconf/frontend-cache /usr/local/lib/x.sh
+  check "...and stopped" no pgrep -f debconf/frontend-cache
+  rm -f /tmp/ran*; dpkg --configure -a; check "nothing runs any more" no ls /tmp/ran /tmp/ran2
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo restores the files" sh -c "diff -r /tmp/h $H && ls /usr/share/debconf/frontend-cache /usr/local/lib/x.sh"
+  P=/etc/firefox/policies/policies.json; mkdir -p "${P%/*}"
+  printf '{"policies": {"DisableAppUpdate": true, "ExtensionUpdate": false, "Homepage": {"URL": "http://büro/"}, "Preferences": {"app.update.auto": {"Value": false, "Status": "locked"}, "browser.x": false}}}' > $P; cp $P /tmp/pol
+  run 'Allow the updates again' --apply --only browser
+  check "a policy against updates is reported" out 'HIGH.*Updates are switched off in /etc/firefox/policies/policies.json: DisableAppUpdate, ExtensionUpdate, app.update.auto'
+  check "...and gone, the rest stays" python3 -c 'import json; p = json.load(open("/etc/firefox/policies/policies.json"))["policies"]; assert p == {"Homepage": {"URL": "http://büro/"}, "Preferences": {"browser.x": False}}, p'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores the policy" cmp /tmp/pol $P
+  echo '{ broken' > $P; run 'Allow the updates again' --apply --only browser; check "a broken policy file is left alone" test "$(cat $P)" = '{ broken'
+  # SSH keys: whose are they?
+  mkdir -p /run/sshd   # no SSH server runs here
+  K() { ssh-keygen -q -t ed25519 -N "" -C "$1" -f /tmp/k; cat /tmp/k.pub; rm /tmp/k /tmp/k.pub; }
+  mkdir -p /home/alice/.ssh /home/bob/.ssh /etc/ssh/keys; K alice@office > /home/alice/.ssh/authorized_keys; K bob > /home/bob/.ssh/authorized_keys2; K gw > /etc/ssh/keys/bob
+  echo 'AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/keys/%u' >> /etc/ssh/sshd_config
+  printf '<h3>Critical Services</h3><ul><li>SSH</li></ul><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\n</pre><p>alice signs in with the key alice@office.</p>' > /tmp/r.html
+  python3 "$HERE/drive.py" 'Remove /(home|etc)/.*(ssh|keys)' -- bash "$S" --no-color --apply --only ssh,backdoors --readme /tmp/r.html > /tmp/out 2>&1
+  check "a key that the README names stays" test -s /home/alice/.ssh/authorized_keys
+  check "a key with only a user name is asked about" out 'WARN.*bob/.ssh/authorized_keys2.*names in the keys: bob'
+  check "...and removed" no test -e /home/bob/.ssh/authorized_keys2
+  check "key files outside the home folders are found" out 'HIGH.*outside the home folders.*/etc/ssh/keys/bob'
+  check "...and removed" no test -e /etc/ssh/keys/bob
   ;;
 readme)
   # What the README names as critical services: a missed one would be stopped
