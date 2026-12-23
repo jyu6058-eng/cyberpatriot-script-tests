@@ -50,7 +50,17 @@ $p = Update 'update-policy' @{ SkipApps = $true }
 Rec 'Preview reports the policy that blocks Windows Update' (Has $p '\[!\] the policy DoNotConnectToWindowsUpdateInternetLocations blocks')
 foreach ($v in 'DoNotConnectToWindowsUpdateInternetLocations', 'DisableWindowsUpdateAccess') { Remove-ItemProperty $wu $v -ErrorAction SilentlyContinue }      # as Harden.ps1 does
 $p = Update 'update-preview2' @{ SkipApps = $true }
-Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or (Has $p '\[!\] .*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
+# Long update names wrap onto a second line in this output, so look at all lines together
+Rec 'Windows Update answers although a policy points to another server' ((Has $p '10\.9\.9\.9') -and ((Has $p 'Windows is up to date') -or ("$($p -join ' ')" -match '\[!\] [^\[]*\(up to \d+ MB\)')) -and -not (Has $p 'did not answer')) ("$(@($p -match '\(up to \d+ MB\)').Count) updates listed")
+
+# Really install, but only when nothing except Defender's own small updates is offered: they need no restart
+$offered = @([regex]::Matches(($p -join ' '), '\[!\] ([^\[]*?)\(up to \d+ MB\)') | ForEach-Object { $_.Groups[1].Value })
+if ($offered.Count -and -not @($offered | Where-Object { $_ -notmatch 'KB2267602|KB4052623' }).Count) {
+    $w = Update 'update-windows' @{ Apply = $true; SkipApps = $true }
+    Rec 'Windows updates are really installed' ((Has $w 'done: .*KB2267602') -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
+    $w2 = Update 'update-windows2' @{ SkipApps = $true }
+    Rec 'They are not offered a second time' (Has $w2 'Windows is up to date')
+} else { Write-Host "INFO  installing not tested here: $($offered.Count) updates offered" }
 
 $n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
 Rec 'The question names the new version' (Has $n 'Update Firefox to \d+\.\d+[\d.]*(esr)?\? \[y/N\]')
