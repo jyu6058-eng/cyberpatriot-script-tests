@@ -589,6 +589,36 @@ foreach ($b in $accTools) {
 
 # ------------------------------------------------------------------ 5. firewall
 Step 'Windows Firewall (turn on; no ports are blocked)'
+# Planted trick (The New York Times): every setting of the firewall service overwritten with nonsense, so Windows says
+# "the specified service does not exist". Put all of them back as a clean Server 2022 has them, then reboot.
+function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
+$mpsStock = [ordered]@{
+    'ImagePath' = @('ExpandString', '%SystemRoot%\system32\svchost.exe -k LocalServiceNoNetworkFirewall -p'); 'Type' = @('DWord', 32); 'Start' = @('DWord', 2); 'ErrorControl' = @('DWord', 1)
+    'ObjectName' = @('String', 'NT Authority\LocalService'); 'ServiceSidType' = @('DWord', 3); 'SvcHostSplitDisable' = @('DWord', 1); 'Group' = @('String', 'NetworkProvider')
+    'SvcMemHardLimitInMB' = @('DWord', 27); 'SvcMemMidLimitInMB' = @('DWord', 20); 'SvcMemSoftLimitInMB' = @('DWord', 12)
+    'DependOnService' = @('MultiString', [string[]]('mpsdrv', 'bfe', 'nsi'))
+    'RequiredPrivileges' = @('MultiString', [string[]]('SeAssignPrimaryTokenPrivilege', 'SeAuditPrivilege', 'SeChangeNotifyPrivilege', 'SeCreateGlobalPrivilege', 'SeImpersonatePrivilege', 'SeIncreaseQuotaPrivilege'))
+    'FailureActions' = @('Binary', [byte[]](0x80,0x51,1,0,0,0,0,0,0,0,0,0,3,0,0,0,0x14,0,0,0,2,0,0,0,0x60,0xEA,0,0,2,0,0,0,0x60,0xEA,0,0,2,0,0,0,0x60,0xEA,0,0))
+    'DisplayName' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23090'); 'Description' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23091')
+}
+$mpsRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
+if ([int]$osInfo.BuildNumber -eq 20348 -and (Test-Path -LiteralPath $mpsRoot)) {
+    $bad = @()
+    if ("$(Get-Raw $mpsRoot 'ImagePath')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\svchost\.exe -k LocalServiceNoNetworkFirewall( -p)?\s*$') { $bad += 'ImagePath' }
+    if ((Get-Raw $mpsRoot 'Type') -ne 32) { $bad += 'Type' }
+    if ((Get-Raw $mpsRoot 'ErrorControl') -ne 1) { $bad += 'ErrorControl' }
+    if (@(Get-Raw $mpsRoot 'RequiredPrivileges') -notcontains 'SeImpersonatePrivilege') { $bad += 'RequiredPrivileges' }
+    if ("$(Get-Raw "$mpsRoot\Parameters" 'ServiceDll')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\mpssvc\.dll$') { $bad += 'ServiceDll' }
+    if ($bad.Count) {
+        Run "firewall service MpsSvc was damaged ($($bad -join ', ')): all its settings put back as in a clean Server 2022 - REBOOT, then run Harden.ps1 again" {
+            if (-not (Test-Path "$backup\mpssvc-before.reg")) { reg.exe export 'HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc' "$backup\mpssvc-before.reg" /y 2>&1 | Out-Null }
+            foreach ($v in $mpsStock.Keys) { New-ItemProperty -LiteralPath $mpsRoot -Name $v -PropertyType $mpsStock[$v][0] -Value $mpsStock[$v][1] -Force -ErrorAction Stop | Out-Null }
+            if (-not (Test-Path "$mpsRoot\Parameters")) { New-Item "$mpsRoot\Parameters" -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -LiteralPath "$mpsRoot\Parameters" -Name ServiceDll -PropertyType ExpandString -Value '%SystemRoot%\system32\mpssvc.dll' -Force -ErrorAction Stop | Out-Null
+            if ((Get-Raw $mpsRoot 'Type') -ne 32 -or "$(Get-Raw $mpsRoot 'ImagePath')" -notmatch 'LocalServiceNoNetworkFirewall') { throw 'the values did not change' }
+        }
+    }
+}
 # Planted trick (Beyond Journey's End): MpsSvc made to depend on a service that never starts (Sense), so the
 # firewall cannot start. Windows' own dependencies are mpsdrv, bfe and (Server 2022) nsi. sc.exe config is
 # denied for this protected service even to admins, so fix the registry value; the change applies after a reboot.

@@ -165,9 +165,16 @@ function Probe([string]$tag) {
         Import-Module WebAdministration -ErrorAction SilentlyContinue
         Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue | ForEach-Object { "site $($_.Name) [$($_.State)] pool=$($_.applicationPool) path=$($_.physicalPath)" }
         Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { "pool $($_.Name) [$($_.State)]" }
+        # A fresh worker process, as after a restart: does the site still answer?
+        if (Get-Command Restart-WebAppPool -ErrorAction SilentlyContinue) {
+            Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { try { Restart-WebAppPool $_.Name -ErrorAction Stop } catch { "recycle $($_.Exception.Message)" } }; Start-Sleep 4
+            try { $x = Invoke-WebRequest -Uri 'http://localhost:80/' -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop; "Invoke-WebRequest after recycling -> $($x.StatusCode)" } catch { "Invoke-WebRequest after recycling -> $($_.Exception.Message)" }
+            Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | ForEach-Object { "pool $($_.Name) [$($_.State)] after recycling, identity $($_.processModel.identityType) $($_.processModel.userName)" }
+        }
+        Get-Process w3wp -ErrorAction SilentlyContinue | ForEach-Object { "w3wp pid $($_.Id) started $($_.StartTime)" }
         Get-ChildItem C:\inetpub\wwwroot -Force -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object { "wwwroot $($_.Name) $($_.Length) $($_.LastWriteTime)" }
     }
-    if (Wait-Job $j -Timeout 120) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
+    if (Wait-Job $j -Timeout 180) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
     Remove-Job $j -Force -ErrorAction SilentlyContinue
     foreach ($g in 'C:\inetpub\logs\LogFiles\W3SVC*\*.log', "$env:windir\System32\LogFiles\HTTPERR\*.log") {
         $f = Get-ChildItem $g -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -177,7 +184,9 @@ function Probe([string]$tag) {
         $L.Add("-- service $n"); foreach ($c in "queryex $n", "qc $n", "sdshow $n", "start $n") { $L.Add("sc $c"); & sc.exe ($c -split ' ') 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") } }
         & reg.exe query "HKLM\SYSTEM\CurrentControlSet\Services\$n" /s 2>&1 | Where-Object { "$_".Trim() } | ForEach-Object { $L.Add("   $_") }
     }
-    $L.Add('-- winevt'); & icacls.exe "$env:windir\System32\winevt\Logs" 2>&1 | ForEach-Object { $L.Add("   $_") }
+    $L.Add('-- event log permissions')
+    foreach ($q in 'winevt', 'winevt\Logs', 'winevt\Logs\System.evtx', 'winevt\Logs\Application.evtx', 'winevt\Logs\Security.evtx', 'LogFiles', 'LogFiles\WMI', 'LogFiles\WMI\RtBackup', 'wevtsvc.dll') { & icacls.exe "$env:windir\System32\$q" 2>&1 | Where-Object { "$_".Trim() -and "$_" -notmatch 'Successfully processed' } | ForEach-Object { $L.Add("   $_") } }
+    foreach ($q in 'Services\EventLog', 'Services\EventLog\System', 'Services\EventLog\Parameters', 'Control\WMI\Autologger\EventLog-System', 'Control\WMI\Autologger\EventLog-Application') { $L.Add("   $q $((Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Sddl)  Start=$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\$q" -ErrorAction SilentlyContinue).Start)") }
     $L | Set-Content "$out\probe-$tag.txt" -Encoding UTF8
     $L | Where-Object { $_ -match '^http|^Invoke' } | ForEach-Object { Log "  [$tag] $_" }
 }

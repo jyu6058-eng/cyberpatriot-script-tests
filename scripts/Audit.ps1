@@ -767,6 +767,7 @@ if ($lgpScripts) { foreach ($f in $lgpScripts) { Flag "$($f.FullName)"; if ($f.E
 # ---------------------------------------------------------------- DEFENSIVE COUNTERMEASURES
 Section 'DEFENSIVE COUNTERMEASURES (firewall, Defender, SMB, RDP)'
 $mps = Get-Service MpsSvc
+if (-not $mps) { Flag "The firewall service (MpsSvc) cannot be found: its settings under HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc are missing or damaged, so there is no firewall. Harden.ps1 puts them back (then reboot)" }
 if ($mps -and $mps.Status -ne 'Running') { Flag "The firewall service (MpsSvc) is $($mps.Status) / $($mps.StartType) - the firewall is not filtering anything, whatever the profiles say" }
 # Each of these shares a svchost process with services of the same account; a changed account means error 1079 (King Arthur's Castle).
 foreach ($pair in @(@('MpsSvc', 'LocalService'), @('BFE', 'LocalService'), @('EventLog', 'LocalService'), @('WinDefend', 'LocalSystem'), @('Dnscache', 'NetworkService'), @('wuauserv', 'LocalSystem'))) {

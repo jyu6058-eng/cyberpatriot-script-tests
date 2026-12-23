@@ -211,6 +211,10 @@ Rec 'Users.ps1' 'Dry run changed nothing' ($diffU.Count -eq 0) (($diffU | Select
 # ---------------------------------------------------------------- 3. Harden.ps1 real state
 Rec 'Audit detects' 'Shows what the web site answers' (Has $after "\[ok\] Site 'Default Web Site' answers http://localhost:80/: 200")
 Rec 'Harden.ps1' 'Web site checked before and after, and still works' ((Has (Read-Report out\harden-1.txt) 'web site Default Web Site http://localhost:80/: 200 before, 200 now') -and -not (Has (Read-Report out\harden-1.txt) 'WARNING: the web site'))
+# only the service's own values: Windows itself changes the subkeys while the firewall runs
+function Top-Key([string]$f) { $on = $false; foreach ($l in Get-Content $f) { if ($l -like '`[*') { if ($on) { break }; $on = $true }; if ($on) { $l } } }
+$ms = @(Top-Key out\mpssvc-stock.reg); $ma = @(Top-Key out\mpssvc-after.reg); $md = @(Compare-Object $ms $ma)
+Rec 'Harden.ps1' 'Damaged firewall service rebuilt exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'MpsSvc was damaged \(ImagePath, Type') -and $ms.Count -gt 20 -and $md.Count -eq 0) (($md | Select-Object -First 4 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 Rec 'Harden.ps1' '-MinPasswordLength 10 is used' (Has (Read-Report out\harden-dryrun.txt) 'length 10, history')
 if (Planted 'user-blankpw') { Rec 'Harden.ps1' 'User with a blank password: password now expires' ([bool](Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) }
 $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-post-dry.txt)

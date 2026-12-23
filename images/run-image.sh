@@ -234,16 +234,7 @@ for j in "${order[@]}"; do
     QARGS+=(-drive "file=$W/disk$j.qcow2,if=none,id=d$j,format=qcow2,cache=unsafe" -device "ide-hd,drive=d$j,bus=ide.$bus")
     bus=$((bus+1))
 done
-# Second configuration, used once when Windows never starts: NVMe disks like the VMware original, and no serial port
-ALTARGS=()
-for a in "${QARGS[@]}"; do
-    case "$a" in
-        ide-hd,drive=d*) d=${a#ide-hd,drive=}; d=${d%%,*}; a="nvme,drive=$d,serial=cp$d" ;;
-        file:*/serial.log) a=none ;;
-    esac
-    ALTARGS+=("$a")
-done
-alt=0; switch=0
+MAXRESETS=8; nudged=0; onecpu=0; switch=0   # Windows sometimes hangs very early on these nested VMs; one CPU avoids the race
 log "host CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"
 log "booting (nic=$NIC mem=${MEMQ}M firmware=${FW:-bios}); limit ${VM_MINUTES} min"
@@ -280,13 +271,16 @@ while :; do
         if [ -s "$shot" ]; then
             h=$(md5sum < "$shot" | cut -c1-32); sz=$(stat -c %s "$shot")
             if [ "$h" != "$last_shot_hash" ] || (( sz < 8000 )); then
-                last_shot_hash=$h; same_since=$el
-            elif (( alt == 0 && el - same_since >= 420 )) && ! grep -q '=== boot at' "$OUT/serial.log" 2>/dev/null; then
-                log "Windows did not start: same screen for $(( (el - same_since) / 60 )) min and no sign of the guest. Trying once more with NVMe disks and no serial port"
-                alt=1; switch=1; mon quit; break
-            elif (( el - same_since >= 900 && resets < 2 )); then
-                log "screen unchanged for $(( (el - same_since) / 60 )) min and not blank: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"
-                mon system_reset; resets=$((resets+1)); same_since=$el; last_shot_hash=""
+                last_shot_hash=$h; same_since=$el; nudged=0
+            else
+                # A mostly empty screen (under 40 KB) that never changes: Windows hung while starting, or the recovery menu waits for Enter
+                idle=$(( el - same_since )); small=0; lim=900; (( sz < 40000 )) && { small=1; lim=480; }
+                if (( small && idle >= 240 && nudged == 0 )); then nudged=1; mon 'sendkey ret'; log "same screen for 4 min: pressed Enter (the recovery menu waits for it)"
+                elif (( idle >= lim && resets < MAXRESETS )); then
+                    resets=$((resets+1)); nudged=0; same_since=$el; last_shot_hash=""
+                    if (( small && resets >= 2 && onecpu == 0 )); then log "same screen for $((idle / 60)) min again: restarting the VM with one CPU"; onecpu=1; switch=1; mon quit; break; fi
+                    log "same screen for $((idle / 60)) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"; mon system_reset
+                fi
             fi
         fi
     fi
@@ -294,7 +288,7 @@ while :; do
     if (( n % 2 == 0 && done_at == 0 )); then
         wr=$(disk_writes)
         if [ "$wr" != "$last_wr" ]; then last_wr=$wr; wr_since=$el
-        elif (( el - wr_since >= 1200 && resets < 2 )); then
+        elif (( el - wr_since >= 1200 && resets < MAXRESETS )); then
             log "no disk writes for $(( (el - wr_since) / 60 )) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"
             mon system_reset; resets=$((resets+1)); wr_since=$el; same_since=$el; last_shot_hash=""
         fi
@@ -306,13 +300,13 @@ while :; do
     fi
     if (( done_at > 0 && el - done_at > 300 )); then log "guest said ALL DONE but did not power off; stopping VM"; stopped_by_us=1; mon quit; break; fi
     if (( el > VM_MINUTES * 60 )); then log "time limit reached; stopping VM"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
-    # Two resets did not help: stop instead of idling until the time limit (it costs runner minutes).
-    if (( resets >= 2 && (el - same_since >= 1200 || el - wr_since >= 1200) )); then log "still frozen 20 min after the second reset; giving up"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
+    # The resets did not help: stop instead of idling until the time limit (it costs runner minutes).
+    if (( resets >= MAXRESETS && (el - same_since >= 1200 || el - wr_since >= 1200) )); then log "still frozen 20 min after the last reset; giving up"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
     done
     wait "$QPID" 2>/dev/null
     if (( switch )); then
-        switch=0; QARGS=("${ALTARGS[@]}"); same_since=$(( $(date +%s) - start )); last_shot_hash=""
-        [ "${FW,,}" = efi ] && cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/vars.fd"
+        switch=0; same_since=$(( $(date +%s) - start )); last_shot_hash=""; n1=()
+        for a in "${QARGS[@]}"; do [ "$a" = 4,sockets=1,cores=4 ] && a=1; n1+=("$a"); done; QARGS=("${n1[@]}")
         echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"; continue
     fi
     (( stopped_by_us )) && break
