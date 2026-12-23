@@ -27,7 +27,8 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
     sudo bash scripts/ccp-script.sh --undo RUN_ID
 
 `tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
-Docker containers and checks the result. Not covered: running services (containers have no systemd), a real
+Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with
+systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered: a real
 desktop session and `dist-upgrade`.
 
 ## FreeBSD 14: `scripts/ccp-freebsd.sh`
