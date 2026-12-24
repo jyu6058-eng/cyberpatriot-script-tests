@@ -570,7 +570,7 @@ lists() {  # "none", empty lists, people who need a repair and not a deletion
   printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="bob carol eve frank"\nCRITICAL_SERVICES="none"\nREQUIRED_SOFTWARE="none"\n' > "$CONF"; apply users,services
   check "postgres loses its shell when nobody uses PostgreSQL" no sh -c 'grep "^postgres:" /etc/passwd | grep -q "/bin/sh$"'; pw usermod postgres -s /bin/sh
   printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="bob carol eve frank"\nCRITICAL_SERVICES="postgresql"\n' > "$CONF"; cp "$OUT" /root/o1; apply users; check "...but keeps it when PostgreSQL is critical" sh -c 'grep "^postgres:" /etc/passwd | grep -q "/bin/sh$"'
-  check "an authorized second root gets an ordinary UID" test "$(id -u dana)" -ge 1000; check "...and stays admin" sh -c 'id -Gn dana | grep -qw wheel'; check "...with the same password entry and a home" sh -c 'ls -d /home/dana && [ "$(stat -f %Su /home/dana)" = dana ]'
+  check "an authorized second root gets an ordinary UID" test "$(id -u dana)" -ge 1000; check "...and stays admin, but wheel is not the own group" sh -c 'id -Gn dana | grep -qw wheel && [ "$(id -g dana)" != 0 ]'; check "...with the same password entry and a home" sh -c 'ls -d /home/dana && [ "$(stat -f %Su /home/dana)" = dana ]'
   check "an authorized user with nologin can sign in" sh -c 'pw usershow carol | grep -q /bin/sh'; check "...an expired one too" test "$(pw usershow frank | cut -d: -f7)" = 0; check "an empty password becomes a real one" sh -c 'grep "^eve:" /etc/master.passwd | grep -qF ":\$6\$"'
   check "an unknown system account is deleted" no id lurk; check "accounts of packages stay" sh -c 'id mysql && id postgres && id cyrus'; check "critical none: rpcbind is stopped" no service rpcbind onestatus
 }
@@ -595,6 +595,24 @@ corners() {
   chflags noschg /etc/locked
 }
 
+proof() {  # cases with which an independent check broke an earlier version
+  lib() { ( CCP_LIB=1; . "$S"; TMP=/root/ltmp; BK=/root/lbk; MANIFEST=/root/lman; REPORT=/root/lrep; mkdir -p $TMP $BK; : > $MANIFEST; MODE=apply; rm -f $TMP/readme; "$@" ); }
+  conf ssh; mkdir -p /usr/local/etc/sudoers.d; echo 'Root!Pass2026x' | pw usermod root -h 0
+  pw useradd collector -m -s /bin/sh; pw useradd star -d /nonexistent -s /usr/sbin/nologin; pw useradd old -m -s /bin/sh; for u in collector old; do echo '5 5 * * * /usr/bin/true' | crontab -u $u -; done
+  printf 'permit nopass collector\npermit nopass bob\npermit :wheel\n' > /usr/local/etc/doas.conf; printf 'collector ALL=(ALL) NOPASSWD: ALL\nbob ALL=(ALL) NOPASSWD: ALL\nalice ALL=(ALL) NOPASSWD: ALL\n' > /usr/local/etc/sudoers.d/a; chmod 440 /usr/local/etc/sudoers.d/a
+  printf 'The server is a relay.\nSofia works through an SSH tunnel. The account collector starts the backup with doas.\nThe scanner finds valve01.example in the network.\n' > /root/README.txt
+  pw usermod alice -h -; printf '10.9.9.2 valve01.example\n6.6.6.6 bank.example\n' >> /etc/hosts
+  sh "$S" --apply --yes --config "$CONF" --only sudo > "$OUT" 2>&1 < /dev/null
+  check "a job's account keeps doas and sudo without a password" sh -c 'grep -q "nopass collector" /usr/local/etc/doas.conf && grep -q "^collector.*NOPASSWD" /usr/local/etc/sudoers.d/a'
+  check "an admin without a password keeps the own rule" grep -q '^alice.*NOPASSWD' /usr/local/etc/sudoers.d/a; check "...but the rule of somebody else is repaired" sh -c 'grep "^bob" /usr/local/etc/sudoers.d/a | grep -qv NOPASSWD'
+  echo 'Good!Pass2026x' | pw usermod alice -h 0; sh "$S" --apply --yes --config "$CONF" --only sudo > "$OUT" 2>&1 < /dev/null; check "doas asks bob" sh -c 'grep bob /usr/local/etc/doas.conf | grep -qv nopass'
+  audit backdoors,ssh; check "the README sentence about a name in /etc/hosts is shown" out 'scanner finds valve01'; check "a tunnel in the README keeps forwarding" out 'AllowTcpForwarding is not switched off'
+  for x in 'pfctl -d' 'echo x::0:0::0:0::/root:/bin/sh >> /etc/master.passwd' 'mail -s x a@b.c < /etc/passwd' 'pw useradd z'; do printf '#!/bin/sh\n%s\n' "$x" > /root/h.sh; check "not harmless: $x" no lib harmless_script /root/h.sh; done
+  printf '#!/bin/sh\ndate > /var/www/x\n' > /root/h.sh; check "harmless: writes a page" lib harmless_script /root/h.sh
+  check "an account with a crontab is deleted without waiting for an answer" timeout 60 script -q /dev/null sh -c "CCP_LIB=1; . $S; TMP=/root/ltmp BK=/root/lbk MANIFEST=/root/lman REPORT=/root/lrep; delete_user old; true"; check "...really" no id old
+  mkdir -p /etc/rc.conf.d; echo "pf_enable='YES'" > /etc/rc.conf.d/pf; check "a value in single quotes counts" lib rc_yes pf_enable; rm /etc/rc.conf.d/pf
+}
+
 walls() {  # firewalls that were there before, Apache with two files
   echo 'Root!Pass2026x' | pw usermod root -h 0; conf 'ssh apache'; sysrc apache24_enable=YES pf_enable=YES > /dev/null; service apache24 start > /dev/null 2>&1; kldload pf 2> /dev/null
   printf 'block in all\npass out all\npass in proto tcp to port 22\n' > /etc/pf.conf; pfctl -ef /etc/pf.conf 2> /dev/null; audit firewall; check "a closed port of a critical service is found" out 'pf does not open ports.*80/tcp'
@@ -613,6 +631,6 @@ walls() {  # firewalls that were there before, Apache with two files
 
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners walls}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]

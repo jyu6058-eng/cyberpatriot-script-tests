@@ -81,7 +81,7 @@ nfs)     # a purge that would take the critical service with it
   check "nfs-kernel-server is still installed" dpkg -s nfs-kernel-server
   check "rpcbind stays and the reason is given" out 'rpcbind stays.*nfs'
   check "/etc/exports is still there" test -s /etc/exports
-  conf ssh; run 'Safely purge: *nfs-kernel' --apply --only services
+  conf ssh; run 'Stop and disable:.*nfs|Safely purge: *nfs-kernel' --apply --only services
   check "without nfs in the README it can be removed" no test -e /usr/sbin/rpc.nfsd
   undo; check "...and --undo has a copy of /etc/exports" test -s /etc/exports
   ;;

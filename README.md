@@ -50,8 +50,9 @@ accounts, services and programs are protected. If it misreads something, write t
     EXTRA_PORTS="8080/tcp"            # must stay open in the firewall
 
 An empty list means "not known": then no account is offered for deletion and no service for stopping. Write `none` if the
-README really names none. "Kept, the README says ..." and "The README mentions it: ..." show the sentence a decision rests
-on. Read it: the script does not understand every sentence. Sign in from a second terminal before you close the first one.
+README really names none. Next to a question you see what the README says about it. "Kept, the README says ...": the sentence is
+clear, nothing is asked. "The README mentions it: ...": you decide, the script does not understand every sentence. Before
+the firewall question it lists the programs that could not be reached any more: compare these ports with the README. Sign in from a second terminal before you close the first one.
 
 `tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
 Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with

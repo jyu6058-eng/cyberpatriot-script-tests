@@ -535,6 +535,13 @@ apache_files() {
 
 nginx_files() { nginx -T 2>/dev/null | sed -n 's/^# configuration file \(\/.*\):$/\1/p'; }
 
+web_folders() {
+  # Folders of web pages
+  { svc_exists apache24 && apache_files | while IFS= read -r f; do awk 'tolower($1) == "documentroot" {print $2}' "$f" 2>/dev/null; done
+    svc_exists nginx && nginx -T 2>/dev/null | awk '$1 == "root" {print $2}'
+  } | tr -d '"\047;' | sed 's:/*$::' | grep '^/.*/' | sort -u
+}
+
 served_folders() {
   # Folders whose content a service hands out or uses
   if [ ! -f "$TMP/served" ]; then
@@ -567,7 +574,7 @@ svc_running() {
 }
 svc_exists() { [ -x "/etc/rc.d/$1" ] || [ -x "/usr/local/etc/rc.d/$1" ]; }
 
-rc_yes() { case $({ sysrc -n "$1" 2>/dev/null; cat /etc/rc.conf.d/* /etc/rc.conf.d/*/* /usr/local/etc/rc.conf.d/* 2>/dev/null | sed -nE "s/^[[:space:]]*$1=\"?([A-Za-z0-9]*).*/\1/p"; } | tail -n 1) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;; esac; return 1; }
+rc_yes() { case $({ sysrc -n "$1" 2>/dev/null; cat /etc/rc.conf.d/* /etc/rc.conf.d/*/* /usr/local/etc/rc.conf.d/* 2>/dev/null | sed -nE "s/^[[:space:]]*$1=[\"']?([A-Za-z0-9]*).*/\1/p"; } | tail -n 1) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;; esac; return 1; }
 
 rc_set() {
   local rcd rcf
@@ -650,7 +657,8 @@ delete_user() {
     pkill -KILL -u "$uid" 2>/dev/null
     sleep 1
   fi
-  try pw userdel -n "$1"
+  [ -f "/var/cron/tabs/$1" ] && { rm -f "/var/cron/tabs/$1"; touch /var/cron/tabs; }     # else pw starts "crontab -r", which waits for an answer
+  try pw userdel -n "$1" < /dev/null
   pw usershow "$1" > /dev/null 2>&1 && EDIT_ERR=1
 }
 
@@ -682,7 +690,11 @@ ordinary_uid() {
   [ -d "$home" ] || try install -d -m 750 "$home"
   find -x "$home" -user 0 2>/dev/null > "$TMP/hown"
   while IFS= read -r f <&4; do [ -L "$f" ] || note_mode "$f"; try chown -h "$new" "$f"; done 4< "$TMP/hown"
-  [ "$(id -u "$1" 2>/dev/null)" = "$new" ] || EDIT_ERR=1
+  # wheel was the group of the second root. Admins stay in it as members
+  pw groupshow "$1" > /dev/null 2>&1 || try pw groupadd "$1"
+  try pw usermod "$1" -g "$1"
+  if in_list "$1" "$AUTHORIZED_ADMINS"; then try pw groupmod wheel -m "$1"; fi
+  [ "$(id -u "$1" 2>/dev/null)" = "$new" ] && [ "$(id -g "$1")" != 0 ] || EDIT_ERR=1
 }
 
 sec_users() {
@@ -1146,6 +1158,15 @@ rule_members() {
   esac
 }
 
+no_password_says() {
+  # no_password_says "NAMES" "RULES": the sentence of the README that lets these people or programs work without a password
+  local re
+  [ -s "$TMP/readme" ] || return 0
+  re=$({ printf '%s\n' "$1" | tr ' ' '\n' | sed 's/^%//'; printf '%s\n' "$2" | grep -oE '/[^[:space:],]+' | sed 's/.*\///'; } | grep -E '^[A-Za-z0-9_.-]{2,}$' | grep -vxE 'ALL|root|wheel|sudo|service|sh' | sed 's/\./\\./g' | sort -u | paste -s -d '|' -)
+  [ -n "$re" ] || return 0
+  grep -iE "without( [a-z]+)* password|no password|password-?less|by itself|(starts?|runs?|started|makes?|calls?) .*(doas|sudo)|(doas|sudo).* (backup|job|script|by itself)" "$TMP/readme" | grep -iE "(^|[^[:alnum:]_])($re)([^[:alnum:]_]|\$)" | grep -viE '(^|[^a-z])(nobody|no one|not|never)([^a-z]|$)' | head -n 2
+}
+
 sudo_fix() {
   # sudo_fix FILE HITS MESSAGE: these lines ask for a password again, and unsafe Defaults are off
   NUMS=" $(printf '%s\n' "$2" | sed -n 's/^\([0-9]*\):.*/\1/p' | tr '\n' ' ')" awk '
@@ -1155,7 +1176,7 @@ sudo_fix() {
 }
 
 sec_sudo() {
-  local bad d f few good hits line m members most nopw notcomment who
+  local bad d f few good hits k line m members most nopw notcomment who
   banner "sudo and doas"
   if command -v visudo > /dev/null 2>&1; then
     # "#1001 ALL=" is a rule for UID 1001, not a comment
@@ -1179,7 +1200,7 @@ sec_sudo() {
         case $line in *NOPASSWD*)
           who=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]].*//')
           # One program without a password, or the account of a program: often a job of this server
-          if no_login "$who" || ! printf '%s' "$line" | grep -qE 'NOPASSWD[[:space:]]*:[[:space:]]*ALL([[:space:],]|$)'; then few="$few$line$NL"; continue; fi ;;
+          if no_login "$who" || [ -s "/var/cron/tabs/$who" ] || [ -n "$(no_password_says "$who" "$line")" ] || ! printf '%s' "$line" | grep -qE 'NOPASSWD[[:space:]]*:[[:space:]]*ALL([[:space:],]|$)'; then few="$few$line$NL"; continue; fi ;;
         esac
         most="$most$line$NL"
       done 4< "$TMP/shits"
@@ -1187,8 +1208,18 @@ sec_sudo() {
       if [ -n "$most" ]; then
         finding HIGH "Risky sudo rule(s) in $f:"
         printf '%s' "$most" | show
+        # Rules of people who have no password stay, or sudo would stop working for them
         if [ -n "$nopw" ]; then
-          finding WARN "Not changed: without a password sudo would stop working for: $nopw(set one with 'passwd NAME')"
+          printf '%s' "$most" > "$TMP/shits"; most=""; line=""
+          while IFS= read -r line <&4; do
+            who=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]].*//')
+            m=" $who $(rule_members "$who" "$f" | tr '\n' ' ') "
+            case ${line#*:} in *Defaults*) m=" $nopw" ;; esac
+            for d in $nopw; do case $m in *" $d "*) finding WARN "Not changed: without a password sudo would stop working for $d (set one with 'passwd $d'): ${line#*:}"; line=""; break ;; esac; done
+            [ -z "$line" ] || most="$most$line$NL"
+          done 4< "$TMP/shits"
+        fi
+        if [ -z "$most" ]; then :
         elif ask "Remove NOPASSWD and disable the risky Defaults in $f?"; then
           sudo_fix "$f" "$most" "Removed risky sudo settings from $f."
         fi
@@ -1197,7 +1228,9 @@ sec_sudo() {
         finding WARN "Somebody can run these programs as root without a password. A job of this server may need that ($f):"
         printf '%s' "$few" | show
         # shellcheck disable=SC2046
-        if [ -z "$nopw" ] && ask "Ask for a password here too (no if a job or program uses it, or if the README allows it)?" risky $(printf '%s' "$few" | sed 's/^[0-9]*:[[:space:]]*//; s/^\([^[:space:]]*\)[[:space:]].*NOPASSWD[[:space:]]*:/\1 /' | tr ' ,' '\n\n' | sed 's/.*\///' | grep -vE '^(ALL|%?wheel)?$'); then
+        no_password_says "$(printf '%s' "$few" | sed 's/^[0-9]*:[[:space:]]*//; s/[[:space:]].*//' | tr '\n' ' ')" "$few" | show
+        # shellcheck disable=SC2046
+        if ask "Ask for a password here too (no if a job or program uses it, or if the README allows it)?" risky $(printf '%s' "$few" | sed 's/^[0-9]*:[[:space:]]*//; s/^\([^[:space:]]*\)[[:space:]].*NOPASSWD[[:space:]]*:/\1 /' | tr ' ,' '\n\n' | sed 's/.*\///' | grep -vE '^(ALL|%?wheel)?$'); then
           sudo_fix "$f" "$few" "These sudo rules ask for a password."
         fi
       fi
@@ -1231,6 +1264,7 @@ sec_sudo() {
         finding HIGH "sudo rule for '$who', who is not an authorized admin, in $f: $line"
         if [ "$ME" != root ] && in_list "$ME" "$who $bad"; then finding INFO "That is you, so nothing is changed."; continue; fi
         if no_login "$who" && [ -n "$(account_uses "$who")" ]; then finding WARN "$who is an account without a login, so this may be a job of the server. Used by $(account_uses "$who")"; fi
+        if account_needed "$who"; then finding INFO "Kept: $who runs your critical service."; continue; fi
         if ask "Disable this rule?" risky "$who"; then
           LINE=$line awk '{ x = $0; sub(/^[ \t]+/, "", x) } x == ENVIRON["LINE"] { print "# DISABLED-BY-CCP: " $0; next } { print }' "$f" > "$TMP/su"
           sudo_put "$TMP/su" "$f" "Disabled the sudo rule for '$who'."
@@ -1248,7 +1282,17 @@ sec_sudo() {
       finding WARN "doas runs these programs without a password. A job of this server may need that (edit $d if not):"
       printf '%s\n' "$few" | show
     fi
-    hits=$(active_hits '^[[:space:]]*permit.*nopass' "$d" | grep -vE '[[:space:]]cmd[[:space:]]')
+    active_hits '^[[:space:]]*permit.*nopass' "$d" | grep -vE '[[:space:]]cmd[[:space:]]' > "$TMP/dhits"
+    hits=""; few=""
+    while IFS= read -r line <&4; do
+      who=$(printf '%s' "${line#*:}" | awk '{for (i = 2; i <= NF; i++) if ($i !~ /^(nopass|nolog|persist|keepenv)$/) {print $i; exit}}')
+      if no_login "$who" || [ -s "/var/cron/tabs/$who" ] || [ -n "$(no_password_says "$who" "")" ]; then few="$few$line$NL"; else hits="$hits$line$NL"; fi
+    done 4< "$TMP/dhits"
+    if [ -n "$few" ]; then
+      finding WARN "doas works without a password for an account that a job or the README may need. Look, and edit $d if not:"
+      printf '%s' "$few" | show
+      no_password_says "$(printf '%s' "$few" | awk '{for (i = 2; i <= NF; i++) if ($i !~ /^(nopass|nolog|persist|keepenv)$/) {print $i; break}}' | tr '\n' ' ')" "" | show
+    fi
     if [ -n "$hits" ]; then
       finding HIGH "doas works without a password:"
       printf '%s\n' "$hits" | show
@@ -1256,10 +1300,10 @@ sec_sudo() {
       if [ -n "$nopw" ]; then
         finding WARN "Not changed: without a password doas would stop working for: $nopw(set one with 'passwd NAME')"
       elif ask "Remove nopass from $d?"; then
-        sed -E '/^[[:space:]]*permit/ { /[[:space:]]cmd[[:space:]]/! s/[[:space:]]nopass([[:space:]]|$)/\1/; }' "$d" > "$TMP/doas"
+        NUMS=" $(printf '%s' "$hits" | sed -n 's/^\([0-9]*\):.*/\1/p' | tr '\n' ' ')" awk 'index(ENVIRON["NUMS"], " " NR " ") {sub(/[ \t]nopass([ \t]|$)/, " ")} {print}' "$d" > "$TMP/doas"
         if ! command -v doas > /dev/null || doas -C "$TMP/doas" > /dev/null 2>&1; then
           put "$TMP/doas" "$d"
-          active_hits '^[[:space:]]*permit.*nopass' "$d" | grep -qvE '[[:space:]]cmd[[:space:]]' && EDIT_ERR=1
+          for k in $(printf '%s' "$hits" | sed -n 's/^\([0-9]*\):.*/\1/p'); do sed -n "${k}p" "$d" | grep -q nopass && EDIT_ERR=1; done
           finding FIXED "doas asks for a password."
         else
           finding WARN "The edited doas.conf was not valid, so nothing was changed."
@@ -1307,6 +1351,17 @@ perm() {
     try chown root:wheel "$1"
     try chmod "$2" "$1"
     finding FIXED "$1 is now $(stat -f '%OLp %Su' "$1")."
+  fi
+}
+
+close_to_others() {
+  # Take the right to write from everybody. In a web folder the web server keeps it, or a guest book or an upload stops working
+  note_mode "$1"
+  if { [ -d "$1" ] || [ ! -x "$1" ]; } && web_folders | awk -v f="$1" 'index(f, $0 "/") == 1 {y = 1} END {exit !y}'; then
+    try chgrp www "$1"
+    try chmod g+w,o-w "$1"
+  else
+    try chmod o-w "$1"
   fi
 }
 
@@ -1409,10 +1464,10 @@ sec_permissions() {
           case $(dirname "$f") in /|/home/*|/usr/home/*|/root|/srv|/opt|/var|/var/db|/var/log|/etc|/usr/local/etc) ;; *) [ -n "$d" ] || d=$(used_by "$(dirname "$f")") ;; esac
         fi
         [ -n "$d" ] && finding WARN "A program of this server uses it (${d% }). If it writes there, give the file to its account first: chown ACCOUNT $f"
-        if ask_path "Remove write access for others?" "${d:+risky}" "$f"; then note_mode "$f"; try chmod o-w "$f"; finding FIXED "$f is no longer world-writable."; fi ;;
+        if ask_path "Remove write access for others?" "${d:+risky}" "$f"; then close_to_others "$f"; finding FIXED "$f is no longer world-writable."; fi ;;
       D)
         finding HIGH "Everyone can write in this directory: $f"
-        if ask_path "Remove write access for others (no if a program without root rights writes there)?" risky "$f"; then note_mode "$f"; try chmod o-w "$f"; finding FIXED "$f is no longer world-writable."; fi ;;
+        if ask_path "Remove write access for others (no if a program without root rights writes there)?" risky "$f"; then close_to_others "$f"; finding FIXED "$f is no longer world-writable."; fi ;;
     esac
   done 3< "$TMP/walk"
 }
@@ -1668,7 +1723,8 @@ sec_firewall() {
     : > "$TMP/pfold"
   fi
   [ -n "$closed" ] && finding WARN "These programs listen now and could not be reached any more: $closed(add needed ones to EXTRA_PORTS)"
-  if ask "Turn on pf: block incoming, allow outgoing, and open these ports: ${ports:-none}${note:+ ($note)}?" risky firewall; then
+  # shellcheck disable=SC2046
+  if ask "Turn on pf: block incoming, allow outgoing, and open these ports: ${ports:-none}${note:+ ($note)}?" risky firewall $(for p in $closed; do case $p in */*) echo "${p%/*}"; getent services "$p" | awk '{$2 = ""; print}' ;; *) p=${p#(}; p=${p%)}; echo "$p"; echo "${p%d}" ;; esac; done | tr ' ' '\n' | grep -E '..' | sort -u); then
     {
       echo '# Written by ccp-freebsd.sh'
       grep -E '^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]*=|table[[:space:]])' "$TMP/pfold"
@@ -1788,6 +1844,18 @@ ClientAliveInterval 300
 ClientAliveCountMax 3
 LogLevel VERBOSE'
   echo "$want" > "$TMP/want"
+  # Somebody works through a tunnel, or shows windows of this machine on another one
+  for m in 'AllowTcpForwarding:tunnel:tunnels:tunneling:port forwarding:jump host:jump server' 'X11Forwarding:x11:graphical programs over ssh' 'AllowAgentForwarding:agent forwarding'; do
+    IFS=:
+    # shellcheck disable=SC2086
+    set -- $m
+    IFS=" $TAB$NL"; k=$1; shift
+    cur=$(readme_says "$@")
+    [ -n "$cur" ] || continue
+    finding WARN "$k is not switched off, because the README says:"
+    printf '%s\n' "$cur" | show
+    sed -i '' "/^$k /d" "$TMP/want"
+  done
   # shellcheck disable=SC2086
   sshd -T $flags > "$TMP/sshT" 2> "$TMP/sshE" || finding CRITICAL "sshd does not accept its own configuration: $(head -n 1 "$TMP/sshE")"
 
@@ -2019,6 +2087,18 @@ sec_apps() {
       [ -z "$v" ] && [ $k = anonymous_enable ] && v=YES         # vsftpd's own default
       case $v in YES*|TRUE*|1*) bad="$bad $k" ;; esac
     done
+    v=""
+    for k in $bad; do [ "$k" = anonymous_enable ] || v="$v $k"; done
+    if [ -n "$v" ]; then
+      finding HIGH "Everybody can put files on the FTP server without a password:$v"
+      if ask "Stop uploads without a password in $f (downloads stay as they are)?" risky upload uploads; then
+        cp $f "$TMP/prev"
+        for k in $v; do set_kv $f "$k" = NO; done
+        new_config vsftpd $f restart
+        finding FIXED "Nobody can upload without a password."
+      fi
+    fi
+    case " $bad " in *' anonymous_enable '*) bad=" anonymous_enable" ;; *) bad="" ;; esac
     if [ -n "$bad" ]; then
       finding HIGH "vsftpd lets people in without a password:$bad"
       if ask "Turn that off in $f (no if the README wants anonymous FTP)?" risky anonymous ftp; then
@@ -2449,7 +2529,7 @@ rc_commands() {
 
 harmless_script() {
   # A readable script without the commands of malware, and without files in temporary or hidden places
-  grep -Iq . "$1" 2>/dev/null && [ -z "$(active_hits "$SUSP|/\\.[A-Za-z0-9]|/tmp/|/dev/shm|eval |base64|openssl enc" "$1")" ]
+  grep -Iq . "$1" 2>/dev/null && [ -z "$(active_hits "$SUSP|/\\.[A-Za-z0-9]|/tmp/|/dev/shm|eval |base64|openssl enc|(user|group)(add|mod|del)|pw(d_mkdb| user| group)|chpass|vipw|master\\.passwd|spwd\\.db|/etc/(passwd|group|sudoers|doas|pam\\.d|ssh/)|sudoers|authorized_keys|chmod[^;]*(\\+s|[2467][0-7]{3})|chflags|(pfctl|ipfw) |sysctl |kldload|sysrc |(service|onestop|onedisable) .*(stop|disable)|killall|pkill|shutdown|(^|[^a-z])(mail|sendmail|scp|sftp|ssh|ftp|curl|wget|fetch|tftp) " "$1")" ]
 }
 
 needed_process() {
@@ -2553,7 +2633,16 @@ sec_backdoors() {
         finding WARN "Crontab of $u (check every line):"
         grep -vE '^[[:space:]]*(#|$)' "$f" | show ;;
       /usr/local/etc/rc.d/*|/usr/local/etc/periodic/*|/usr/local/etc/cron.d/*|/usr/local/etc/devd/*)
-        [ -n "$(pkg_owner "$f")" ] || needed_file "$f" || finding HIGH "Runs by itself but belongs to no package: $f" ;;
+        if [ -z "$(pkg_owner "$f")" ] && ! needed_file "$f"; then
+          finding HIGH "Runs by itself but belongs to no package: $f"
+          active_hits '[^[:space:]]' "$f" | head -n 8 | show
+          if harmless_script "$f"; then finding WARN "Nothing in it looks like malware. Read it, and remove it by hand if your README does not explain it."
+          else
+            case $f in */rc.d/*) base=${f##*/}; if svc_on "$base" || svc_running "$base"; then finding WARN "It is on. Switch it off first if you do not know it: service $base onestop; sysrc $(rcvar_of "$base")=NO"; fi ;; esac
+            quarantine "$f" "runs by itself, belongs to no package"
+            [ -f "$f" ] || continue
+          fi
+        fi ;;
       /etc/rc.d/*|/etc/periodic/*|/etc/cron.d/*)
         [ -d /var/db/etcupdate/current ] && finding HIGH "Changed or added system file: $f" ;;
       /etc/crontab)
@@ -2607,7 +2696,23 @@ sec_backdoors() {
 
   # Settings in rc.conf that name a program: the service then starts something else
   hits=$(cat /etc/rc.conf /etc/rc.conf.local /etc/rc.conf.d/* /etc/rc.conf.d/*/* /usr/local/etc/rc.conf.d/* 2>/dev/null | grep -E '^[[:space:]]*([A-Za-z0-9_]+_(program|prepend|setup|env_file|offcmd|precmd|postcmd)|local_startup|ldconfig_paths|firewall_script|rc_conf_files)=')
-  [ -n "$hits" ] && { finding HIGH "rc.conf makes a service start another program (check these):"; printf '%s\n' "$hits" | show; }
+  if [ -n "$hits" ]; then
+    finding HIGH "rc.conf makes a service start another program (check these):"
+    printf '%s\n' "$hits" | show
+    for f in /etc/rc.conf /etc/rc.conf.local /etc/rc.conf.d/* /etc/rc.conf.d/*/* /usr/local/etc/rc.conf.d/*; do
+      [ -f "$f" ] || continue
+      active_hits '^[[:space:]]*([A-Za-z0-9_]+_(program|prepend|setup|env_file|offcmd|precmd|postcmd)|local_startup|ldconfig_paths|firewall_script|rc_conf_files)=' "$f" > "$TMP/rchits"
+      while IFS= read -r line <&3; do
+        # Only lines that name a file without a package
+        for cmd in $(printf '%s\n' "${line#*=}" | tr -s ' "\047;' '\n' | grep '^/'); do
+          case $cmd in /etc/rc.*|/usr/local/etc/rc.d|/usr/lib*|/usr/local/lib*|/lib|/bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*) continue ;; esac
+          [ -n "$(pkg_owner "$cmd")" ] && continue
+          if ask_path "Comment out '${line#*:}' in $f?" risky "$cmd"; then comment_hits "$f" "$line"; finding FIXED "Commented out in $f: ${line#*:}"; fi
+          break
+        done
+      done 3< "$TMP/rchits"
+    done
+  fi
   if pkg_ready; then
     owned_files
     # These run by themselves whenever pkg or Apache is used
@@ -2706,8 +2811,14 @@ sec_backdoors() {
   if [ -n "$hits" ]; then
     finding HIGH "Unusual line(s) in /etc/hosts (they can redirect web sites):"
     printf '%s\n' "$hits" | show
-    # shellcheck disable=SC2046
-    if ask "Comment them out (no if a program of this server needs the names)?" risky $(printf '%s\n' "$hits" | sed 's/^[0-9]*://; s/#.*//'); then comment_hits /etc/hosts "$hits"; finding FIXED "Cleaned /etc/hosts."; fi
+    printf '%s\n' "$hits" > "$TMP/hhits"
+    while IFS= read -r line <&3; do
+      # shellcheck disable=SC2046
+      if ask "Comment out '${line#*:}' (no if a program of this server needs the name)?" risky $(printf '%s\n' "${line#*:}" | sed 's/#.*//' | tr -s ' \t' '\n\n' | awk '{print} /^[A-Za-z][^.]*\./ {sub(/\..*/, ""); print}'); then
+        comment_hits /etc/hosts "$line"
+        finding FIXED "Commented out: ${line#*:}"
+      fi
+    done 3< "$TMP/hhits"
   fi
 
   # Programs in /usr/local that no package installed
