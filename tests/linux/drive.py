@@ -25,6 +25,9 @@ while True:
         if re.search(r"\[(y/N|Y/n)\]\s*:?\s*$", last, re.I):
             os.write(master, b"y\n" if yes.search(last) or "match your README" in last else b"n\n")
             tail = ""
+        elif re.search(r"blank = skip\):\s*$", last):   # "New strong password": put it into the config file instead
+            os.write(master, b"\n")
+            tail = ""
     elif proc.poll() is not None:
         break
 sys.exit(proc.wait())

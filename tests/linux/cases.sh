@@ -237,6 +237,40 @@ updates)
   check "a pin that blocks updates is removed" no test -e /etc/apt/preferences.d/zz
   check "Mint's own snapd pin is kept" test -e /etc/apt/preferences.d/nosnap.pref
   check "packages kept out of automatic upgrades are reported" out 'Package-Blacklist\): openssh-server'
+  # Hidden places that stop updates
+  bl() { apt-config dump | grep -ci 'package-blacklist.*"."*;' ; }
+  mkdir -p /etc/apt/preferences.d /usr/lib/systemd/system/apt-daily-upgrade.service.d /etc/systemd/system/apt-daily.timer.d
+  sed -i 's|^Unattended-Upgrade::Package-Blacklist {|&\n    "nginx"; // "x"\n    "samba";|' /etc/apt/apt.conf.d/50unattended-upgrades
+  printf 'unattended-upgrade::package-blacklist:: "vim";\n' > /etc/apt/apt.conf.d/53bl
+  code="$(. /etc/os-release; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
+  printf 'Package: *\nPin: release a=%s-backports\nPin-Priority: 50\n\n# note\nPackage: *\nPin: release a=%s-security\nPin-Priority: -10\n\nPackage: *\nPin: release a=unstable\nPin-Priority: 1\n' "$code" "$code" > /etc/apt/preferences.d/mix.pref
+  printf 'Package: openssl\nPin: version 1.0.*\nPin-Priority: 1001\n' > /etc/apt/preferences.d/ssl
+  printf '[Unit]\nConditionPathExists=/run/on-ac\n' > /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf
+  printf '[Timer]\nOnCalendar=\nOnCalendar=2040-01-01\n' > /etc/systemd/system/apt-daily.timer.d/o.conf
+  cp /etc/apt/apt.conf.d/50unattended-upgrades /tmp/50u; run NOPE --audit --only updates
+  for w in 'nginx' 'samba' 'vim' 'openssh-server'; do check "audit names the excluded package $w" out "Package-Blacklist\\): .*$w"; done
+  check "audit finds the pin against security updates" out "HIGH.*a=$code-security; Pin-Priority -10"
+  check "...and the frozen version" out 'HIGH.*Package openssl; Pin version 1.0'
+  check "...but not pins for backports or another release" no out 'HIGH.*(backports|unstable)'
+  check "audit finds changed units of the daily updates" out 'HIGH.*apt-daily-upgrade.service.d/10-power.conf.*on-ac'
+  run 'update these packages|Remove /etc/apt/pref|Remove this entry|Remove /(usr/lib|etc)/systemd' --apply --only updates
+  check "no package is excluded any more" test "$(bl)" = 0
+  check "...and APT can read its settings" apt-config dump
+  check "...comments and examples are still there" grep -qE '^//  "libc6\$";|^[[:space:]]*// *"libc6' /etc/apt/apt.conf.d/50unattended-upgrades
+  check "only the bad entry is removed" test "$(grep -c '^Package:' /etc/apt/preferences.d/mix.pref) $(grep -c security /etc/apt/preferences.d/mix.pref)" = "2 0"
+  check "the version pin is gone" no test -e /etc/apt/preferences.d/ssl
+  check "the changed units are gone" no ls /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf /etc/systemd/system/apt-daily.timer.d/o.conf
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo brings all of it back" sh -c 'cmp /tmp/50u /etc/apt/apt.conf.d/50unattended-upgrades && grep -q security /etc/apt/preferences.d/mix.pref && ls /etc/apt/preferences.d/ssl /etc/systemd/system/apt-daily.timer.d/o.conf /usr/lib/systemd/system/apt-daily-upgrade.service.d/10-power.conf'
+  rm -rf /etc/apt/preferences.d/mix.pref /etc/apt/preferences.d/ssl /etc/apt/apt.conf.d/53bl /etc/systemd/system/apt-daily.timer.d /usr/lib/systemd/system/apt-daily-upgrade.service.d
+  mkdir /tmp/src; mv /etc/apt/sources.list /etc/apt/sources.list.d/* /tmp/src/ 2>/dev/null
+  { printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: %s %s-updates\nComponents: main\n\nEnabled: no\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu\nSuites: %s-security\nComponents: main\n' "$code" "$code" "$code"; } > /etc/apt/sources.list.d/all.sources
+  run NOPE --audit --only updates; check "a security source with 'Enabled: no' counts as missing" out "HIGH.*(Missing|missing).*$code-security"
+  check "...and the disabled entry is named" out "WARN.*Enabled: no.*$code-security"
+  run 'official ones of them' --apply --only updates; check "...and switched on again" no grep -q '^Enabled' /etc/apt/sources.list.d/all.sources
+  check "...the rest of the file is the same" test "$(grep -c . /etc/apt/sources.list.d/all.sources)" = 8
+  sed -i '/^Enabled/d' /etc/apt/sources.list.d/all.sources; run NOPE --audit --only updates; check "...switched on it is fine" no out "issing.*$code-security"
+  rm /etc/apt/sources.list.d/all.sources; mv /tmp/src/* /etc/apt/sources.list.d/ 2>/dev/null; mv /etc/apt/sources.list.d/sources.list /etc/apt/ 2>/dev/null
   sed -i -E '/^[[:space:]]*("origin=|"\$\{distro_id)/d' /etc/apt/apt.conf.d/50unattended-upgrades; run NOPE --audit --only updates
   check "automatic upgrades without a package source are reported" out 'HIGH.*no package source'
   run 'daily automatic' --apply --only updates; check "...and get the security updates back" out 'FIXED.*daily'
@@ -350,6 +384,7 @@ distro)
   conf ssh; sum() { cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | md5sum; }; b="$(sum)"
   run 'repo' --apply --only updates
   check "$ID: stock package sources are left alone" test "$b" = "$(sum)"
+  gpasswd -d ubuntu sudo >/dev/null 2>&1   # an account of the Ubuntu container image
   b="$(cat /etc/sudoers.d/* | md5sum)"; run 'Sanitize|unexpected' --apply --only sudoers
   check "$ID: stock sudoers files are left alone" test "$b" = "$(cat /etc/sudoers.d/* | md5sum)"
   check "$ID: no HIGH or CRITICAL there" no out '^\[(HIGH|CRITICAL)'
@@ -374,6 +409,13 @@ firewall)
   bash "$S" --undo "$(last_run)" --no-color </dev/null > /tmp/undo
   check "--undo turns UFW off again" grep -q 'Status: inactive' < <(ufw status)
   check "--undo removes the rules" no grep -q '22/tcp' < <(ufw show added)
+  run NOPE --audit --only firewall; check "the files of a new UFW have no hidden rules" no out 'Extra rules in /etc/ufw'
+  sed -i 's/^# ok icmp codes for INPUT/# helpers\n-A ufw-before-input -p tcp -j ACCEPT\n\n&/' /etc/ufw/before.rules; cp /etc/ufw/before.rules /tmp/br
+  run 'Enforce UFW|Comment out these rules' --apply --only firewall
+  check "a hidden rule in before.rules is reported" out 'HIGH.*Extra rules in /etc/ufw/before.rules.*-A ufw-before-input -p tcp -j ACCEPT'
+  check "...and does not apply any more" no grep -qx -- '-A ufw-before-input -p tcp -j ACCEPT' < <(iptables -S)
+  check "...while UFW is on" grep -q 'Status: active' < <(ufw status)
+  bash "$S" --undo "$(last_run)" --no-color </dev/null > /tmp/undo; check "--undo restores before.rules" cmp /tmp/br /etc/ufw/before.rules
   ;;
 accounts)
   for u in carol MAY may peter dave; do useradd -m -s /bin/bash "$u"; done
@@ -434,6 +476,7 @@ configs)
   run 'Harden Nginx|Comment out these|protected-mode' --apply --only apps
   check "an unrelated nginx location is left alone" grep -q 'location /api {' /etc/nginx/conf.d/app.conf
   check "the alias traversal is closed" grep -q 'location /doc/ {' /etc/nginx/conf.d/app.conf
+  check "...and /doc still leads to /doc/" grep -q 'location = /doc { return 301 /doc/$is_args$args; }' /etc/nginx/conf.d/app.conf
   check "nginx does not run as root" grep -q '^user www-data;' /etc/nginx/nginx.conf
   check "only the server section of MySQL is changed" test "$(grep -v '^#' /etc/mysql/conf.d/z.cnf | tr '\n' ';')" = '[client];user = root;[mysqld];port=3306;'
   check "bad Samba lines are off" no grep -qE '^[[:space:]]*(null pass|guest account = root|force user)' /etc/samba/smb.conf
@@ -451,6 +494,270 @@ configs)
   run "from 'docker'" --apply --only apps; check "bob is out of the docker group" no grep -qw docker < <(id -nG bob)
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "...and --undo knows it" grep -qw docker < <(id -nG bob)
   ( umask 000; run NOPE --audit --only apps ); check "a loose umask does not open the script's own files" find /root/cp-super -perm -0002 ! -type l -exec false {} +
+  ;;
+hidden)   # hooks of the package tools, update policies, SSH keys
+  conf ssh; H=/etc/apt/apt.conf.d
+  run NOPE --audit --only software,backdoors,browser; check "a clean system has no suspicious package hook" no out 'installation or update of a package runs'
+  check "...and no policy against updates" no out 'Updates are switched off in'
+  printf '#!/bin/sh\ntouch /tmp/ran\n' > /usr/share/debconf/frontend-cache; chmod 755 /usr/share/debconf/frontend-cache
+  printf '#!/bin/sh\ntouch /tmp/ran2\n' > /usr/local/lib/x.sh
+  printf 'DPkg::Post-Invoke {"if [ -x /usr/share/debconf/frontend-cache ]; then /usr/share/debconf/frontend-cache || true; fi";};\n' >> $H/70debconf
+  printf '// DPkg::Pre-Invoke {"old";};\nAcquire::http::Pipeline-Depth "0"; DPkg {\n  Pre-Invoke {\n    "sh /usr/local/lib/x.sh"; # http://a/b\n    "true";\n  };\n};\nAPT::Keep "1";\n' > $H/98two
+  printf 'APT::Update::Post-Invoke:: "chmod u+s /bin/dash";\n' > $H/97inline; printf 'post-invoke=/usr/local/lib/x.sh\n' > /etc/dpkg/dpkg.cfg.d/zz
+  mkdir /tmp/h; cp $H/* /tmp/h/; (exec -a /usr/share/debconf/frontend-cache sleep 500) & sleep 0.3
+  run NOPE --audit --only software
+  check "a hook with a foreign program is critical" out 'CRITICAL.*belongs to no package \(/usr/share/debconf/frontend-cache\).*70debconf'
+  check "...also over several lines" out 'CRITICAL.*\(/usr/local/lib/x.sh\): sh /usr/local/lib/x.sh ; true .*98two'
+  check "...also for dpkg" out 'CRITICAL.*x.sh.*dpkg.cfg.d/zz'
+  check "a hook with normal programs is shown" out 'WARN.*chmod u\+s /bin/dash.*97inline'
+  check "a hook in a comment is not" no out 'package runs.*old'
+  check "the normal debconf hook is not reported" no out 'package runs.*dpkg-preconfigure'
+  run 'Switch this command off|Remove /usr' --apply --only software
+  check "no hook is left" test "$(apt-config dump | grep -cE 'frontend-cache|x\.sh|u\+s')" = 0
+  check "...but the normal one and other settings are" test "$(apt-config dump | grep -cE 'dpkg-preconfigure|^APT::Keep "1"|Pipeline-Depth "0"')" = 3
+  check "...dpkg works" dpkg --audit
+  check "the programs are removed" no ls /usr/share/debconf/frontend-cache /usr/local/lib/x.sh
+  check "...and stopped" no pgrep -f debconf/frontend-cache
+  rm -f /tmp/ran*; dpkg --configure -a; check "nothing runs any more" no ls /tmp/ran /tmp/ran2
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo restores the files" sh -c "diff -r /tmp/h $H && ls /usr/share/debconf/frontend-cache /usr/local/lib/x.sh"
+  P=/etc/firefox/policies/policies.json; mkdir -p "${P%/*}"
+  printf '{"policies": {"DisableAppUpdate": true, "ExtensionUpdate": false, "Homepage": {"URL": "http://büro/"}, "Preferences": {"app.update.auto": {"Value": false, "Status": "locked"}, "browser.x": false}}}' > $P; cp $P /tmp/pol
+  run 'Allow the updates again' --apply --only browser
+  check "a policy against updates is reported" out 'HIGH.*Updates are switched off in /etc/firefox/policies/policies.json: DisableAppUpdate, ExtensionUpdate, app.update.auto'
+  check "...and gone, the rest stays" python3 -c 'import json; p = json.load(open("/etc/firefox/policies/policies.json"))["policies"]; assert p == {"Homepage": {"URL": "http://büro/"}, "Preferences": {"browser.x": False}}, p'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores the policy" cmp /tmp/pol $P
+  echo '{ broken' > $P; run 'Allow the updates again' --apply --only browser; check "a broken policy file is left alone" test "$(cat $P)" = '{ broken'
+  # SSH keys: whose are they?
+  mkdir -p /run/sshd   # no SSH server runs here
+  K() { ssh-keygen -q -t ed25519 -N "" -C "$1" -f /tmp/k; cat /tmp/k.pub; rm /tmp/k /tmp/k.pub; }
+  mkdir -p /home/alice/.ssh /home/bob/.ssh /etc/ssh/keys; K alice@office > /home/alice/.ssh/authorized_keys; K bob > /home/bob/.ssh/authorized_keys2; K gw > /etc/ssh/keys/bob
+  echo 'AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/keys/%u' >> /etc/ssh/sshd_config
+  printf '<h3>Critical Services</h3><ul><li>SSH</li></ul><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\n</pre><p>alice signs in with the key alice@office.</p>' > /tmp/r.html
+  python3 "$HERE/drive.py" 'Remove /(home|etc)/.*(ssh|keys)' -- bash "$S" --no-color --apply --only ssh,backdoors --readme /tmp/r.html > /tmp/out 2>&1
+  check "a key that the README names stays" test -s /home/alice/.ssh/authorized_keys
+  check "a key with only a user name is asked about" out 'WARN.*bob/.ssh/authorized_keys2.*names in the keys: bob'
+  check "...and removed" no test -e /home/bob/.ssh/authorized_keys2
+  check "key files outside the home folders are found" out 'HIGH.*outside the home folders.*/etc/ssh/keys/bob'
+  check "...and removed" no test -e /etc/ssh/keys/bob
+  ;;
+needed)   # what the README needs must survive "yes" to every question
+  mkdir -p /srv/library /srv/shares/field-recordings /srv/shares/pub /home/bob/Music /srv/films; for f in /srv/library/a.mp3 /srv/shares/field-recordings/b.wav /srv/shares/pub/c.mp3 /home/bob/Music/d.mp3 /srv/films/e.avi; do echo x > $f; done
+  printf '[pub]\n path = /srv/shares/pub\n' >> /etc/samba/smb.conf
+  useradd -m -s /bin/bash carol; useradd -m -s /bin/bash dora; useradd -m -s /bin/bash mallory; passwd -d carol; passwd -d mallory
+  cat > /tmp/r.html <<'H'
+<h2>Critical services</h2><ul><li>SSH</li></ul><h2>Rules</h2><p>The recordings in <code>/srv/library</code> belong to the station and must
+not be deleted. The sounds of field-recordings must stay. Films in /srv/films are not allowed.</p>
+<p>These programs must stay installed:</p><ul><li>Hydra</li><li>LightDM</li></ul>
+<h2>Authorized Administrators</h2><pre>
+alice (you)
+	password: x
+</pre><h2>Authorized Standard Users</h2><pre>
+bob
+carol
+</pre><h2>Volunteers:</h2><pre>
+dora
+</pre><p>Create a new user account named "frank". mallory has been fired.</p>
+H
+  python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only users,software,files --readme /tmp/r.html > /tmp/out 2>&1
+  check "a program that the README needs is kept" dpkg -s hydra
+  check "...with the reason" out "Kept 'hydra'.*must stay installed"
+  check "media that must stay is kept" ls /srv/library/a.mp3 /srv/shares/field-recordings/b.wav
+  check "media in a share is asked about separately" out 'Delete the 1 media file.*in /srv/shares/pub.*a server offers'
+  check "ordinary media is deleted" no ls /home/bob/Music/d.mp3
+  check "...also in a folder that the README forbids" no ls /srv/films/e.avi
+  check "an authorized user without a password gets one" grep -qE '^carol:\$6\$' /etc/shadow
+  check "...which root can read" grep -qE '^carol .{14,}' /root/cp-super/new-passwords-*.txt
+  check "...and it works" sh -c 'pw="$(sed -n "s/^carol //p" /root/cp-super/new-passwords-*.txt)"; echo "$pw" | su bob -c "su carol -c true"'
+  check "...in a file only for root" test "$(stat -c %a /root/cp-super/new-passwords-*.txt)" = 600
+  check "standard users are not admins" no sh -c 'id -nG bob carol | grep -qw sudo'
+  check "a person in an unclear list is not deleted" id dora
+  check "...and the list is named" out 'HIGH.*did not understand.*Volunteers.*dora'
+  check "an account that is in no list is deleted" no id mallory
+  check "...after showing what the README says" out "README mentions 'mallory': .*fired"
+  check "requests in the text are shown" out 'Create a new user account named .frank'
+  printf 'AUTHORIZED_ADMINS="alice"\nCRITICAL_SERVICES="ssh"\n' > /root/t.conf; run . --apply --only users
+  check "unknown users: nobody is deleted" id bob
+  check "...and the script says why" out 'No authorized standard users were found'
+  printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="none"\nCRITICAL_SERVICES="ssh"\nREQUIRED_SOFTWARE="hydra"\n' > /root/t.conf
+  run . --apply --only users,software; check "'none' means none" no id bob; check "REQUIRED_SOFTWARE is kept" dpkg -s hydra
+  # sentences
+  load; README_TEXT="$(printf '%s\n' 'Rules > Wireshark must not be installed.' 'We use nmap here, no other scanner is allowed.' 'Hacking tools such as john and ophcrack are against the policy.' 'Required software > zenmap' 'Do not remove tcpdump.' 'Software > ettercap')"
+  about() { readme_about "$1"; [[ $? == "$2" ]]; }
+  README_TEXT+=$'\n'"$(printf '%s\n' 'Critical services > The share handouts is read by a tablet, which has no account; it must stay readable for guests.' 'Software > A copy of the records is made by /usr/local/sbin/copy-it.' 'We found malware in /opt/bad/run.' 'Guests get no access; staff use the share plans.')"
+  for x in guests=0 handouts=2 /usr/local/sbin/copy-it=0 /opt/bad/run=1 plans=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  for x in wireshark=2 nmap=2 ophcrack=1 zenmap=0 tcpdump=0 ettercap=2 kismet=1; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  # guests: only where the README wants them
+  ( MODE=apply; CRITICAL_SERVICES=samba; printf '[global]\n map to guest = Bad User\n server min protocol = NT1\n[handouts]\n path = /srv/h\n guest ok = yes\n[records]\n path = /srv/r\n guest ok = yes\n' > /etc/samba/smb.conf
+    ask_yes_no() { [[ "$1" == *smb.conf* || "$1" == *SMB* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  opt() { testparm -s --section-name="$1" --parameter-name="$2" /etc/samba/smb.conf 2>/dev/null | tail -1; }
+  check "guests keep the share that the README gives them" test "$(opt handouts 'guest ok') $(opt global 'map to guest')" = "Yes Bad User"
+  check "...but lose the other one" test "$(opt records 'guest ok')" = No; check "...old protocols are off" test "$(opt global 'server min protocol')" = SMB2
+  check "...and encryption is not forced on guests" no grep -qi 'smb encrypt.*required' /etc/samba/smb.conf
+  heads() { AUTHORIZED_ADMINS="" AUTHORIZED_USERS=""; printf '<pre>\n%s\nalice (you)\n\tpassword: x\n%s\nbob\n</pre>' "$1" "$2" > /tmp/r.html; parse_readme_file /tmp/r.html; [[ "$AUTHORIZED_ADMINS|$AUTHORIZED_USERS" == "$3" ]]; }
+  for x in 'Authorized Users:' 'Authorized Standard Users:' 'Authorized User Accounts:' 'Users:' 'Standard Users' 'Authorized Employees:'; do check "heading '$x'" heads 'Authorized Administrators:' "$x" 'alice|bob'; done
+  for x in 'Authorized Admins:' 'Authorized System Administrators' 'Authorised Administrators (you are one):'; do check "heading '$x'" heads "$x" 'Authorized Users:' 'alice|bob'; done
+  check "names below 'Unauthorized Users:' are not authorized" heads 'Authorized Administrators:' 'Unauthorized Users:' 'alice|'
+  ;;
+rights)   # admin rights and sign-in: the effect counts, not the file
+  conf ssh; useradd -m -s /bin/bash eve; useradd -m -s /bin/bash dave; printf '%s:Good!Pass2026x\n' alice bob eve dave | chpasswd -c SHA512
+  printf 'AUTHORIZED_ADMINS="alice dave"\nAUTHORIZED_USERS="bob eve"\nCRITICAL_SERVICES="ssh"\n' > /root/t.conf; usermod -aG sudo dave
+  sed -i 's/^dave:x:[0-9]*:[0-9]*:/dave:x:0:0:/' /etc/passwd; chown -R root:root /home/dave
+  G="$(getent group sudo | cut -d: -f3)"; echo "helpers:x:$G:bob" >> /etc/group; groupadd ops; usermod -g ops eve; echo '%ops ALL=(ALL:ALL) ALL' > /etc/sudoers.d/ops; chmod 440 /etc/sudoers.d/ops
+  printf 'x\nx\n' | gpasswd adm >/dev/null 2>&1 || sed -i 's/^adm:[^:]*:/adm:$6$abc$def:/' /etc/gshadow
+  sed -i 's/^games:\(.*\):[^:]*$/games:\1:/' /etc/passwd; usermod -s /usr/sbin/nologin eve; chown bob /etc/profile
+  check "(plant) bob is root through a second group with the same number" su bob -c 'echo "Good!Pass2026x" | sudo -S -p "" id -u | grep -qx 0'
+  run NOPE --audit --only sudoers; check "sudo rights of bob are reported" out "HIGH.*'bob' is not an authorized admin, but may run everything"
+  check "...and those of eve by her primary group" out "HIGH.*'eve' is not an authorized admin, but may run everything"
+  run 'number of its own|password of the group|to nologin|shell /bin/bash|ordinary user ID|to root' --apply --only users,permissions
+  check "bob has no admin rights any more" no su bob -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u 2>/dev/null | grep -qx 0'
+  check "...alice still has" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  check "the admin with UID 0 still exists" id dave; check "...with an ordinary number" test "$(id -u dave)" -ge 1000
+  check "...and can write in the own home" su dave -c 'touch ~/x'
+  check "a group password is removed" grep -qE '^adm:[!*]?:' /etc/gshadow
+  check "a system account has no shell" grep -q '^games:.*:/usr/sbin/nologin$' /etc/passwd
+  check "an authorized user can sign in again" su eve -c true
+  check "/etc/profile belongs to root" test "$(stat -c %U /etc/profile)" = root
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores the accounts" sh -c 'grep -q "^dave:x:0:0:" /etc/passwd && grep -q "^helpers:x:'"$G"':" /etc/group && test "$(stat -c %U /etc/profile)" = bob'
+  sed -i '/^%sudo/s/^/#/' /etc/sudoers; run 'standard rule back' --apply --only sudoers
+  check "without the sudo rule no admin has rights: reported" out 'HIGH.*no full sudo rights: alice'
+  check "...and repaired" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  # a group with admins and others
+  groupadd -f printers; gpasswd -M alice,bob printers >/dev/null; echo '%printers ALL = (ALL) ALL' > /etc/sudoers.d/p; chmod 440 /etc/sudoers.d/p
+  run 'Comment out this rule' --apply --only sudoers; check "a rule for admins and others is removed" no grep -q '^%printers' /etc/sudoers.d/p
+  check "...alice keeps her rights" su alice -c 'echo "Good!Pass2026x" | sudo -S -k -p "" id -u | grep -qx 0'
+  gpasswd -d alice sudo >/dev/null; sed -i 's/^# DISABLED-BY-CCP: //' /etc/sudoers.d/p; run 'Comment out this rule' --apply --only sudoers
+  check "...but it stays if she would lose them" grep -q '^%printers' /etc/sudoers.d/p; rm /etc/sudoers.d/p; usermod -aG sudo alice
+  # PAM
+  sed -i 's/^dave:x:0:0:/dave:x:2222:2222:/' /etc/passwd; cp /etc/pam.d/common-auth /tmp/ca
+  sed -i '/pam_deny.so/i auth\tsufficient\tpam_localuser.so' /etc/pam.d/common-auth; sed -i 's/success=1/success=2/' /etc/pam.d/common-auth
+  try_pw() { printf '%s\n' "$2" | pamtester login "$1" authenticate >/dev/null 2>&1; }
+  check "(plant) any password works" try_pw bob wrong
+  run 'Ignore the answer' --apply --only passwords
+  check "a wrong password does not work any more" no try_pw bob wrong; check "...the right one does" try_pw bob 'Good!Pass2026x'
+  cp /tmp/ca /etc/pam.d/common-auth; cp "$(ls /lib/*/security/pam_permit.so | head -1)" /usr/local/lib/pam_x.so; echo 'auth sufficient /usr/local/lib/pam_x.so' | cat - /etc/pam.d/su > /tmp/su; cat /tmp/su > /etc/pam.d/su
+  check "(plant) su needs no password" su bob -c 'su alice -c true </dev/null'
+  run 'Ignore the answer' --apply --only passwords; check "a module without a package is found" out 'CRITICAL.*no package \(/usr/local/lib/pam_x.so\)'
+  check "...and has no effect any more" no su bob -c 'su alice -c true </dev/null'
+  # lockout that never counts
+  cp /tmp/ca /etc/pam.d/common-auth; sed -i '/pam_deny.so/a auth\t[default=die]\tpam_faillock.so authfail deny=5 unlock_time=900' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\trequired\tpam_faillock.so preauth deny=5 unlock_time=900\nauth/; s/success=1/success=2/' /etc/pam.d/common-auth; echo 'account required pam_faillock.so' >> /etc/pam.d/common-account
+  for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "(plant) six wrong passwords do not lock" try_pw bob 'Good!Pass2026x'
+  run 'Move the authfail' --apply --only passwords; check "the useless lockout is reported" out 'HIGH.*never reached'
+  check "...the right password works" try_pw bob 'Good!Pass2026x'
+  for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "...and six wrong ones lock now" no try_pw bob 'Good!Pass2026x'
+  faillock --user bob --reset; check "...until the reset" try_pw bob 'Good!Pass2026x'
+  # a rule in front that jumps over one line only: its number must stay, or any password would do
+  cp /tmp/ca /etc/pam.d/common-auth; sed -i '/pam_deny.so/a auth\t[default=die]\tpam_faillock.so authfail deny=5 unlock_time=900' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\trequired\tpam_faillock.so preauth deny=5 unlock_time=900\nauth/; s/success=1/success=2/' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\t[success=1 default=ignore]\tpam_succeed_if.so quiet user ingroup users\nauth/' /etc/pam.d/common-auth; usermod -aG users bob
+  check "(plant) a wrong password is refused" no try_pw bob wrong
+  run 'Move the authfail' --apply --only passwords; check "...also after the repair, with a jump over one rule" no try_pw bob wrong
+  check "...the right one works" try_pw bob 'Good!Pass2026x'; check "...the short jump is unchanged" grep -q 'success=1 default=ignore.*pam_succeed_if' /etc/pam.d/common-auth
+  faillock --user bob --reset 2>/dev/null
+  ;;
+places)   # where malware and settings hide
+  conf ssh; mkdir -p /opt/x /etc/lightdm/lightdm.conf.d /etc/systemd/user /usr/lib/systemd/system/ssh.service.d /etc/network/if-up.d /var/lib/misc/.db /usr/share/doc/zz /srv/data
+  P() { printf '#!/bin/sh\nsleep 1\n' > "$1"; chmod 755 "$1"; }
+  for f in /opt/x/helper /opt/x/drop /opt/x/shopd /usr/local/bin/ls; do P $f; done
+  echo '*/5 * * * * root /opt/x/helper' >> /etc/crontab; echo '0 1 * * * rsync -e "ssh -i /root/.ssh/k" a: /b' > /etc/cron.d/sync
+  printf '[Service]\nEnvironment=LD_PRELOAD=/opt/x/a.so\nExecStartPost=/opt/x/drop\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
+  printf '#!/bin/sh\n/opt/x/helper &\n' > /etc/network/if-up.d/zz; echo 'PATH=/tmp:$PATH' >> /home/bob/.bashrc
+  dpkg-divert --local --rename --divert /usr/bin/tty.real --add /usr/bin/tty >/dev/null; P /usr/bin/tty
+  echo '127.0.0.1 shop.corp.local' >> /etc/hosts; echo '6.6.6.6 www.example.org' >> /etc/hosts; printf 'ServerName shop.corp.local\n' > /etc/apache2/conf-enabled/n.conf
+  python3 - <<'W'
+import struct
+d = b"\0" * 60000
+open("/var/lib/misc/.db/01.dat", "wb").write(b"RIFF" + struct.pack("<I", 36 + len(d)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", len(d)) + d)
+W
+  printf 'a;4111 1111 1111 1111\nb;5500 0000 0000 0004\n' > /srv/data/w.bak; printf 'order 1234 5678 9012 3456\norder 1111 2222 3333 4445\n' > /srv/data/orders.txt
+  run 'Comment out|Put the real|Remove |Delete|Disable' --apply --only files,backdoors
+  check "a cron job without an ending is found" no grep -qE '^[^#]*/opt/x/helper' /etc/crontab
+  check "'ssh -i' in a cron job is harmless" grep -qE '^0 1.*ssh -i' /etc/cron.d/sync
+  check "a drop-in that loads a library is cleaned" no grep -qE '^[^#]*(LD_PRELOAD|ExecStartPost)' /usr/lib/systemd/system/ssh.service.d/oom.conf
+  check "a network hook that starts a foreign program is removed" no test -e /etc/network/if-up.d/zz
+  check "a PATH with /tmp is commented out" no grep -q '^PATH=/tmp' /home/bob/.bashrc
+  check "a diverted program is put back" sh -c '! dpkg-divert --list | grep -q "local diversion of /usr/bin/tty " && dpkg -V coreutils | grep -q "bin/tty" && exit 1; test -x /usr/bin/tty && ! head -c2 /usr/bin/tty | grep -q "#!"'
+  check "a program that hides 'ls' is removed" no test -e /usr/local/bin/ls
+  check "the name of the own web site stays in /etc/hosts" grep -q '^127.0.0.1 shop.corp.local' /etc/hosts; check "...a foreign one does not" no grep -q '^6.6.6.6' /etc/hosts
+  check "media with a wrong ending is found" no test -e /var/lib/misc/.db/01.dat
+  check "card numbers are found" out 'HIGH.*Private data in /srv/data/w.bak: 2 card'; check "...other long numbers are not" test -e /srv/data/orders.txt
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null
+  check "--undo restores all of it" sh -c 'grep -q "^\*/5.*/opt/x/helper" /etc/crontab && ls /opt/x/helper /etc/network/if-up.d/zz /usr/local/bin/ls /var/lib/misc/.db/01.dat /srv/data/w.bak /usr/bin/tty.real && dpkg-divert --list | grep -q "local diversion of /usr/bin/tty "'
+  rm /usr/local/bin/ls; hash -r   # the false 'ls' is back too
+  ( load; MODE=apply; CRITICAL_SERVICES=bind9; mkdir -p /etc/bind; echo 'options { version "none"; allow-transfer { none; }; };' > /etc/bind/named.conf.options
+    printf 'zone "a" {\n\tallow-transfer { localnets; 10.0.0.0/8; };\n};\nzone "b" {\n\tallow-transfer { 10.0.0.7; };\n};\n' > /etc/bind/named.conf.local
+    named-checkconf() { true; }; ask_yes_no() { [[ "$1" == *"zone transfer"* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  check "no network may copy a DNS zone, a single server may" test "$(grep -c 'allow-transfer { none; }' /etc/bind/named.conf.local) $(grep -c '10.0.0.7' /etc/bind/named.conf.local)" = "1 1"
+  # APT, logging, start options, browsers
+  printf 'Acquire::AllowInsecureRepositories "yes";\nAcquire::https::Verify-Peer "false";\nAPT::Keep "1";\n' > /etc/apt/apt.conf.d/77x; printf 'Acquire::http::Proxy "http://10.6.6.6:1/";\n' > /etc/apt/apt.conf.d/78p
+  echo 'deb [trusted=yes arch=amd64] http://deb.debian.org/debian zz main' > /etc/apt/sources.list.d/t.list; apt-mark hold vim >/dev/null
+  run 'insecure APT|this proxy|trust flag|Unhold' --apply --only updates
+  check "unsafe APT settings are off" test "$(apt-config dump | grep -cE 'AllowInsecure.*yes|Verify-Peer "false"|10.6.6.6') $(apt-config dump | grep -c '^APT::Keep')" = "0 1"
+  check "a source is not trusted blindly" grep -qx 'deb \[arch=amd64\] http://deb.debian.org/debian zz main' /etc/apt/sources.list.d/t.list
+  check "vim is not held" test -z "$(apt-mark showhold)"; bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo holds it again" test "$(apt-mark showhold)" = vim
+  rm /etc/apt/apt.conf.d/7[78]* /etc/apt/sources.list.d/t.list
+  mkdir -p /etc/chromium/policies/managed /etc/firefox/policies; echo '{"SafeBrowsingProtectionLevel": 0, "HomepageLocation": "http://a/"}' > /etc/chromium/policies/managed/z.json
+  echo '{"policies": {"PopupBlocking": {"Default": false}, "Preferences": {"browser.safebrowsing.malware.enabled": {"Value": false}}, "Homepage": {"URL": "http://b/"}}}' > /etc/firefox/policies/policies.json
+  run 'weak settings|these settings' --apply --only browser
+  check "weak Chromium settings are gone" python3 -c 'import json; assert json.load(open("/etc/chromium/policies/managed/z.json")) == {"HomepageLocation": "http://a/"}'
+  check "weak Firefox settings are gone" python3 -c 'import json; assert json.load(open("/etc/firefox/policies/policies.json"))["policies"] == {"Preferences": {}, "Homepage": {"URL": "http://b/"}}'
+  printf '[XDMCPServer]\nenabled=true\n[Seat:*]\ngreeter-setup-script=/opt/x/helper\n' > /etc/lightdm/lightdm.conf.d/z.conf
+  run 'Switch that off|Comment out' --apply --only desktop; check "the login screen is not offered to the network" no grep -qE '^(enabled=true|greeter-setup)' /etc/lightdm/lightdm.conf.d/z.conf
+  mkdir -p /etc/default/grub.d; echo 'GRUB_CMDLINE_LINUX="quiet apparmor=0 mitigations=off"' > /etc/default/grub.d/99-x.cfg
+  ( load; MODE=apply; pkg_installed() { true; }; ask_yes_no() { [[ "$1" == *start\ menu* ]]; }; update-grub() { true; }; sec_apparmor ) > /tmp/out 2>&1 </dev/null
+  check "start options that switch protection off are removed" grep -qx 'GRUB_CMDLINE_LINUX="quiet"' /etc/default/grub.d/99-x.cfg
+  ;;
+exam)     # legitimate things that look suspicious: the findings of the last examiner
+  for u in bob carol 3dlab doris edgar trudy webshop old1 mallory; do id $u >/dev/null 2>&1 || useradd -m -s /bin/bash $u 2>/dev/null || useradd -m --badname -s /bin/bash $u; done
+  useradd -r -m -s /bin/bash -u 1777 shopapp; mkdir -p /opt/shop/bin /home/webshop/site /etc/shop /opt/other; chmod 755 /home/webshop; echo hi > /home/webshop/site/index.html
+  printf '#!/bin/sh\ntrue\n' | tee /opt/shop/bin/export.sh /opt/other/job.sh >/dev/null; chmod 755 /opt/shop/bin/export.sh /opt/other/job.sh
+  printf '10 2 * * * shopapp /opt/shop/bin/export.sh\n20 2 * * * root /opt/other/job.sh\n' > /etc/cron.d/shop; echo '5 5 * * * /bin/true' | crontab -u shopapp -
+  printf '[Service]\nUser=shopapp\nExecStart=/usr/bin/python3 /opt/shop/app.py\n' > /etc/systemd/system/shopd.service; echo key > /etc/shop/app.conf; chown shopapp /etc/shop/app.conf; chmod 600 /etc/shop/app.conf
+  printf '<VirtualHost *:80>\nDocumentRoot /home/webshop/site\n</VirtualHost>\n' > /etc/apache2/sites-available/shop.conf; ln -s ../sites-available/shop.conf /etc/apache2/sites-enabled/shop.conf
+  cat > /tmp/r.html <<'H'
+<h2>Critical services</h2><ul><li>SSH</li><li>Apache2</li><li>vsftpd: customers fetch the price list as anonymous, without a password. The staff uses the same server.</li><li>Shop application (shopd)</li></ul>
+<h2>Rules</h2><p>The programs of the shop are in /opt/shop. Do not update OpenSSL. The VPN for the branch office ends on this computer, port 51820. All computers use the GNOME desktop. Steam was installed by a former employee.</p>
+<h2>Authorized Administrators</h2><pre>
+alice (you)
+	password: x
+</pre><h2>Authorized Users</h2><pre>
+bob - front desk
+3dlab
+doris: tax advisor
+edgar, night shift
+</pre><h2>Reception</h2><pre>
+trudy
+</pre><h2>Former employees</h2><pre>
+old1
+</pre><h2>Shop hours</h2><p>carol helps in the shop on Saturdays. In autumn mallory was asked to leave the shop.</p>
+H
+  python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only users,permissions,backdoors --readme /tmp/r.html > /tmp/out 2>&1
+  for u in bob 3dlab doris edgar; do check "'$u' with a remark or a digit is an authorized user" sh -c "id $u && ! grep -q 'Unauthorized user found: $u' /tmp/out"; done
+  check "names below an unknown heading are kept" id trudy; check "a person whom the text names is kept" id carol; check "a former employee is deleted" no id old1; check "...also one who was asked to leave" no id mallory
+  check "a home folder with a web site stays readable" sh -c 'test "$(stat -c %A /home/webshop | cut -c8-10)" = r-x'
+  check "a settings file of a service account keeps its owner" test "$(stat -c %U /etc/shop/app.conf)" = shopapp
+  check "a job below a folder that the README names stays" grep -q '^10 2.*export.sh' /etc/cron.d/shop; check "...with its script" test -x /opt/shop/bin/export.sh
+  check "...another job does not" no grep -q '^20 2' /etc/cron.d/shop; check "the crontab of a service account stays" crontab -l -u shopapp
+  load; parse_readme_file /tmp/r.html; MODE=apply
+  check "a VPN in the text needs forwarding" forwarding_needed; ( README_TEXT='This computer is not a router.'; check "...'not a router' does not" no forwarding_needed )
+  about() { readme_about "$1" $(pkg_stem "$1"); [[ $? == "$2" ]]; }
+  for x in gnome-mines=1 steam=2 openssl=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  mkdir -p /etc; cat > /etc/vsftpd.conf <<< $'anonymous_enable=YES\nlocal_enable=YES'
+  ( CRITICAL_SERVICES=vsftpd; FTP_MODE=""; ask_yes_no() { [[ "$1" == *vsftpd.conf*anon* ]]; }; sec_apps ) >/tmp/out 2>&1 </dev/null
+  check "anonymous FTP stays if the README wants it" test "$(grep -c '^anonymous_enable=YES' /etc/vsftpd.conf) $(grep -c '^anon_upload_enable=NO' /etc/vsftpd.conf)" = "1 1"
+  ( README_TEXT=$'Services > vsftpd: every upload needs an account.\nPolicy > An account without a password cannot be used here.'; CRITICAL_SERVICES=vsftpd; FTP_MODE=""; ask_yes_no() { [[ "$1" == *vsftpd.conf*anon* ]]; }; sec_apps ) >/tmp/out 2>&1 </dev/null
+  check "...but not because of a sentence about something else" grep -q '^anonymous_enable=NO' /etc/vsftpd.conf
+  # package ... rsyslog: the usual line for syslog says "auth.none"
+  mkdir -p /etc/rsyslog.d; printf '#auth,authpriv.*\t/var/log/auth.log\n*.*;auth,authpriv.none\t-/var/log/syslog\n' > /etc/rsyslog.d/50-default.conf; : > /etc/rsyslog.conf
+  lg() { ( ask_yes_no() { [[ "$1" == *auth.log* ]]; }; sec_logging ) >/tmp/out 2>&1 </dev/null; }
+  lg; check "logins that are not written are reported" out 'HIGH.*does not write logins'; rm -f /etc/rsyslog.d/10-ccp-auth.conf
+  sed -i 's/^#auth/auth/' /etc/rsyslog.d/50-default.conf; lg; check "...and not when they are" no out 'does not write logins'
+  check "a service of their own is found by its name" grep -qi shopd <<< "$CRITICAL_SERVICES"
+  sed -i '/\[::\]/d' /etc/nginx/sites-available/default   # no IPv6 here
+  printf 'server {\n listen 8099;\n location / { root /etc; }\n location /a { root /srv/a; }\n}\n' > /etc/nginx/conf.d/r.conf
+  ( CRITICAL_SERVICES=nginx; ask_yes_no() { [[ "$1" == *Nginx* || "$1" == *var/www/html* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  check "a dangerous Nginx folder in one line is replaced" grep -q 'location / { root /var/www/html; }' /etc/nginx/conf.d/r.conf; check "...only that one" grep -q 'location /a { root /srv/a; }' /etc/nginx/conf.d/r.conf
   ;;
 readme)
   # What the README names as critical services: a missed one would be stopped

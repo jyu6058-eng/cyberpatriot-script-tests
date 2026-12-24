@@ -40,6 +40,19 @@ The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in
     sudo bash scripts/ccp-script.sh --apply     # asks before each change
     sudo bash scripts/ccp-script.sh --undo RUN_ID
 
+It reads the README on the Desktop. Check the lists it prints before you answer the first question: they decide which
+accounts, services and programs are protected. If it misreads something, write the lists yourself and add `--config FILE`:
+
+    AUTHORIZED_ADMINS="alice dave"
+    AUTHORIZED_USERS="bob carol"
+    CRITICAL_SERVICES="ssh apache2 samba"
+    REQUIRED_SOFTWARE="nmap"          # must stay, although it looks forbidden
+    EXTRA_PORTS="8080/tcp"            # must stay open in the firewall
+
+An empty list means "not known": then no account is offered for deletion and no service for stopping. Write `none` if the
+README really names none. "Kept, the README says ..." and "The README mentions it: ..." show the sentence a decision rests
+on. Read it: the script does not understand every sentence. Sign in from a second terminal before you close the first one.
+
 `tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
 Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with
 systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered: a real
