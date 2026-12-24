@@ -3898,7 +3898,11 @@ sec_permissions() {
     for f in "${ww_files[@]}"; do
       finding HIGH "World-writable file: $f"
     done
-    filter_by_readme ww_files
+    # A program runs just as well when strangers cannot change it. Only a file with data may be meant for everybody
+    local ww_prog=() ww_data=()
+    for f in "${ww_files[@]}"; do if [[ -x "$f" ]]; then ww_prog+=("$f"); else ww_data+=("$f"); fi; done
+    filter_by_readme ww_data
+    ww_files=("${ww_prog[@]}" "${ww_data[@]}")
     if (( ${#ww_files[@]} > 0 )) && ask_yes_no "Remove world-writable bit (chmod o-w) on ${#ww_files[@]} listed file(s)?" "$RISK"; then
       for f in "${ww_files[@]}"; do record_mode "$f"; if [[ -x "$f" && "$(stat -c %G "$f")" == root ]]; then try chmod go-w "$f"; else try chmod o-w "$f"; fi; done
       finding FIXED "Removed world-writable bit on ${#ww_files[@]} file(s)."

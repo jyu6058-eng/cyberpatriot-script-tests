@@ -794,12 +794,13 @@ second)   # findings of the second review of the README protection
   check "no cron job" no grep -q '^\*' /etc/cron.d/hk; check "no hook, also not in the included file" no sh -c 'apt-config dump | grep -q bin/hk'
   printf '[Service]\nExecStartPre=/usr/local/bin/gone\n' > /usr/lib/systemd/system/ssh.service.d/o.conf; run NOPE --audit --only backdoors; check "a start command that does not exist is reported" out 'HIGH.*cannot start.*/usr/local/bin/gone'; rm -r /usr/lib/systemd/system/ssh.service.d
   # paths that the README names: no question may remove them silently
-  mkdir -p /opt/scan /srv/pub; for f in /opt/scan/nmap /home/bob/.sync.sh /usr/local/bin/rep; do printf '#!/bin/sh\n' > $f; chmod 755 $f; done; echo x > /srv/pub/plan.xlsm; echo x > /srv/pub/other.xlsm; echo l > /srv/pub/list.txt; chmod 666 /srv/pub/list.txt; echo 1 > /srv/pub/x.txt; chmod 666 /srv/pub/x.txt
+  mkdir -p /opt/scan /srv/pub; for f in /opt/scan/nmap /home/bob/.sync.sh /usr/local/bin/rep; do printf '#!/bin/sh\n' > $f; chmod 755 $f; done; echo x > /srv/pub/plan.xlsm; echo x > /srv/pub/other.xlsm; echo l > /srv/pub/list.txt; chmod 666 /srv/pub/list.txt; echo 1 > /srv/pub/x.txt; chmod 666 /srv/pub/x.txt; chmod 777 /usr/local/bin/rep
   echo '5 5 * * * root /usr/local/bin/rep' > /etc/cron.d/rep
   printf '<h2>Critical services</h2><ul><li>SSH</li></ul><h2>Notes</h2><p>The scanner /opt/scan/nmap must stay. The file /srv/pub/plan.xlsm must stay. /home/bob/.sync.sh must not be deleted. Guests write into /srv/pub/list.txt. The report is made by /usr/local/bin/rep every night. backup01 logs in over SSH as root with a key.</p><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\ncarol\nerin\nfrank\nmallory\n</pre>' > /tmp/r.html
   python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only permissions,ssh,files,backdoors --readme /tmp/r.html > /tmp/out 2>&1
   check "files that the README names stay" ls /opt/scan/nmap /home/bob/.sync.sh /srv/pub/plan.xlsm /usr/local/bin/rep; check "...others do not" no test -e /srv/pub/other.xlsm
   check "a file for guests stays writable" test "$(stat -c %a /srv/pub/list.txt)" = 666; check "...another does not" test "$(stat -c %a /srv/pub/x.txt)" = 664
+  check "a needed program loses the write right for everybody" test "$(stat -c %a /usr/local/bin/rep)" = 755
   check "the nightly job stays" grep -q '^5 5' /etc/cron.d/rep; check "root can sign in with a key only" grep -qx 'PermitRootLogin prohibit-password' /etc/ssh/sshd_config
   check "a wrong path to the README is an error" no bash "$S" --audit --only kernel --readme /tmp/nothing.html
   # lockout without a line that refuses
