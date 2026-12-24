@@ -7,7 +7,7 @@
 set -uo pipefail
 LIVE=0; [[ "${1:-}" == live ]] && { LIVE=1; shift; }
 V="${1:-ubuntu24}"; REPO="$(cd "$(dirname "$0")/../.." && pwd)"; SCRIPT="$(realpath "${2:-$REPO/scripts/ccp-script.sh}")"
-TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places readme unit)
+TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places exam readme unit)
 PKGS="python3 sudo procps iproute2 cron libpam-pwquality cracklib-runtime pamtester openssh-server apache2 nginx samba dovecot-core ufw file gawk vim lightdm lightdm-gtk-greeter hydra netcat-openbsd"
 SETUP=""
 case "$V" in
@@ -39,7 +39,7 @@ D
   # No network, and no --privileged: systemd gets its own cgroup, nothing of this computer
   live_group() {
     local n="ccp-live-$$-$1"
-    docker run -d --rm --name "$n" --network none --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt seccomp=unconfined --security-opt writable-cgroups=true \
+    docker run -d --rm --name "$n" --network none --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE --security-opt seccomp=unconfined --security-opt writable-cgroups=true \
       --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec -v "$REPO:/repo:ro" -v "$SCRIPT:/s.sh:ro" -e SCRIPT=/s.sh "ccp-live:$V" >/dev/null || return 1
     for _ in $(seq 40); do [[ "$(docker exec "$n" systemctl is-system-running 2>/dev/null)" =~ running|degraded ]] && break; sleep 1; done
     timeout 280 docker exec "$n" bash /repo/tests/linux/live.sh "$1"

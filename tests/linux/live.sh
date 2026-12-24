@@ -188,15 +188,18 @@ boot)     # what a restart would change, options outside sshd_config, and servic
   mkdir -p /opt/evil; sed 's/9000/9001/' /opt/shop/app.py > /opt/evil/e.py; sed 's~/opt/shop/app.py~/opt/evil/e.py~' /etc/systemd/system/shopd.service > /opt/evil/helperd.service; systemctl link /opt/evil/helperd.service
   sed 's/9000/9002/' /opt/shop/app.py > /usr/lib/openssh/relay; mkdir -p /usr/lib/systemd/system/ssh.service.d; sed -i '1i #!/usr/bin/python3\nimport os\nif os.fork(): os._exit(0)\nos.setsid()' /usr/lib/openssh/relay; chmod 755 /usr/lib/openssh/relay   # listens as "relay", not as python3
   printf '[Service]\nExecStartPost=-/usr/lib/openssh/relay\n' > /usr/lib/systemd/system/ssh.service.d/oom.conf
-  systemctl daemon-reload; systemctl enable --now shopd helperd; echo 'SSHD_OPTS="-o PermitRootLogin=yes"' > /etc/default/ssh; systemctl disable ufw; systemctl restart ssh; sleep 2
+  systemctl daemon-reload; systemctl enable --now shopd helperd; echo 'SSHD_OPTS="-o PermitRootLogin=yes -o Port=2200"' > /etc/default/ssh; systemctl disable ufw; systemctl restart ssh; sleep 2
   check "(plant) three programs listen" sh -c 'for p in 9000 9001 9002; do curl -s -o /dev/null 127.0.0.1:$p/ || exit 1; done'
-  run 'Enforce UFW|SSHD_OPTS|Harden /etc/ssh|Kill|Stop|Disable|Remove|delete|Comment out' --apply --only firewall,ssh,backdoors
+  run 'Enforce UFW|SSHD_OPTS|Harden /etc/ssh|Kill|Stop|Disable|Remove|delete|Comment out|Take these' --apply --only firewall,ssh,backdoors
   check "the critical service that is a script still runs" web 127.0.0.1:9000/ 200; check "...its port is open in the firewall" grep -q '^9000/tcp *ALLOW' < <(ufw status)
   sleep 3; check "a linked foreign service is gone for good" no web 127.0.0.1:9001/ 200; check "...also after a restart" no systemctl is-enabled helperd
   systemctl restart ssh; sleep 1; check "a program started by a drop-in of SSH is gone, also after restarting SSH" no web 127.0.0.1:9002/ 200; check "...SSH runs" active ssh
   check "SSH starts without options that win over its file" no sh -c 'tr "\0" " " < /proc/$(systemctl show -p MainPID --value ssh)/cmdline | grep -q PermitRootLogin'
+  check "...but on the port that was given there" sh -c 'ss -tlnH | grep -q ":2200 "'
   check "UFW starts at boot" systemctl is-enabled ufw
-  undo; sleep 2; check "--undo starts the foreign service again" web 127.0.0.1:9001/ 200
+  ufw allow 4444/tcp >/dev/null; ufw route allow in on lo out on lo >/dev/null; run 'Delete this rule' --apply --only firewall
+  check "extra rules are deleted, routed ones too" no grep -qE '4444|FWD' < <(ufw status); undo; check "...and come back with --undo" grep -q 4444 < <(ufw status); mv /root/cp-super/backups/"$(ls /root/cp-super/backups | tail -n1)" /tmp/
+  undo; sleep 2; check "UFW does not start at boot again after --undo" no systemctl is-enabled ufw; check "--undo starts the foreign service again" web 127.0.0.1:9001/ 200
   ;;
 *) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
 esac

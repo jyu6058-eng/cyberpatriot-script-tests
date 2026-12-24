@@ -647,6 +647,14 @@ rights)   # admin rights and sign-in: the effect counts, not the file
   check "...the right password works" try_pw bob 'Good!Pass2026x'
   for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "...and six wrong ones lock now" no try_pw bob 'Good!Pass2026x'
   faillock --user bob --reset; check "...until the reset" try_pw bob 'Good!Pass2026x'
+  # a rule in front that jumps over one line only: its number must stay, or any password would do
+  cp /tmp/ca /etc/pam.d/common-auth; sed -i '/pam_deny.so/a auth\t[default=die]\tpam_faillock.so authfail deny=5 unlock_time=900' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\trequired\tpam_faillock.so preauth deny=5 unlock_time=900\nauth/; s/success=1/success=2/' /etc/pam.d/common-auth
+  sed -i '0,/^auth/s//auth\t[success=1 default=ignore]\tpam_succeed_if.so quiet user ingroup users\nauth/' /etc/pam.d/common-auth; usermod -aG users bob
+  check "(plant) a wrong password is refused" no try_pw bob wrong
+  run 'Move the authfail' --apply --only passwords; check "...also after the repair, with a jump over one rule" no try_pw bob wrong
+  check "...the right one works" try_pw bob 'Good!Pass2026x'; check "...the short jump is unchanged" grep -q 'success=1 default=ignore.*pam_succeed_if' /etc/pam.d/common-auth
+  faillock --user bob --reset 2>/dev/null
   ;;
 places)   # where malware and settings hide
   conf ssh; mkdir -p /opt/x /etc/lightdm/lightdm.conf.d /etc/systemd/user /usr/lib/systemd/system/ssh.service.d /etc/network/if-up.d /var/lib/misc/.db /usr/share/doc/zz /srv/data
@@ -699,6 +707,57 @@ W
   mkdir -p /etc/default/grub.d; echo 'GRUB_CMDLINE_LINUX="quiet apparmor=0 mitigations=off"' > /etc/default/grub.d/99-x.cfg
   ( load; MODE=apply; pkg_installed() { true; }; ask_yes_no() { [[ "$1" == *start\ menu* ]]; }; update-grub() { true; }; sec_apparmor ) > /tmp/out 2>&1 </dev/null
   check "start options that switch protection off are removed" grep -qx 'GRUB_CMDLINE_LINUX="quiet"' /etc/default/grub.d/99-x.cfg
+  ;;
+exam)     # legitimate things that look suspicious: the findings of the last examiner
+  for u in bob carol 3dlab doris edgar trudy webshop old1 mallory; do id $u >/dev/null 2>&1 || useradd -m -s /bin/bash $u 2>/dev/null || useradd -m --badname -s /bin/bash $u; done
+  useradd -r -m -s /bin/bash -u 1777 shopapp; mkdir -p /opt/shop/bin /home/webshop/site /etc/shop /opt/other; chmod 755 /home/webshop; echo hi > /home/webshop/site/index.html
+  printf '#!/bin/sh\ntrue\n' | tee /opt/shop/bin/export.sh /opt/other/job.sh >/dev/null; chmod 755 /opt/shop/bin/export.sh /opt/other/job.sh
+  printf '10 2 * * * shopapp /opt/shop/bin/export.sh\n20 2 * * * root /opt/other/job.sh\n' > /etc/cron.d/shop; echo '5 5 * * * /bin/true' | crontab -u shopapp -
+  printf '[Service]\nUser=shopapp\nExecStart=/usr/bin/python3 /opt/shop/app.py\n' > /etc/systemd/system/shopd.service; echo key > /etc/shop/app.conf; chown shopapp /etc/shop/app.conf; chmod 600 /etc/shop/app.conf
+  printf '<VirtualHost *:80>\nDocumentRoot /home/webshop/site\n</VirtualHost>\n' > /etc/apache2/sites-available/shop.conf; ln -s ../sites-available/shop.conf /etc/apache2/sites-enabled/shop.conf
+  cat > /tmp/r.html <<'H'
+<h2>Critical services</h2><ul><li>SSH</li><li>Apache2</li><li>vsftpd: customers fetch the price list as anonymous, without a password. The staff uses the same server.</li><li>Shop application (shopd)</li></ul>
+<h2>Rules</h2><p>The programs of the shop are in /opt/shop. Do not update OpenSSL. The VPN for the branch office ends on this computer, port 51820. All computers use the GNOME desktop. Steam was installed by a former employee.</p>
+<h2>Authorized Administrators</h2><pre>
+alice (you)
+	password: x
+</pre><h2>Authorized Users</h2><pre>
+bob - front desk
+3dlab
+doris: tax advisor
+edgar, night shift
+</pre><h2>Reception</h2><pre>
+trudy
+</pre><h2>Former employees</h2><pre>
+old1
+</pre><h2>Shop hours</h2><p>carol helps in the shop on Saturdays. In autumn mallory was asked to leave the shop.</p>
+H
+  python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only users,permissions,backdoors --readme /tmp/r.html > /tmp/out 2>&1
+  for u in bob 3dlab doris edgar; do check "'$u' with a remark or a digit is an authorized user" sh -c "id $u && ! grep -q 'Unauthorized user found: $u' /tmp/out"; done
+  check "names below an unknown heading are kept" id trudy; check "a person whom the text names is kept" id carol; check "a former employee is deleted" no id old1; check "...also one who was asked to leave" no id mallory
+  check "a home folder with a web site stays readable" sh -c 'test "$(stat -c %A /home/webshop | cut -c8-10)" = r-x'
+  check "a settings file of a service account keeps its owner" test "$(stat -c %U /etc/shop/app.conf)" = shopapp
+  check "a job below a folder that the README names stays" grep -q '^10 2.*export.sh' /etc/cron.d/shop; check "...with its script" test -x /opt/shop/bin/export.sh
+  check "...another job does not" no grep -q '^20 2' /etc/cron.d/shop; check "the crontab of a service account stays" crontab -l -u shopapp
+  load; parse_readme_file /tmp/r.html; MODE=apply
+  check "a VPN in the text needs forwarding" forwarding_needed; ( README_TEXT='This computer is not a router.'; check "...'not a router' does not" no forwarding_needed )
+  about() { readme_about "$1" $(pkg_stem "$1"); [[ $? == "$2" ]]; }
+  for x in gnome-mines=1 steam=2 openssl=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  mkdir -p /etc; cat > /etc/vsftpd.conf <<< $'anonymous_enable=YES\nlocal_enable=YES'
+  ( CRITICAL_SERVICES=vsftpd; FTP_MODE=""; ask_yes_no() { [[ "$1" == *vsftpd.conf*anon* ]]; }; sec_apps ) >/tmp/out 2>&1 </dev/null
+  check "anonymous FTP stays if the README wants it" test "$(grep -c '^anonymous_enable=YES' /etc/vsftpd.conf) $(grep -c '^anon_upload_enable=NO' /etc/vsftpd.conf)" = "1 1"
+  ( README_TEXT=$'Services > vsftpd: every upload needs an account.\nPolicy > An account without a password cannot be used here.'; CRITICAL_SERVICES=vsftpd; FTP_MODE=""; ask_yes_no() { [[ "$1" == *vsftpd.conf*anon* ]]; }; sec_apps ) >/tmp/out 2>&1 </dev/null
+  check "...but not because of a sentence about something else" grep -q '^anonymous_enable=NO' /etc/vsftpd.conf
+  # package ... rsyslog: the usual line for syslog says "auth.none"
+  mkdir -p /etc/rsyslog.d; printf '#auth,authpriv.*\t/var/log/auth.log\n*.*;auth,authpriv.none\t-/var/log/syslog\n' > /etc/rsyslog.d/50-default.conf; : > /etc/rsyslog.conf
+  lg() { ( ask_yes_no() { [[ "$1" == *auth.log* ]]; }; sec_logging ) >/tmp/out 2>&1 </dev/null; }
+  lg; check "logins that are not written are reported" out 'HIGH.*does not write logins'; rm -f /etc/rsyslog.d/10-ccp-auth.conf
+  sed -i 's/^#auth/auth/' /etc/rsyslog.d/50-default.conf; lg; check "...and not when they are" no out 'does not write logins'
+  check "a service of their own is found by its name" grep -qi shopd <<< "$CRITICAL_SERVICES"
+  sed -i '/\[::\]/d' /etc/nginx/sites-available/default   # no IPv6 here
+  printf 'server {\n listen 8099;\n location / { root /etc; }\n location /a { root /srv/a; }\n}\n' > /etc/nginx/conf.d/r.conf
+  ( CRITICAL_SERVICES=nginx; ask_yes_no() { [[ "$1" == *Nginx* || "$1" == *var/www/html* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
+  check "a dangerous Nginx folder in one line is replaced" grep -q 'location / { root /var/www/html; }' /etc/nginx/conf.d/r.conf; check "...only that one" grep -q 'location /a { root /srv/a; }' /etc/nginx/conf.d/r.conf
   ;;
 readme)
   # What the README names as critical services: a missed one would be stopped
