@@ -82,7 +82,7 @@ sudoers)
   echo 'bob ALL=(ALL) NOPASSWD: ALL' > /opt/x/inc; echo '@include /opt/x/inc' >> /etc/sudoers
   chmod 440 /etc/sudoers.d/* /opt/x/inc
   check "(plant) bob has full sudo" grep -q 'NOPASSWD: ALL' < <(sudo -l -U bob)
-  run 'Sanitize' --apply --only sudoers
+  run 'Sanitize|Ask for a password in these' --apply --only sudoers
   check "no active NOPASSWD left" no grep -rqE '^[^#]*NOPASSWD|^#[0-9]+.*NOPASSWD' /etc/sudoers.d /opt/x/inc
   check "admin rule is kept, without NOPASSWD" grep -qE '^alice ALL=\(ALL\) ALL' /etc/sudoers.d/d_admin
   check "outside include is reported" out 'unusual place: /opt/x/inc'
@@ -585,8 +585,8 @@ H
   load; README_TEXT="$(printf '%s\n' 'Rules > Wireshark must not be installed.' 'We use nmap here, no other scanner is allowed.' 'Hacking tools such as john and ophcrack are against the policy.' 'Required software > zenmap' 'Do not remove tcpdump.' 'Software > ettercap')"
   about() { readme_about "$1"; [[ $? == "$2" ]]; }
   README_TEXT+=$'\n'"$(printf '%s\n' 'Critical services > The share handouts is read by a tablet, which has no account; it must stay readable for guests.' 'Software > A copy of the records is made by /usr/local/sbin/copy-it.' 'We found malware in /opt/bad/run.' 'Guests get no access; staff use the share plans.')"
-  for x in guests=0 handouts=2 /usr/local/sbin/copy-it=0 /opt/bad/run=1 plans=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
-  for x in wireshark=2 nmap=2 ophcrack=1 zenmap=0 tcpdump=0 ettercap=2 kismet=1; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  for x in guests=2 handouts=0 /usr/local/sbin/copy-it=0 /opt/bad/run=2 plans=0; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
+  for x in wireshark=1 nmap=2 ophcrack=2 zenmap=0 tcpdump=0 ettercap=2 kismet=1; do check "README about ${x%=*}: ${x#*=}" about "${x%=*}" "${x#*=}"; done
   # guests: only where the README wants them
   ( MODE=apply; CRITICAL_SERVICES=samba; printf '[global]\n map to guest = Bad User\n server min protocol = NT1\n[handouts]\n path = /srv/h\n guest ok = yes\n[records]\n path = /srv/r\n guest ok = yes\n' > /etc/samba/smb.conf
     ask_yes_no() { [[ "$1" == *smb.conf* || "$1" == *SMB* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
@@ -758,6 +758,150 @@ H
   printf 'server {\n listen 8099;\n location / { root /etc; }\n location /a { root /srv/a; }\n}\n' > /etc/nginx/conf.d/r.conf
   ( CRITICAL_SERVICES=nginx; ask_yes_no() { [[ "$1" == *Nginx* || "$1" == *var/www/html* ]]; }; sec_apps ) >/dev/null 2>&1 </dev/null
   check "a dangerous Nginx folder in one line is replaced" grep -q 'location / { root /var/www/html; }' /etc/nginx/conf.d/r.conf; check "...only that one" grep -q 'location /a { root /srv/a; }' /etc/nginx/conf.d/r.conf
+  ;;
+second)   # findings of the second review of the README protection
+  load; AUTHORIZED_ADMINS=alice
+  t() { README_TEXT="$3"; readme_about "$2" $(pkg_stem "$2"); check "sentence: $3 ($2)" test "${1/$?/}" != "$1"; }
+  t 1 wireshark 'Wireshark must be uninstalled.'; t 1 hydra 'Hydra must be purged.'; t 1 anydesk 'AnyDesk must be deleted from this computer.'; t 1 nikto 'Nikto needs to go.'
+  t 1 squid 'Squid must be disabled.'; t 1 nginx 'Nginx must be turned off.'; t "1 2" teamviewer 'TeamViewer is not licensed so remove it.'; t "1 2" nmap 'Nmap was used by the former team.'
+  t "1 2" john 'Please contact John if you need help.'; t 2 /usr/local/bin/helper 'We found a program at /usr/local/bin/helper. It is not ours.'; t 1 wireshark 'Wireshark must not be installed.'
+  t 1 nmap 'Tools such as Nmap or Zenmap are prohibited.'; t 1 23 'Rules > Port 23 must be closed.'; t 1 telnet 'Please remove telnet.'; t "1 2" vsftpd 'The old FTP server vsftpd is no longer needed.'
+  t 1 hydra 'Prohibited software > Hydra'; t "1 2" steam 'Steam was installed by a former employee.'; t 1 nmap 'Do not use Nmap.'; t 2 /opt/x/run 'Users reported a strange program in /opt/x/run.'
+  t 1 nmap 'Nobody may use Nmap.'; t "1 2" cups 'Printing must stay disabled, so CUPS has to be stopped.'; t 1 nmap 'Get rid of Nmap.'; t "1 2" samba 'Samba was replaced by the new file server.'
+  t 0 nmap 'These programs must stay installed: > Nmap'; t 0 nmap 'The administrators use Nmap for the monthly inventory.'; t 0 wireshark-qt 'Wireshark is needed by the network team.'
+  t 0 tcpdump 'Do not remove tcpdump.'; t 0 tcpdump 'Tcpdump must not be uninstalled.'; t 0 nmap 'Required software > Nmap'; t 0 /srv/library 'The recordings in /srv/library belong to the station and must not be deleted or changed.'
+  t 0 cups 'Printing (CUPS) is used too.'; t 0 /usr/local/sbin/backup 'A nightly backup is made by /usr/local/sbin/backup.'; t 0 openssl 'Do not update OpenSSL.'; t 0 nmap 'Nmap has to remain on this computer.'
+  t 2 /opt/shop/bin/x.sh 'The programs of the shop are in /opt/shop.'; t 0 john 'John the Ripper is required for the password check.'; t 0 8080 'The shop uses port 8080.'; t 0 nmap 'Please keep Nmap.'
+  t 0 guests 'The tablet has no account; the share must stay readable for guests.'; t 0 redis 'Redis must never be stopped.'; t 0 ettercap 'Ettercap may be used by the teachers.'
+  t 2 ettercap 'Software > Ettercap'; t "0 2" nmap 'We use Nmap here, no other scanner is allowed.'; t 2 nmap 'Nmap is a scanner.'
+  README_TEXT=""; H='<h2>Authorized Administrators</h2><pre>alice (you)</pre>'
+  is2() { [[ "$1" == "$2" ]]; }
+  L() { AUTHORIZED_USERS="" CRITICAL_SERVICES="" README_ODD="" README_SVC_ODD=""; printf '%b' "$H$1" > /tmp/r.html; parse_readme_file /tmp/r.html >/dev/null 2>&1; }
+  for u in carol erin frank mallory; do useradd -m -s /bin/bash $u; done
+  L '<p>Authorized Users: bob, carol and erin</p>'; check "a list with 'and' is read completely" is2 "$AUTHORIZED_USERS" "bob carol erin"
+  L '<p>Authorized Users: bob, carol and the new trainer</p>'; check "...what cannot be read is shown" grep -q 'new trainer' <<< "$README_ODD"
+  L '<h2>Authorized Users</h2><table><tr><th>Name</th><th>Login</th></tr><tr><td>Robert</td><td>bob</td></tr><tr><td>Caroline</td><td>carol</td></tr></table>'; check "a table with names and logins" is2 "$AUTHORIZED_USERS" "bob carol"
+  L '<h2>Authorized Users</h2><pre>\nbob\nfrank - no longer with us\nmallory (remove this account)\n</pre>'; check "people marked as gone are not authorized" is2 "$AUTHORIZED_USERS" "bob"
+  L '<h2>Critical Services</h2><ul><li>OpenSSH</li><li>FTP is not used any more</li><li>No web server is needed</li></ul>'; check "a service that is not wanted is not critical" is2 "${CRITICAL_SERVICES,,}" "openssh"
+  # one program with several starters: all of them have to go, or SSH does not start again
+  conf ssh; mkdir -p /usr/lib/systemd/system/ssh.service.d; printf '#!/bin/sh\ntrue\n' > /usr/local/bin/hk; chmod 755 /usr/local/bin/hk
+  printf 'DPkg::Post-Invoke {"/usr/local/bin/hk";};\n#include "/usr/share/misc/apt.inc";\n' > /etc/apt/apt.conf.d/77h; mkdir -p /usr/share/misc; echo 'APT::Update::Pre-Invoke {"/usr/local/bin/hk x";};' > /usr/share/misc/apt.inc
+  printf '[Service]\nExecStartPre=/usr/local/bin/hk\nTimeoutStartSec=90\n' > /usr/lib/systemd/system/ssh.service.d/o.conf; echo '* * * * * root /usr/local/bin/hk' > /etc/cron.d/hk
+  (exec -a /usr/local/bin/hk sleep 400) & sleep 0.2
+  run 'Switch this command off|Remove /usr/local/bin/hk too' --apply --only software; check "the driver is not killed, although its command line names the program" out 'Summary|CRITICAL: [0-9]+ '
+  check "the program is gone" no test -e /usr/local/bin/hk; check "...and does not run" no pgrep -xf '/usr/local/bin/hk 400'
+  check "no unit starts it any more" no grep -q '^ExecStartPre' /usr/lib/systemd/system/ssh.service.d/o.conf; check "...the rest of the file stays" grep -q '^TimeoutStartSec' /usr/lib/systemd/system/ssh.service.d/o.conf
+  check "no cron job" no grep -q '^\*' /etc/cron.d/hk; check "no hook, also not in the included file" no sh -c 'apt-config dump | grep -q bin/hk'
+  printf '[Service]\nExecStartPre=/usr/local/bin/gone\n' > /usr/lib/systemd/system/ssh.service.d/o.conf; run NOPE --audit --only backdoors; check "a start command that does not exist is reported" out 'HIGH.*cannot start.*/usr/local/bin/gone'; rm -r /usr/lib/systemd/system/ssh.service.d
+  # paths that the README names: no question may remove them silently
+  mkdir -p /opt/scan /srv/pub; for f in /opt/scan/nmap /home/bob/.sync.sh /usr/local/bin/rep; do printf '#!/bin/sh\n' > $f; chmod 755 $f; done; echo x > /srv/pub/plan.xlsm; echo x > /srv/pub/other.xlsm; echo l > /srv/pub/list.txt; chmod 666 /srv/pub/list.txt; echo 1 > /srv/pub/x.txt; chmod 666 /srv/pub/x.txt; chmod 777 /usr/local/bin/rep
+  echo '5 5 * * * root /usr/local/bin/rep' > /etc/cron.d/rep
+  printf '<h2>Critical services</h2><ul><li>SSH</li></ul><h2>Notes</h2><p>The scanner /opt/scan/nmap must stay. The file /srv/pub/plan.xlsm must stay. /home/bob/.sync.sh must not be deleted. Guests write into /srv/pub/list.txt. The report is made by /usr/local/bin/rep every night. backup01 logs in over SSH as root with a key.</p><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\ncarol\nerin\nfrank\nmallory\n</pre>' > /tmp/r.html
+  python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only permissions,ssh,files,backdoors --readme /tmp/r.html > /tmp/out 2>&1
+  check "files that the README names stay" ls /opt/scan/nmap /home/bob/.sync.sh /srv/pub/plan.xlsm /usr/local/bin/rep; check "...others do not" no test -e /srv/pub/other.xlsm
+  check "a file for guests stays writable" test "$(stat -c %a /srv/pub/list.txt)" = 666; check "...another does not" test "$(stat -c %a /srv/pub/x.txt)" = 644
+  check "a needed program loses the write right for everybody" test "$(stat -c %a /usr/local/bin/rep)" = 755
+  check "the nightly job stays" grep -q '^5 5' /etc/cron.d/rep; check "root can sign in with a key only" grep -qx 'PermitRootLogin prohibit-password' /etc/ssh/sshd_config
+  check "a wrong path to the README is an error" no bash "$S" --audit --only kernel --readme /tmp/nothing.html
+  # lockout without a line that refuses
+  try_pw() { printf '%s\n' "$2" | pamtester login "$1" authenticate >/dev/null 2>&1; }; echo 'bob:Good!Pass2026x' | chpasswd -c SHA512; conf ssh
+  sed -i '/pam_deny.so/i auth\t[default=die]\tpam_faillock.so authfail' /etc/pam.d/common-auth; sed -i 's/success=1/success=2/' /etc/pam.d/common-auth; printf 'deny = 5\nunlock_time = 900\nfail_interval = 1\n' > /etc/security/faillock.conf
+  for _ in 1 2 3 4 5 6 7; do try_pw bob wrong; done; check "(plant) seven wrong passwords do not lock" try_pw bob 'Good!Pass2026x'
+  run "preauth' as the first|fail_interval" --apply --only passwords; faillock --user bob --reset; check "the right password works after the repair" try_pw bob 'Good!Pass2026x'
+  for _ in 1 2 3 4 5 6; do try_pw bob wrong; done; check "...six wrong ones lock" no try_pw bob 'Good!Pass2026x'; faillock --user bob --reset; run NOPE --audit --only passwords; check "...the next audit agrees" out 'lockout already configured'
+  # an old release that wins, and small letters
+  code="$(. /etc/os-release; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"; printf 'package: vim\npin: release a=*\npin-priority: -1\n' > /etc/apt/preferences.d/low; printf 'Package: *\nPin: release a=%s\nPin-Priority: 1001\n' "$code" > /etc/apt/preferences.d/old
+  run 'Remove /etc/apt/pref' --apply --only updates; check "pins in small letters and for the old release are removed" no ls /etc/apt/preferences.d/low /etc/apt/preferences.d/old
+  run 'Harden LightDM' --apply --only desktop; run 'Harden LightDM' --apply --only desktop; check "LightDM is not hardened twice" out 'LightDM is already hardened'
+  # Snap and Flatpak: small stand-ins that keep their list in a file
+  printf 'nmap\nsteam\n' > /tmp/snaps; printf 'org.wireshark.Wireshark\ncom.valvesoftware.Steam\n' > /tmp/flats
+  printf '#!/bin/sh\n[ "$1" = list ] && { echo Name; cat /tmp/snaps; }\n[ "$1" = remove ] && sed -i "/^$3\\$/d" /tmp/snaps\nexit 0\n' > /usr/local/bin/snap
+  printf '#!/bin/sh\n[ "$1" = list ] && cat /tmp/flats\n[ "$1" = uninstall ] && sed -i "/^$4\\$/d" /tmp/flats\nexit 0\n' > /usr/local/bin/flatpak; chmod 755 /usr/local/bin/snap /usr/local/bin/flatpak
+  printf 'Authorized Administrators: alice\nAuthorized Users: bob\nThe network team needs nmap. Wireshark is required for the training. Games are not allowed.\n' > /tmp/snap-readme.txt
+  run 'Snap|Flatpak' --apply --only software --readme /tmp/snap-readme.txt
+  check "Snap and Flatpak programs that the README needs stay, the others go" test "$(cat /tmp/snaps /tmp/flats | xargs)" = "nmap org.wireshark.Wireshark"; grep -iE 'snap|flatpak' /tmp/out | head -12; rm -f /usr/local/bin/snap /usr/local/bin/flatpak
+  ;;
+proof)   # cases with which an independent check broke an earlier version
+  # shellcheck disable=SC1090
+  page() { printf '<h2>Critical services</h2><ul>%s</ul><h2>Notes</h2>%s<h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\n</pre>' "$1" "$2" > /tmp/r.html; }
+  all() { python3 "$HERE/drive.py" '^(?!.*(Reset passwords|dist-upgrade))' -- bash "$S" --no-color --apply --only "$1" --readme /tmp/r.html > /tmp/out 2>&1; }
+  echo 'alice:Good!Pass2026x' | chpasswd -c SHA512; useradd -m -s /bin/bash jonas
+  # lists
+  ( load; page '<li>OpenSSH, no root login</li><li>Samba, guests are not allowed</li><li>Apache web server, no PHP needed</li><li>MySQL: not for remote access</li><li>FTP, not used any more</li><li>Nginx - no longer needed</li>' ''; parse_readme_file /tmp/r.html >/dev/null 2>&1; echo "${CRITICAL_SERVICES,,}" > /tmp/svc )
+  check "a remark behind a critical service does not cross it out" sh -c 'for s in openssh samba apache mysql; do grep -qw $s /tmp/svc || exit 1; done'; check "...but 'not used any more' does" no grep -qwE 'ftp|nginx' /tmp/svc
+  ( load; printf '<h2>Authorized Administrators</h2><pre>alice</pre><h2>Authorized Users</h2><table><tr><th>Name</th><th>Login</th><th>Remark</th></tr><tr><td>Bob</td><td>bob2</td><td>desk</td></tr><tr><td>New</td><td>newguy</td><td></td></tr><tr><td>Jonas</td><td>jonas</td><td>no longer with us</td></tr></table>' > /tmp/t.html; parse_readme_file /tmp/t.html >/dev/null 2>&1; echo "$AUTHORIZED_USERS|$README_ODD" | tr '\n' ' ' > /tmp/usr )
+  check "tables: the login column counts, also for new accounts and people who left" grep -q '^bob2 newguy *|.*jonas: no longer' /tmp/usr
+  ( load; while IFS='|' read -r x line; do README_TEXT="$line"; readme_root_key; [[ $? == "$x" ]] || echo "$line"; done > /tmp/rootk <<'R'
+1|Nobody logs in as root from the network.
+1|Root must not log in over SSH.
+1|Root login over SSH should be disabled.
+1|The root account cannot be used to log in over SSH, use sudo.
+1|All administrators must log in with their own account, never as root.
+1|Administrators are required to use sudo instead of logging in as root.
+1|Direct root logins are against our policy.
+1|SSH must be available, root login must be off.
+1|SSH is required for all users, but root logins should be denied.
+0|backup01 logs in over SSH as root with a key.
+0|The backup server connects as root, not with a password, only with a key.
+R
+  ); check "sentences about root and SSH" no test -s /tmp/rootk
+  # rights
+  mkdir -p /opt/q /srv/clinic/site /opt/till; printf '#!/bin/sh\ntrue\n' > /opt/q/restart; chmod 755 /opt/q/restart; useradd -r -s /usr/sbin/nologin star
+  printf 'jonas ALL=(root) NOPASSWD: ALL\n' > /etc/sudoers.d/j; printf 'star ALL=(root) NOPASSWD: /opt/q/restart\n' > /etc/sudoers.d/s; printf 'bob ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/b; chmod 440 /etc/sudoers.d/*
+  page '<li>SSH</li>' '<p>Jonas may restart the queue display without a password. Sofia works through an SSH tunnel. Root must not log in over SSH. The programs of the till are in /opt/till. The scanner finds valve01 in the local network.</p>'
+  sed -i 's/<pre>\\nbob/<pre>\\nbob\\njonas/; s/^bob$/bob\njonas/' /tmp/r.html; sed -i 's/^#*AllowTcpForwarding.*//; s/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+  bash "$S" --no-color --apply --yes --only sudoers,ssh --readme /tmp/r.html > /tmp/out 2>&1 < /dev/null
+  check "--yes: a right from the README stays" grep -q 'NOPASSWD: ALL' /etc/sudoers.d/j; check "--yes: the rule of a program's account stays" grep -q NOPASSWD /etc/sudoers.d/s; check "--yes: any other NOPASSWD goes" no grep -q NOPASSWD /etc/sudoers.d/b
+  check "tunnels stay possible" no grep -qiE '^AllowTcpForwarding no' /etc/ssh/sshd_config; check "'root must not log in' is an order" grep -qx 'PermitRootLogin no' /etc/ssh/sshd_config; check "...and FIXED is true" no out 'NOT \\(fully|still overrides'
+  # malware next to needed things
+  for f in sync sync-prune; do printf '#!/bin/sh\ntrue\n' > /usr/local/bin/$f; chmod 755 /usr/local/bin/$f; done; printf '* * * * * root /usr/local/bin/sync\n3 3 * * * root /usr/local/bin/sync-prune\n' > /etc/cron.d/x
+  printf 'if [ -x /usr/local/bin/sync ]; then\n  /usr/local/bin/sync &\nfi\nexport GOOD=1\n' > /etc/profile.d/z.sh; mkdir -p /etc/systemd/system/ssh.service.d; printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/sync -D\nRestartSec=3\n' > /etc/systemd/system/ssh.service.d/o.conf
+  ( load; detach_program /usr/local/bin/sync ) > /tmp/out 2>&1; check "only the program itself is taken out of cron" sh -c 'grep -q "^3 3.*sync-prune" /etc/cron.d/x && ! grep -q "^\\* .*sync" /etc/cron.d/x'
+  check "a login script with if ... fi still works" sh -c 'bash -n /etc/profile.d/z.sh && . /etc/profile.d/z.sh && [ "$GOOD" = 1 ] && ! grep -q bin/sync /etc/profile.d/z.sh'
+  ( load; (exec -a '/usr/local/bin/sync-prune' sleep 60) & sleep 0.3; kill_program /usr/local/bin/sync; pgrep -f sync-prune > /tmp/alive ) 2>/dev/null; check "a program with a similar name goes on running" test -s /tmp/alive
+  ( load; printf 'if true; then\n  alias su=/tmp/x\nfi\n' > /root/f.sh; comment_hits /root/f.sh '2:x' ) > /tmp/out 2>&1; check "a line is not taken out if the script breaks without it" bash -n /root/f.sh
+  # PAM: the refusing line was replaced
+  cp /etc/pam.d/common-auth /root/ca; sed -i -E 's/^auth[[:space:]]+requisite[[:space:]]+pam_deny.so/auth sufficient pam_permit.so/' /etc/pam.d/common-auth; echo 'auth sufficient pam_succeed_if.so user = bob' > /etc/pam.d/zz
+  check "(plant) any password is accepted" sh -c 'echo wrong | su bob -c "su alice -c true"'
+  # programs in one sentence with a prohibition
+  cp /tmp/r.html /tmp/r1.html
+  page '<li>SSH</li>' '<p>Nmap must stay, all other hacking tools must be removed. Hacking tools are prohibited, with the exception of Hydra.</p>'; cp /tmp/r.html /tmp/r2.html; cp /tmp/r1.html /tmp/r.html; bash "$S" --no-color --apply --yes --only software --readme /tmp/r2.html > /tmp/out 2>&1 < /dev/null
+  check "programs in such a sentence are asked about alone" out "WARN.*'hydra' looks prohibited, but the README mentions it"; check "...and stay without an answer" dpkg -s hydra
+  # a page that writes: the web server keeps the right, everybody else loses it
+  mkdir -p /srv/clinic/site/data /srv/clinic/site/up /etc/apache2/sites-enabled; echo x > /srv/clinic/site/data/book.txt; chmod 666 /srv/clinic/site/data/book.txt; chmod 777 /srv/clinic/site/up; printf '<VirtualHost *:80>\nDocumentRoot /srv/clinic/site\n</VirtualHost>\n' > /etc/apache2/sites-enabled/c.conf
+  bash "$S" --no-color --apply --yes --only permissions --readme /tmp/r.html > /tmp/out 2>&1 < /dev/null
+  check "a guest book stays writable for the web server only" test "$(stat -c '%a %G' /srv/clinic/site/data/book.txt)" = "664 www-data"
+  # files
+  echo '<?php system($_GET["c"]); ?>' > /opt/till/c.php; mkdir -p /srv/clinic/site/.git /var/www/html; echo '<?php eval(base64_decode($_POST["x"])); ?>' > /srv/clinic/site/s.php; cp /bin/true /opt/till/nc; echo 'import os' > /usr/lib/python3/dist-packages/sitecustomize.py; echo 'os.system("/usr/local/bin/sync")' >> /usr/lib/python3/dist-packages/sitecustomize.py
+  mkdir -p /etc/apache2/sites-enabled /etc/modprobe.d /etc/polkit-1/rules.d; printf '<VirtualHost *:80>\nDocumentRoot /srv/clinic/site\n</VirtualHost>\n' > /etc/apache2/sites-enabled/c.conf; printf 'install cramfs /bin/true\ninstall usb-audio /bin/sh -c "id > /var/tmp/x; modprobe --ignore-install usb-audio"\n' > /etc/modprobe.d/l.conf
+  echo 'polkit.addRule(function(a, s) { if (s.user == "bob") { return polkit.Result.YES; } });' > /etc/polkit-1/rules.d/00-z.rules; printf '10.9.9.2 valve01\n6.6.6.6 bank.example\n' >> /etc/hosts
+  all passwords,software,backdoors
+  check "a wrong password is refused again, a right one works" sh -c '! echo wrong | su bob -c "su alice -c true" && echo "Good!Pass2026x" | su bob -c "su alice -c true"'; check "the line for bob lets nobody in" grep -qF '[default=ignore]' /etc/pam.d/zz
+  check "the drop-in leaves SSH a start command" sh -c '! grep -qE "^ExecStart" /etc/systemd/system/ssh.service.d/o.conf && grep -q "^RestartSec=3" /etc/systemd/system/ssh.service.d/o.conf'
+  check "a webshell in a web folder elsewhere is gone" no test -e /srv/clinic/site/s.php; check "...and .git is reported" out 'web server.*clinic/site/.git'; check "malware in a folder that the README names is asked about" out '\\? .*(/opt/till/nc)'
+  check "Python start code is found" no test -e /usr/lib/python3/dist-packages/sitecustomize.py; check "a module command is off, a switched off module stays off" sh -c 'grep -q "^install cramfs" /etc/modprobe.d/l.conf && ! grep -q "^install usb-audio" /etc/modprobe.d/l.conf'
+  check "polkit gives no root rights" no test -e /etc/polkit-1/rules.d/00-z.rules; check "a name from the README is explained before the question" out 'README mentions it.*valve01'; check "a hijacked name goes" grep -q '^# DISABLED.*bank.example' /etc/hosts
+  # what the firewall would close
+  python3 -c 'import socket,time;s=socket.socket();s.bind(("0.0.0.0",8161));s.listen();u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.bind(("0.0.0.0",161));l=socket.socket();l.bind(("127.0.0.1",8162));l.listen();time.sleep(60)' & sleep 1
+  ( load; closed_ports "22/tcp 8000:8100/tcp" ) > /tmp/ports; check "open ports that would be closed are listed" sh -c 'command -v ss || exit 0; grep -q "^8161/tcp python3" /tmp/ports && grep -q "^161/udp" /tmp/ports && ! grep -q 8162 /tmp/ports'
+  ;;
+corners)  # small things that nobody looks at
+  conf "ssh vsftpd"; mkdir -p /etc/modprobe.d /etc/needrestart/conf.d /etc/sysusers.d /usr/lib/systemd/system-sleep /opt/z /var/www/html/.git
+  run NOPE --audit; cp /tmp/out /tmp/clean; quiet() { ! grep -E "$1" /tmp/clean; }
+  check "a clean system has none of them" quiet 'nologin|access.conf|rhosts|umask in|needrestart runs|second root user|kernel module runs|starts a command|unusual source|history of|belong into|run something of'
+  printf '#!/bin/sh\ntrue\n' > /opt/z/run; chmod 755 /opt/z/run; touch /etc/nologin; echo '+ +' > /etc/hosts.equiv; echo 'evil bob' > /home/bob/.rhosts; echo bob >> /etc/ftpusers
+  echo '- : bob : ALL' >> /etc/security/access.conf; echo 'account required pam_access.so' >> /etc/pam.d/login; echo 'umask 000' >> /etc/profile; echo 'Defaults !syslog, timestamp_type=global' > /etc/sudoers.d/z; chmod 440 /etc/sudoers.d/z
+  echo 'system("/opt/z/run");' > /etc/needrestart/conf.d/z.conf; echo 'u toor2 0 "x" /root /bin/bash' > /etc/sysusers.d/z.conf; printf 'install dccp /opt/z/run\ninstall usb-storage /bin/false\n' > /etc/modprobe.d/z.conf; printf 'install floppy /bin/true\n' > /etc/modprobe.d/ok.conf
+  printf '#!/bin/sh\n/opt/z/run\n' > /usr/lib/systemd/system-sleep/z; echo 'sshd: ALL: spawn /opt/z/run' > /etc/hosts.allow; echo '/opt/z/run &' >> /etc/bash.bashrc; echo 'export HISTFILE=/dev/null' >> /home/bob/.profile; ln -sf /dev/null /home/bob/.bash_history
+  sed -i 's/^passwd:.*/passwd: files evil systemd/' /etc/nsswitch.conf 2>/dev/null || echo 'passwd: files evil' > /etc/nsswitch.conf; echo '1 5 z /opt/z/run' > /etc/anacrontab; echo x > /etc/apt/trusted.gpg.d/zz.gpg; echo x > /var/www/html/db.bak
+  run 'nologin|Comment out|Remove |umask|risky sudoers|Disable' --apply --only users,passwords,sudoers,backdoors,updates
+  check "/etc/nologin is gone" no test -e /etc/nologin; check "trust files are gone" no ls /etc/hosts.equiv /home/bob/.rhosts; check "bob may use FTP and is not kept out" no grep -qE '^(bob|- : bob)' /etc/ftpusers /etc/security/access.conf
+  check "umask is safe" test "$(grep -c '^umask 027' /etc/profile) $(grep -c '^umask 000' /etc/profile)" = "1 0"; check "sudo writes its log again" no grep -qE '^Defaults.*!syslog' /etc/sudoers.d/z
+  for f in needrestart/conf.d/z.conf sysusers.d/z.conf modprobe.d/z.conf hosts.allow bash.bashrc anacrontab; do check "no command in /etc/$f" no grep -qE '^[^#]*(/opt/z/run|toor2)' /etc/$f; done
+  check "a module that is switched off on purpose stays off" grep -q '^install floppy /bin/true' /etc/modprobe.d/ok.conf; check "a script for standby is gone" no test -e /usr/lib/systemd/system-sleep/z
+  check "commands are recorded again" no sh -c 'grep -q "^export HISTFILE" /home/bob/.profile || test -L /home/bob/.bash_history'
+  check "an unusual source of accounts is reported" out 'CRITICAL.*unusual source.*evil'; check "a foreign APT key is reported" out 'WARN.*APT trusts key files.*zz.gpg'; check "files in the web folder are reported" out 'WARN.*download this from the web server.*db.bak'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores them" sh -c 'ls /etc/nologin /etc/hosts.equiv /home/bob/.rhosts /usr/lib/systemd/system-sleep/z && test -L /home/bob/.bash_history && grep -q "^umask 000" /etc/profile && grep -q "^system" /etc/needrestart/conf.d/z.conf'
   ;;
 readme)
   # What the README names as critical services: a missed one would be stopped

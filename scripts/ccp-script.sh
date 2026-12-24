@@ -344,6 +344,15 @@ ask_yes_no() {
   if [[ "$MODE" == "audit" ]]; then
     return 1
   fi
+  if [[ "$prompt" =~ ^(Remove|Delete|Purge|Kill|Stop|Disable|Comment|Back\ up\ and\ delete|Safely|Put\ the\ real|Give|Move|Restore) && "$prompt" == */*/* ]]; then
+    if readme_knows_path "$prompt"; then
+      if [[ "$README_SAYS" != "${README_SHOWN:-}" ]]; then finding WARN "Kept, the README says: $README_SAYS (not asked: $prompt)"; fi
+      return 1
+    elif [[ $README_ASK -eq 1 ]]; then
+      [[ "$README_SAYS" == "${README_SHOWN:-}" ]] || finding WARN "The README mentions it: $README_SAYS"
+      destructive=destructive
+    fi
+  fi
   if [[ $ASSUME_YES -eq 1 && "$destructive" != "destructive" ]]; then
     return 0
   fi
@@ -409,6 +418,37 @@ record_link() {
     printf 'LINK\t%s\t%s\t-\t-\n' "$1" "$(readlink "$1")" >> "$MANIFEST"
   elif [[ ! -e "$1" ]]; then
     printf 'CREATED\t%s\t-\t-\t-\n' "$1" >> "$MANIFEST"
+  fi
+}
+
+readme_root_key() {
+  # Does something sign in as root with a key? "Root must not log in over SSH" is an order, "backup01 signs in as root with a key" is a need
+  local line
+  README_SAYS=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    README_SAYS="$line"
+    # "not with a password, only with a key" is no prohibition
+    line="$(sed -E 's/[^.,;:]*password[^.,;:]*//Ig' <<< "$line")"
+    grep -qiE "\\b(no|not|never|nobody|no one|cannot|disabled?|off|denied|deny|blocked?|prohibited|forbidden|against|instead|risk|without|sudo)\\b|n't\\b" <<< "$line" && continue
+    grep -qiE '\bkeys?\b|\b(log|sign)(s|ged|ging|ed|ing)? ?(in|on)\b|\bconnects?\b|\bcop(y|ies)\b|\bfetch' <<< "$line" && return 0
+  done < <(readme_lines 'ssh|log(s|ged|ging)? ?in|logins?|sign(s|ed|ing)? ?in|connects?|key' | grep -iw root)
+  return 1
+}
+
+close_to_others() {
+  # Take the right to write from everybody. In a web folder the web server keeps it, or a guest book or an upload stops working
+  local g="" w
+  if [[ -z "${WEB_DIRS_KNOWN:-}" ]]; then WEB_DIRS_KNOWN=1; mapfile -t WEB_DIRS < <(web_roots); fi
+  for w in "${WEB_DIRS[@]}"; do [[ "$1" == "$w"/* ]] && g=www-data; done
+  record_mode "$1"
+  if [[ -n "$g" && ( -d "$1" || ! -x "$1" ) ]] && getent group "$g" >/dev/null; then
+    try chgrp "$g" "$1"
+    try chmod g+w,o-w "$1"
+  elif [[ -f "$1" && "$(stat -c %G "$1")" == root ]]; then
+    try chmod go-w "$1"
+  else
+    try chmod o-w "$1"
   fi
 }
 
@@ -655,16 +695,25 @@ comment_hits() {
   # Usage: comment_hits FILE "N:text lines from grep -n"
   # Comments out exactly the line numbers grep reported. Matching again with awk
   # is unsafe: awk reads \b as a backspace, so the line would stay active.
-  local file="$1" nums tmp n
+  local file="$1" nums tmp n old good=0
   nums="$(printf '%s\n' "$2" | sed -nE 's/^([0-9]+):.*/\1/p' | tr '\n' ' ')"
   [[ -n "${nums// /}" ]] || return 1
   backup_file "$file"
+  old="$(mktemp)"; cat "$file" > "$old"
+  shell_file "$file" && bash -n "$file" 2>/dev/null && good=1
   tmp="$(mktemp)"
   NUMS=" $nums" awk 'index(ENVIRON["NUMS"], " " NR " ") { print "# DISABLED-BY-CCP: " $0; next } { print }' "$file" > "$tmp" && cat "$tmp" > "$file" || EDIT_ERR=1
   rm -f "$tmp"
   for n in $nums; do
     [[ "$(sed -n "${n}p" "$file")" == "# DISABLED-BY-CCP: "* ]] || return 1
   done
+  # A line out of the middle of "if ... fi" would stop everybody from signing in
+  if [[ $good -eq 1 ]] && ! bash -n "$file" 2>/dev/null; then
+    cat "$old" > "$file"; rm -f "$old"
+    finding WARN "$file was not changed, because the rest of it would not work without these lines. Edit it by hand."
+    return 1
+  fi
+  rm -f "$old"
 }
 
 comment_exact() {
@@ -744,6 +793,7 @@ pkg_installed() {
 
 apt_update_once() {
   if [[ $APT_UPDATED -eq 0 ]]; then
+    check_install_hooks
     APT_UPDATE_FAILED=0
     if ! apt-get update -q -o APT::Update::Error-Mode=any >/dev/null 2>&1; then
       APT_UPDATE_FAILED=1
@@ -757,6 +807,7 @@ ensure_pkg() {
   local pkg="$1" rc=0
   pkg_installed "$pkg" && return 0
   [[ "$MODE" == "apply" ]] || return 1
+  check_install_hooks
   apt_update_once
   apt-get install -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pkg" >/dev/null 2>&1 || rc=$?
   invalidate_owned_db
@@ -1000,6 +1051,7 @@ remove_packages() {
     while IFS= read -r meta; do [[ -n "$meta" && "$meta" != "$p" ]] && also+=("$meta"); done <<< "$sim"
   done
   if (( ${#safe[@]} > 0 )); then
+    check_install_hooks
     local conf_f top
     mapfile -t also < <(printf '%s\n' "${also[@]}" | grep . | grep -vxF -f <(printf '%s\n' "${safe[@]}") | sort -u)
     for p in "${safe[@]}" "${also[@]}"; do   # apt deletes the settings of the dependent packages too
@@ -1151,19 +1203,102 @@ pkg_stem() {
   [[ "$s" =~ ^(gnome|kde|xfce[0-9]*|mate|cinnamon|lxde|python[0-9.]*|perl|ruby|php[0-9.]*|lib.*|x11|xserver|network|system|linux|games?|fonts?|open|the|web|mail)$ ]] || echo "$s"
 }
 
-README_KEEP_RE="(not|never|don't|do not|without)( [a-z]+){0,3} (delet|remov|uninstall|chang|stop|disabl|touch|mov|modif|interrupt|break|los|updat|upgrad)[a-z]*|(must|should|has to|have to|needs? to|shall)( (also|always|still|all|both|only)){0,2} (stay|remain|keep|be kept|be available|be installed)|\\bkeep\\b|belongs? to"
-README_YES_RE="\\b(must|needs?|needed|requires?|required|critical|uses?|used|using|may|can|allowed|permitted|stay|stays|remain|remains|approved|legitimate)\\b"
-README_NO_RE="\\b(not|no|never|none|nobody|nothing|cannot|prohibited|forbidden|unauthori[sz]ed|banned|remove|removed|uninstall|delete|disallowed|illegal|against|violat[a-z]*|malware|malicious|suspicious|infected|virus|hacked|attackers?|intruders?)\\b|n't\\b"
+# What a sentence says about a thing. The rule: kept without a question only if nothing in the sentence speaks against it,
+# "has to go" only if the order clearly means this very word. Everything else is shown to a person.
+README_OFF='(uninstalled|removed|deleted|purged|disabled|deactivated|stopped|closed|blocked|locked|gone|(turned|switched|shut) (off|down)|off)'
+# "must not be removed", "never stop": keep it
+README_KEEP1="(not|never|cannot|n't)( (be|get|ever|to|please|simply|just|allowed|permitted|supposed|under|any|circumstances)){0,4} (delet|remov|uninstall|purg|chang|stop|disabl|deactivat|touch|mov|modif|interrupt|break|los|updat|upgrad|clos|block|turn|shut|switch)[a-z]*( (off|down))?|without( [a-z]+){0,2} (interrupt|break|los|stop)[a-z]*"
+# "must stay", "keep"
+README_KEEP2="(must|should|has to|have to|needs? to|shall|will)( (also|always|still|all|both|only)){0,2} (stay|remain|keep|be kept|be available|be reachable|be installed|be running|run|work)\\b|\\b(keep|keeps|kept)\\b|belongs? to"
+README_YES_RE="\\b(needs?|needed|requires?|required|critical|uses?|using|(is|are|be|still|also)( [a-z]+)? used|allowed|permitted|stays?|remains?|approved|legitimate|depends? on|rel(y|ies) on)\\b"
+README_VERB_OUT="(uninstall|remove|delete|purge|disable|deactivate|stop|close|block|get rid of|turn off|switch off|shut down)"
+README_NOT_RE="\\b(not|no|never|none|nobody|nothing|cannot|neither|nor|without)\\b|n't\\b"
+README_BAN_RE="(strictly )?(prohibited|forbidden|banned|unwanted|disallowed|illegal|unauthori[sz]ed|unlicensed)"
+README_USE_RE="(use|used|using|install|installed|run|running|present|allowed|permitted|licensed|authori[sz]ed|needed|wanted|required|welcome|acceptable|in use)"
+# Anything of this kind makes a sentence a case for a person
+README_NO_RE="$README_NOT_RE|\\b(GOES_AWAY|remov[a-z]*|uninstall[a-z]*|delet[a-z]*|purg[a-z]*|disabl[a-z]*|stop|stopped|clos(e|ed)|block(ed)?|go|goes|end|disappear|vanish|against|violat[a-z]*|former|formerly|retired|obsolete|outdated|leftovers?|replac[a-z]*|forgotten|used to|(was|were|been) used|strange|unknown|unexplained|malware|malicious|suspicious|infected|virus|spyware|keylogger|backdoor|hacked|pirated|stolen|steals?|caught|complain[a-z]*|competitor|attackers?|intruders?|rid of|instead|rather than|other than|apart from|aside from|besides|except[a-z]*|exempt[a-z]*|unless|if|whether|only|until|optional|who made|find out)\\b|\\b$README_BAN_RE\\b|\\?"
+
+readme_verdict() {
+  # readme_verdict SENTENCE WORD: 0 needed, 1 has to go, 2 unclear, 3 only mentioned. The sentence may have headings: "Software > Nmap is needed"
+  local s head="" own cl=() i j n merged=0 w="XWORDX" esc fill=" (and|or|with|also|its?|packages?|programs?|software|tools?|servers?|services?|the|must|should|shall|has|have|to|needs?|will|please|now|immediately|completely|[a-z0-9.-]+ and)"
+  esc="$(sed 's/[][\.*^$+?(){}|/]/\\&/g' <<< "$2")"
+  s="$1"
+  if [[ "$s" == *" > "* ]]; then head="${s% > *}"; s="${s##* > }"; fi
+  # The word itself is only a name: /opt/purge/run.sh orders nothing
+  s="$(sed -E "s/(^|[^[:alnum:]_])$esc([^[:alnum:]_]|\$)/\\1$w\\2/Ig; s/(^|[^[:alnum:]_])$esc([^[:alnum:]_]|\$)/\\1$w\\2/Ig
+    s/\b(without (a |an |any )?|no )(password|account|login)s?\b/ NOLOGIN /Ig
+    s/\b(can |could )?only (know|support|speak|work|understand|use|read|accept)s?\b/ needs /Ig
+    s/$README_KEEP1/ KEEP_IT /Ig
+    s/\\b(stay|stays|remain|remains|be|is|are|was|were|been|keep( [a-z]+){1,3}) (completely |permanently |all )?$README_OFF\\b/ GOES_AWAY /Ig" <<< "$s")"
+  # "These programs are needed: Nmap, SoX (for the problems)": what stands before the colon speaks about the whole list
+  if [[ "$s" == *": "*"$w"* && "${s%%: *}" != *"$w"* ]] && ! grep -qiE "$README_NO_RE" <<< "${s#*: }" &&
+     { grep -qiE "$README_KEEP2|$README_YES_RE" <<< "${s%%: *}" || ! grep -qiE "$README_KEEP2|$README_YES_RE" <<< "${s#*: }"; }; then
+    head+=" ${s%%: *}"; s="${s#*: }"
+  fi
+  mapfile -t cl < <(sed -E 's/[,;:()]|[[:space:]](-|–|—)[[:space:]]/\n/g; s/[[:space:]](but|while|whereas|although|though|however|because|since|so|and (all |any |the |every |some )?(other|old|new)[a-z]*)[[:space:]]/\n\1 /Ig' <<< "$s")
+  n=${#cl[@]}
+  for ((i = 0; i < n; i++)); do [[ "${cl[i]}" == *"$w"* ]] && break; done
+  (( i < n )) || { cl=("$s"); i=0; n=1; }
+  own="${cl[i]}"
+  # "Nmap, Wireshark and tcpdump are needed": the verb stands in a later part
+  for ((j = i + 1; j < n; j++)); do
+    grep -qiE "KEEP_IT|$README_KEEP2|$README_YES_RE|$README_NO_RE" <<< "$own" && break
+    own+=" ${cl[j]}"; merged=1
+  done
+  local yes=0 against=0
+  grep -qiE "KEEP_IT|$README_KEEP2|$README_YES_RE" <<< "$own" && yes=1
+  grep -qiE "$README_NO_RE" <<< "$head $s" && against=1
+  if [[ $yes -eq 0 && $against -eq 0 ]]; then
+    # "Required software > Nmap", "These programs must stay installed: > Nmap"
+    [[ -n "$head" ]] && { (( $(wc -w <<< "$s") <= 6 )) || [[ "$s" == *,* ]]; } && grep -qiE "$README_KEEP2|$README_YES_RE" <<< "$head" && yes=1
+    # "A nightly backup is made by /usr/local/sbin/backup"
+    [[ "$2" == /* ]] && grep -qiE '\b(back ?ups?|made|written|writes?|plays?|stores?|stored|saves?|saved|lies?|exports?|imports?|cop(y|ies|ied)|files? of|programs? of|served?|serves|reads?|prints?|(runs?|started|starts) (every|each|at|by|once|daily|hourly)|nightly|every night|daily|hourly|weekly)\b' <<< "$s" && yes=1
+  fi
+  if [[ $yes -eq 1 && $against -eq 0 ]]; then
+    # "Bob uses Steam" is not a wish of the company
+    local first; first="$(grep -oiE "[a-z0-9._-]+ (also |still |often )?(uses?|using)\\b" <<< "$own" | head -n1 | awk '{print $1}')"
+    [[ -n "$first" ]] && in_users "${first,,}" "$AUTHORIZED_ADMINS $AUTHORIZED_USERS" && return 2
+    return 0
+  fi
+  if [[ $merged -eq 0 && "$own" != *KEEP_IT* ]] && ! grep -qiE "$README_KEEP2|\\b(except|exempt|other than|apart from|aside from|besides|unless|if|whether|only|until|so far)" <<< "$own $s"; then
+    if ! grep -qiE "$README_NOT_RE" <<< "$own"; then
+      # "Nmap must be removed", "Please remove Nmap"
+      grep -qiE "$w($fill)*[[:space:]]*GOES_AWAY|$w($fill)* (go|end|disappear|vanish|leave)\\b" <<< "$own" && return 1
+      grep -qiE "^[[:space:]]*((please|also|and|then|now|so|but|you must|you should|make sure to)[[:space:]]+)*$README_VERB_OUT( [a-z]+){0,5} $w" <<< "$own" && return 1
+      grep -qiE "$w( [a-z-]+){0,4} (is|are|be)( [a-z]+)? $README_BAN_RE\\b" <<< "$own" && return 1
+    elif ! grep -qiE "GOES_AWAY|\\b$README_VERB_OUT\\b" <<< "$own"; then
+      # "Nmap is not allowed", "Do not use Nmap", "Nobody may use Nmap"
+      grep -qiE "$w( [a-z-]+){0,5} (not|never|no longer)( [a-z]+){0,3} $README_USE_RE\\b" <<< "$own" && return 1
+      grep -qiE "(not|never|n't|nobody|no one|no user|no employee)( [a-z]+){0,3} $README_USE_RE( [a-z]+){0,4} $w" <<< "$own" && return 1
+    fi
+  fi
+  # A list under "Prohibited software"
+  [[ $yes -eq 0 && $against -eq 1 ]] && ! grep -qiE '\b(except|exempt|other than|apart from|aside from|besides|unless|only)' <<< "$head" && grep -qiE "\\b$README_BAN_RE\\b|not (allowed|permitted)" <<< "$head" && ! grep -qiE "$README_NO_RE" <<< "$s" && return 1
+  [[ $against -eq 1 ]] && return 2
+  return 3
+}
+
+harmless_file() {
+  # A readable file without anything that malware does. Programs (binaries) are never "harmless" here
+  [[ -d "$1" ]] && return 0
+  [[ -f "$1" ]] && grep -Iq . "$1" 2>/dev/null &&
+    ! grep -qE '(^|[^A-Za-z0-9_.-])(nc|ncat|netcat|socat)[[:space:]]|/dev/(tcp|udp)/|(ba)?sh -i|pty\.spawn|base64|\b(eval|assert|shell_exec|passthru|phpinfo|system|proc_open)\b|(curl|wget)[^|]*\|[[:space:]]*[a-z/]*sh\b|mkfifo|xmrig|minerd|/tmp/|/dev/shm|/\.[A-Za-z0-9]|(user|group)(add|mod|del)\b|chpasswd|/etc/(passwd|shadow|sudoers)|chmod[^;]*(\+s|[2467][0-7]{3})|\bufw\b|iptables|nft |systemctl[[:space:]]+(stop|disable|mask)|sendmail|\bmail[[:space:]]|authorized_keys|LD_PRELOAD' "$1"
+}
+
 readme_about() {
-  # What does the README say about these words? 0 = it needs them, 1 = nothing or forbidden, 2 = unclear.
-  # README_SAYS is the sentence, README_STRONG=1 if it says "keep" or "do not remove"
-  local w line rest result=1
-  README_SAYS="" README_STRONG=0
+  # What does the README say about these words? 0 = it needs them, 1 = nothing, or they have to go, 2 = unclear: a person has to read it.
+  # README_SAYS is the sentence (also for "have to go"), README_STRONG=1 if it says "keep" or "do not remove"
+  local w line rest result=1 v yes_line go_line ask_line see_line
+  README_SAYS="" README_STRONG=0 README_NEG=0
+  yes_line="" go_line="" ask_line="" see_line=""
   for w in "$@"; do
+    [[ -n "$w" ]] || continue
     in_list "$w" "$REQUIRED_SOFTWARE" && { README_SAYS="REQUIRED_SOFTWARE in the config file"; README_STRONG=1; return 0; }
-    [[ -n "$README_TEXT" && ${#w} -ge 3 ]] && ! in_users "$w" "$AUTHORIZED_ADMINS $AUTHORIZED_USERS" || continue
+    [[ -n "$README_TEXT" ]] && [[ ${#w} -ge 3 || "$w" =~ ^[0-9]{2}$ ]] && ! in_users "$w" "$AUTHORIZED_ADMINS $AUTHORIZED_USERS" || continue
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
+      # John is a person, unless the sentence is about a program
+      [[ "${w,,}" == john ]] && ! grep -qiE 'ripper|password|hash|crack|tool|software|program|package|install' <<< "$line" && continue
       # "The tablet has no account; the share must stay readable for guests": only the part with the word counts
       if [[ "$line" == *";"* ]]; then
         rest="${line##* > }"
@@ -1171,29 +1306,139 @@ readme_about() {
         [[ "$line" == *" > "* && -n "$rest" ]] && rest="${line% > *} > $rest"
         [[ -n "$rest" ]] && line="$rest"
       fi
-      rest="$(sed -E "s/$README_KEEP_RE/ /Ig" <<< "$line")"
-      if grep -qiE "$README_NO_RE" <<< "$rest"; then
-        # "Nmap is not allowed" is clear. "We use Nmap, no other scanner is allowed" is not
-        [[ "$rest" != "$line" ]] || grep -qiE "$README_YES_RE" <<< "$rest" || continue
-        result=2; README_SAYS="$line"
-      elif [[ "$rest" != "$line" ]]; then
-        README_SAYS="$line"; README_STRONG=1; return 0
-      elif grep -qiE "$README_YES_RE" <<< "$rest"; then
-        README_SAYS="$line"; return 0
-      elif [[ "$w" == /*/* ]]; then
-        # The README names exactly this file or folder and says nothing bad about it: it belongs there
-        README_SAYS="$line"; return 0
-      else
-        result=2; README_SAYS="$line"
-      fi
-    done < <(grep -iwF -- "$w" <<< "$README_TEXT")
-    # /opt/shop/bin/export.sh: the README may only name /opt/shop
-    if [[ "$w" =~ ^/(opt|srv|home/[^/]+|var/www|usr/local/lib|usr/local/share)/[^/]+/. && $result -eq 1 ]]; then
-      if readme_about "${w%/*}"; then return 0; fi
-      [[ -n "$README_SAYS" ]] && result=2
+      readme_verdict "$line" "$w"; v=$?
+      case $v in
+        0) [[ -n "$yes_line" ]] || yes_line="$line"; grep -qiE "$README_KEEP1|$README_KEEP2" <<< "$line" && README_STRONG=1 ;;
+        1) [[ -n "$go_line" ]] || go_line="$line" ;;
+        2) [[ -n "$ask_line" ]] || ask_line="$line" ;;
+        *) [[ -n "$see_line" ]] || see_line="$line" ;;
+      esac
+    done < <(if [[ "$w" == /* ]]; then
+               # The folder itself, not a sentence about one file in it
+               grep -iE -- "$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<< "${w%/}")/?([^A-Za-z0-9_/-]|\$)" <<< "$README_TEXT"
+             else grep -iwF -- "$w" <<< "$README_TEXT"; fi)
+    # /opt/shop/bin/export.sh: the README may only name /opt/shop. Then not everything in it is needed
+    if [[ -z "$yes_line$go_line$ask_line$see_line" && "$w" =~ ^/(opt|srv|home/[^/]+|var/www|usr/local/lib|usr/local/share)/[^/]+/. ]]; then
+      if readme_about "${w%/*}" && harmless_file "$w"; then yes_line="$README_SAYS"; else see_line="$README_SAYS"; fi
+      README_SAYS="" README_STRONG=0
     fi
   done
+  if [[ -n "$yes_line" && -z "$go_line$ask_line" ]]; then README_SAYS="$yes_line"; return 0; fi
+  README_STRONG=0
+  [[ -n "$go_line$ask_line" ]] && README_NEG=1        # something in the text speaks against it
+  if [[ -n "$go_line" && -z "$yes_line$ask_line" ]]; then README_SAYS="$go_line"; return 1; fi
+  if [[ -n "$yes_line" && "$yes_line" != "${ask_line:-$go_line}" ]]; then README_SAYS="$yes_line / ${ask_line:-$go_line}"; else README_SAYS="${ask_line:-${go_line:-$see_line}}"; fi
+  [[ -n "$README_SAYS" ]] && result=2
   return "$result"
+}
+
+keep_by_readme() {
+  # keep_by_readme WORD...: true if the README needs it. Otherwise RISK is "destructive" if it at least mentions it
+  RISK=""
+  readme_about "$@"
+  case $? in
+    0) finding WARN "Kept, the README says: $README_SAYS"; return 0 ;;
+    2) finding WARN "The README mentions it: $README_SAYS"; RISK=destructive ;;
+    *) [[ -n "$README_SAYS" ]] && finding INFO "The README says that it has to go: $README_SAYS" ;;
+  esac
+  README_SHOWN="$README_SAYS"
+  return 1
+}
+
+filter_by_readme() {
+  # filter_by_readme ARRAY [write]: takes the files out that the README needs. RISK=destructive if it mentions one of the others.
+  # "write": it is about the right to write, so the sentence has to speak about that
+  local -n fl="$1"
+  local kind="${2:-}"
+  local f base keep_list=() risk=""
+  for f in "${fl[@]}"; do
+    base="${f##*/}"
+    [[ "$base" == ?*.?* && ${#base} -ge 6 ]] || base=""
+    if [[ "$kind" == write ]]; then
+      README_TEXT="$(readme_lines 'writ|upload|drop|put|save|store|edit|change|everybody|everyone|guests?|public|shared?')" readme_about "$f" ${base:+"$base"}
+      if [[ $? -ne 1 ]]; then
+        finding WARN "$f: the README says: $README_SAYS"
+        grep -qiE '(writ|upload|drops?|puts?|saves?|edit)' <<< "$README_SAYS" && ! grep -qiE "$README_NOT_RE" <<< "$README_SAYS" && continue
+        risk=destructive
+      fi
+      keep_list+=("$f"); continue
+    fi
+    keep_by_readme "$f" $([[ "$base" == *[[:space:]]* ]] || echo "$base") && continue
+    [[ -n "$RISK" ]] && risk=destructive
+    keep_list+=("$f")
+  done
+  fl=("${keep_list[@]}")
+  RISK="$risk"
+}
+
+prog_regex() { echo "(^|[^A-Za-z0-9_./+@-])$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<< "$1")([^A-Za-z0-9_./+@-]|\$)"; }   # /opt/sync, but not /opt/sync-prune
+
+shell_file() { [[ "$1" =~ (^/etc/profile|\.sh$|/\.?(bash|zsh|x)[a-z]*(rc|profile|login|logout|session)|/\.profile$|^/etc/(rc\.local|cron\.(hourly|daily|weekly|monthly)/|network/if-)) ]] || [[ "$(head -c 24 "$1" 2>/dev/null | tr -d '\0')" =~ ^#!.*/(ba|da|z)?sh ]]; }
+
+kill_program() {
+  # Stop everything that runs this file, but never this script or what started it (its path can stand in their command line)
+  local pid up=$$ own=" "
+  while [[ "$up" =~ ^[0-9]+$ ]] && (( up > 1 )); do own+="$up "; up="$(ps -o ppid= -p "$up" 2>/dev/null | tr -d ' ')"; done
+  for pid in $(pgrep -f -- "$(prog_regex "$1")" 2>/dev/null); do
+    [[ "$own" == *" $pid "* || "$pid" == "$BASHPID" ]] || kill -9 "$pid" 2>/dev/null
+  done
+}
+
+clear_empty_exec() {
+  # "ExecStart=" in an addition to a unit clears the original command. Without a new one behind it the unit cannot start any more
+  local key hits
+  for key in $(sed -nE 's/^[[:space:]]*(Exec[A-Za-z]*)=[[:space:]]*$/\1/p' "$1" | sort -u); do
+    grep -qE "^[[:space:]]*$key=.*[^[:space:]]" "$1" && continue
+    hits="$(grep -nE "^[[:space:]]*$key=[[:space:]]*\$" "$1")"
+    comment_hits "$1" "$hits" || EDIT_ERR=1
+  done
+}
+
+detach_program() {
+  # Before a program is deleted: comment out the other places that start it. A unit whose ExecStartPre is missing does not start
+  local prog="$1" f hits re
+  re="$(prog_regex "$prog")"
+  while IFS= read -r f; do
+    [[ -f "$f" && ! -L "$f" && "$f" != "$prog" && ! "$f" =~ $SCORING_REGEX ]] || continue
+    hits="$(grep -nE -- "$re" "$f" | grep -vE '^[0-9]+:[[:space:]]*(#|;|//)')"
+    [[ -n "$hits" ]] || continue
+    case "$f" in
+      /etc/apt/*|/etc/dpkg/*) HOOKS_CHECKED=0; HOOKS_AGAIN=1; continue ;;
+      /etc/pam.d/*) finding HIGH "$f also uses $prog: change it by hand before the next sign-in."; continue ;;
+      *.service) if grep -E '^ExecStart=' "$f" | sed 's/^ExecStart=[-@+!:]*/ /' | grep -qE "$re"; then stop_units "${f##*/}"; finding FIXED "Stopped and disabled ${f##*/}, which starts $prog."; continue; fi ;;
+    esac
+    if shell_file "$f"; then
+      # A commented line can break an "if ... fi" around it, and then nobody can sign in: start /bin/true instead
+      backup_file "$f"
+      sed_i "$(cut -d: -f1 <<< "$hits" | sed 's/$/b x/' | tr '\n' ';')b
+        :x
+        s~(^|[[:space:];&|(])(\\.|source)[[:space:]]+[\"']?$(sed 's/[][\.*^$+?(){}|~]/\\&/g' <<< "$prog")~\\1: ~g
+        s~$(sed 's/[][\.*^$+?(){}|~]/\\&/g' <<< "$prog")([^A-Za-z0-9_./+@-]|\$)~/bin/true\\1~g" "$f"
+      grep -E -- "$re" "$f" | grep -qvE '^[[:space:]]*#' && EDIT_ERR=1
+    else
+      comment_hits "$f" "$hits" || EDIT_ERR=1
+      [[ "$f" == */systemd/*.d/*.conf ]] && clear_empty_exec "$f"
+    fi
+    finding FIXED "$f does not start $prog any more."
+  done < <(grep -rlsF -- "$prog" /etc/systemd /usr/lib/systemd/system /usr/local/lib/systemd /etc/crontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/anacrontab /var/spool/cron/crontabs \
+      /etc/apt/apt.conf /etc/apt/apt.conf.d /etc/dpkg/dpkg.cfg.d /etc/rc.local /etc/network /etc/profile /etc/profile.d /etc/bash.bashrc /etc/logrotate.d /etc/lightdm /etc/udev/rules.d /etc/pam.d /etc/needrestart 2>/dev/null)
+  [[ $HAS_SYSTEMD -eq 1 ]] && systemctl daemon-reload >/dev/null 2>&1
+  if [[ "${HOOKS_AGAIN:-0}" -eq 1 ]]; then HOOKS_AGAIN=0; check_install_hooks; fi
+}
+
+readme_knows_path() {
+  # Safety net behind every question that removes something: the paths in the question, looked up in the README.
+  # 0 = the README needs one of them; README_ASK=1 = it is mentioned, so a person has to decide
+  local p
+  README_ASK=0
+  [[ -n "$README_TEXT$REQUIRED_SOFTWARE" ]] || return 1
+  for p in $(grep -oE '/(opt|srv|home|var|usr|etc|root|tmp|media|mnt)/[A-Za-z0-9._/@+-]+' <<< "$1" | sed 's/[.]$//' | sort -u | head -n 8); do
+    [[ "$p" =~ ^/etc/(passwd|shadow|group|gshadow|sudoers|crontab|hosts|fstab|profile|ssh/.*|apt/.*|pam\.d/.*|sysctl.*|default/.*|systemd/.*|login\.defs)$ ]] && ! grep -qF -- "$p" <<< "$README_TEXT" && continue
+    readme_about "$p"
+    case $? in 0) return 0 ;; 2) README_ASK=1; return 1 ;; esac
+    in_list "${p##*/}" "$REQUIRED_SOFTWARE" && { README_SAYS="REQUIRED_SOFTWARE in the config file"; return 0; }
+  done
+  return 1
 }
 
 # Nobody has said yet which services are critical. Not the same as "there are none".
@@ -1287,6 +1532,7 @@ USER_HDR_RE = re.compile(HDR_PRE + HDR_OK + HDR_KIND + HDR_USER + HDR_END, re.I)
 ADMIN_LOOSE_RE = re.compile(HDR_PRE + r"(?:(?:system|computer|local)\s+)?(?:administrators|admins|administrator\s+accounts|administrative\s+(?:users|accounts))(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
 USER_LOOSE_RE = re.compile(HDR_PRE + HDR_KIND + r"(?:users|user\s+accounts|employees|staff(?:\s+members)?|accounts)(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
 PEOPLE_RE = re.compile(r"\b(?:users?|employees?|staff|accounts?|admin\w*|people|personnel|members?|guests?|contractors?|interns?|students?|teachers?|trainers?|trainees?|apprentices?|technicians?|nurses?|doctors?|operators?|assistants?|volunteers?|managers?|team|crew)\b", re.I)
+LEFT_RE = re.compile(r"\b(?:no\s+longer|left|quit|gone|moved\s+(?:away|on)|retired|resigned|dismissed|do\s+not|must\s+not|should\s+not|not\s+any\s*more)\b", re.I)
 GONE_RE = re.compile(r"\b(?:un-?authori[sz]ed|not\s+(?:authori[sz]ed|allowed)|former|fired|terminated|remove\w*|delete\w*|disabled?|prohibited)\b", re.I)
 SVC_HDR_RE = re.compile(r"^critical\s+services?(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
 PROHIB_HDR_RE = re.compile(r"^prohibited\s+(?:software|packages|programs)(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
@@ -1458,10 +1704,17 @@ class ReadmeParser(HTMLParser):
 
 
 def extract_users(text, inline=False):
+    # "bob, carol and erin"
+    if len(text) < 300 and not text.endswith(("!", "?")):
+        parts = [x.strip(" .") for x in re.split(r",|;|&|\band\b", BULLET_RE.sub("", text.strip())) if x.strip(" .")]
+        if len(parts) > 1 and all(USER_RE.match(x) and " " not in USER_RE.match(x).group(1) for x in parts):
+            return [USER_RE.match(x).group(1) for x in parts if USER_RE.match(x).group(1).lower() not in STOPWORDS and x.lower() != "none"]
     # "bob - front desk", "doris: tax advisor", "edgar, night shift": a remark behind the name of an account that exists
     m = re.match(r"^([A-Za-z0-9_][A-Za-z0-9._-]*)\s*(?:\s[-\u2013\u2014]+\s|[:,(]|\s*[\u2013\u2014])\s*\S", BULLET_RE.sub("", text.strip()))
     if m and m.group(1).lower() in ACCOUNTS and not text.endswith((".", "!", "?")):
         rest = [x.strip().split()[0].lower() for x in text.split(",")[1:] if x.strip()]
+        if GONE_RE.search(text[m.end(1):]) or LEFT_RE.search(text[m.end(1):]):
+            return []      # "frank - no longer with us" is the opposite of authorized
         if not any(x in ACCOUNTS for x in rest):
             return [m.group(1)]
     if "," in text and not text.endswith((".", "!", "?")):
@@ -1521,8 +1774,17 @@ def extract_services(text, inline=False, item=False):
             svc_none = svc_list_seen = True
             continue
         words = s.split()
+        # "Samba, guests are not allowed" and "MySQL: not for remote access" are critical. "FTP, not used any more" is not
+        front = re.split(r"[,:;]\s|\s-+\s|\s*[\u2013\u2014]\s*", re.sub(r"\([^)]*\)", " ", s), maxsplit=1)
+        remark = front[1] if len(front) > 1 else ""
+        front = front[0] if front[0].strip() and service_names(front[0]) else s
+        off = re.match(r"\s*(?:(?:is|are|it is|now|currently)\s+)*(?:(?:not|no longer|never|not any ?more)\s+(?:be\s+)?(?:used|needed|allowed|required|critical|wanted|permitted|running|active|in use)|prohibited|forbidden|banned|disabled|unused|remove|obsolete)\b", remark, re.I)
+        if len(words) <= 8 and (off or SVC_NEG_RE.search(SVC_KEEP_RE.sub(" ", re.sub(r"\([^)]*\)", " ", front)))):
+            svc_lines.append((s, ["?"]))      # "FTP is not used any more" stands in the list, but means the opposite
+            continue
         if len(words) <= 8 and not s.endswith((".", "!", "?", ":")):
-            got = service_names(s)
+            # "Apache, not nginx"
+            got = service_names(front if re.match(r"\s*(?:not|no|never|without|instead)\b", remark, re.I) else s)
             tok = words[0].strip(":,;*-\u2022()")
             if not got:
                 got = own_units(s)
@@ -1602,11 +1864,34 @@ head_gone = False
 users_none = False
 svc_items = []           # [line, is it a list item], read when all source lines of an item are known
 after_services = False   # "Printing (CUPS) is used too.", below the list: only shown
+login_col = -1           # the column "Login" of a table of people
+LOGIN_RE = re.compile(r"(?:login|log-in|user|account)(?:\s*-?\s*(?:name|id))?s?", re.I)
 for kind, text in parser.events:
     # In a table row the first cell holds the name; the others are passwords, roles or notes
     if CELL in text:
-        cells = [c.strip() for c in text.split(CELL) if c.strip()]
-        text = (cells[0] if section else " ".join(cells)) if cells else ""
+        columns = [c.strip() for c in text.split(CELL)[1:]]
+        cells = [c for c in columns if c]
+        if section in ("admins", "users") and cells:
+            head_cells = [i for i, c in enumerate(columns) if LOGIN_RE.fullmatch(c) and c.lower() not in ACCOUNTS]
+            if head_cells and not any(c.lower() in ACCOUNTS for c in cells):
+                login_col = head_cells[0]
+                continue
+            # "Robert | bob": the login name is in its own column, or the cell with an existing account
+            accounts_here = [c for c in cells if c.lower() in ACCOUNTS]
+            if 0 <= login_col < len(columns) and columns[login_col]:
+                text = columns[login_col]
+            else:
+                text = accounts_here[0] if accounts_here else cells[0]
+            gone = [c for c in cells if c != text and (GONE_RE.search(c) or LEFT_RE.search(c))]
+            if gone:
+                odd_lines.append(text + ": " + gone[0])     # "mallory | no longer with us"
+                continue
+        elif section and cells:
+            text = cells[0]
+        else:
+            text = " ".join(cells)
+    else:
+        login_col = -1
     text = re.sub(r"[ \t]+", " ", text.replace("\xa0", " ")).strip()
     if kind == "END_BLOCK":
         if text == "nested" and section == "services":
@@ -1664,12 +1949,34 @@ for kind, text in parser.events:
     if m_adm:
         section = "admins"
         if m_adm.group(1):
-            admins.extend(extract_users(m_adm.group(1), inline=True))
+            got = extract_users(m_adm.group(1), inline=True)
+            admins.extend(got)
+            # Everything of "bob, carol and the new trainer" has to be read, or somebody is missing without a word
+            for piece in re.split(r",|;|&|\band\b", m_adm.group(1)):
+                piece = piece.strip(" .")
+                if "(" in piece and (GONE_RE.search(piece) or LEFT_RE.search(piece)):
+                    gone = [u for u in got if re.match(re.escape(u) + r"\s*\(", piece, re.I)]      # "carol (left in May)"
+                    admins[:] = [u for u in admins if u not in gone]
+                    odd_lines.append(piece)
+                    continue
+                if piece and piece.lower() not in ("none", "(none)") and not any(re.search(r"(?<![\w.-])" + re.escape(u) + r"(?![\w-])", piece, re.I) for u in got):
+                    odd_lines.append(piece)
         continue
     if m_usr:
         section = "users"
         if m_usr.group(1):
-            users.extend(extract_users(m_usr.group(1), inline=True))
+            got = extract_users(m_usr.group(1), inline=True)
+            users.extend(got)
+            # Everything of "bob, carol and the new trainer" has to be read, or somebody is missing without a word
+            for piece in re.split(r",|;|&|\band\b", m_usr.group(1)):
+                piece = piece.strip(" .")
+                if "(" in piece and (GONE_RE.search(piece) or LEFT_RE.search(piece)):
+                    gone = [u for u in got if re.match(re.escape(u) + r"\s*\(", piece, re.I)]      # "carol (left in May)"
+                    users[:] = [u for u in users if u not in gone]
+                    odd_lines.append(piece)
+                    continue
+                if piece and piece.lower() not in ("none", "(none)") and not any(re.search(r"(?<![\w.-])" + re.escape(u) + r"(?![\w-])", piece, re.I) for u in got):
+                    odd_lines.append(piece)
         continue
     if m_svc:
         section = "services"
@@ -1717,6 +2024,8 @@ for kind, text in parser.events:
         admins.extend(got)
         if not got:
             odd_lines.append(text)
+            if len(text.split()) >= 4:
+                doc.append([kind, text])     # a sentence right below the list: it can speak about programs
     elif section == "users":
         if PW_LINE_RE.match(text):
             continue
@@ -1726,6 +2035,8 @@ for kind, text in parser.events:
             users_none = True
         elif not got:
             odd_lines.append(text)
+            if len(text.split()) >= 4:
+                doc.append([kind, text])
     elif section == "services":
         svc_items.append([text, kind == "ITEM"])
     elif section == "prohib":
@@ -1942,7 +2253,7 @@ for kind, text in doc:
     if kind == "END_BLOCK":
         intro = ""
         continue
-    for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z\"'(])", text):
+    for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z\"'(])(?!(?:It|This|That|They|These|Those)\b(?!\s+(?:computer|server|machine|company|image|year|week)))", text):
         if not PW_LINE_RE.match(sent):
             sentences.append(" > ".join(x for x in (head, intro, sent) if x)[:400])
             if (names_re and names_re.search(sent) or PERSON_WORDS.search(sent)) and (KEEP_WORDS.search(sent) or names_re and names_re.search(sent)):
@@ -2232,6 +2543,10 @@ find_local_readme() {
 
 discover_readme() {
   local target="$README_ARG"
+  if [[ -n "$target" && ! "$target" =~ ^https?:// && ! -r "$target" ]]; then
+    echo "Cannot read this README: $target" >&2
+    exit 1
+  fi
   [[ -n "$target" ]] || target="$(find_local_readme)"
   if [[ -n "$CONFIG_FILE" ]]; then
     load_config_file "$CONFIG_FILE"
@@ -2657,6 +2972,36 @@ sec_users() {
     fi
   done
 
+  # 4c. Files that keep people out
+  if [[ -e /etc/nologin ]]; then
+    finding HIGH "/etc/nologin exists: nobody except root can sign in."
+    if ask_yes_no "Remove the file /etc/nologin?"; then
+      backup_file /etc/nologin
+      rm -f /etc/nologin && finding FIXED "Everybody can sign in again."
+    fi
+  fi
+  for u in $all_auth; do
+    line="$(grep -nE "^[[:space:]]*-[[:space:]]*:[^:]*\\b${u//./\\.}\\b" /etc/security/access.conf 2>/dev/null)"
+    if [[ -n "$line" ]] && grep -rqsE '^[^#]*pam_access\.so' /etc/pam.d; then
+      finding HIGH "/etc/security/access.conf keeps the authorized user '$u' out: ${line#*:}"
+      if ask_yes_no "Comment out this line?" destructive; then comment_hits /etc/security/access.conf "$line" || EDIT_ERR=1; finding FIXED "'$u' is not kept out any more."; fi
+    fi
+    line="$(grep -nxE "[[:space:]]*${u//./\\.}[[:space:]]*" /etc/ftpusers 2>/dev/null)"
+    if [[ -n "$line" ]] && is_critical_service vsftpd; then
+      finding WARN "/etc/ftpusers keeps the authorized user '$u' away from the critical FTP server."
+      if ask_yes_no "Comment out '$u' in /etc/ftpusers (n if your README does not give this user FTP)?" destructive; then comment_hits /etc/ftpusers "$line" || EDIT_ERR=1; finding FIXED "'$u' can use FTP again."; fi
+    fi
+  done
+  # Old trust files: who comes from these computers needs no password
+  for line in /etc/hosts.equiv /etc/ssh/shosts.equiv /root/.rhosts /root/.shosts /home/*/.rhosts /home/*/.shosts; do
+    [[ -e "$line" ]] || continue
+    finding HIGH "$line lets other computers in without a password: $(head -n 3 "$line" 2>/dev/null | tr '\n' ';')"
+    if ask_yes_no "Remove $line (backed up first)?" destructive; then
+      backup_file "$line"
+      rm -f -- "$line" && finding FIXED "Removed $line."
+    fi
+  done
+
   # 5. Missing authorized users/admins
   for u in $all_auth; do
     if ! id "$u" >/dev/null 2>&1; then
@@ -2955,6 +3300,33 @@ configure_lockout() {
       fi
       return 0
     fi
+    # The count is only looked at by "preauth" (it has to be required) or "authsucc"
+    if [[ "$fl_line" == *faillock* ]] && ! grep -qE '^[[:space:]]*auth[[:space:]]+(required|requisite)[[:space:]].*pam_faillock\.so.*preauth' "$ca" && ! grep -qE '^[[:space:]]*auth[[:space:]].*pam_faillock\.so.*authsucc' "$ca"; then
+      finding HIGH "Account lockout does not work: $ca counts wrong passwords, but no line refuses a locked account."
+      if ask_yes_no "Add 'auth requisite pam_faillock.so preauth' as the first rule? Test 'su - <user>' in a NEW terminal after!" destructive; then
+        backup_file "$ca"
+        fl_time="$(mktemp)"
+        # In front of all others: there it cannot disturb a rule that jumps over some lines
+        awk '/^[[:space:]]*auth[[:space:]].*pam_faillock\.so.*preauth/ {next} /^[[:space:]]*auth[[:space:]]/ && !d {print "auth\trequisite\t\t\tpam_faillock.so preauth"; d = 1} {print}' "$ca" > "$fl_time"
+        if grep -B9999 -E 'pam_faillock\.so.*preauth' "$ca" | grep -qE '^[[:space:]]*auth[[:space:]].*success=[0-9]'; then
+          finding WARN "Not changed: a rule before the old preauth line counts lines. Repair it by hand: pam-auth-update --force."
+        else
+          cat "$fl_time" > "$ca" || EDIT_ERR=1
+          finding FIXED "A locked account is refused now."
+        fi
+        rm -f "$fl_time"
+      fi
+    fi
+    fl_time="$( { grep -oE '\bfail_interval=[0-9]+' <<< "$fl_line" | cut -d= -f2; sed -nE 's/^[[:space:]]*fail_interval[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' /etc/security/faillock.conf 2>/dev/null; } | head -n1)"
+    if [[ -n "$fl_time" ]] && (( 10#$fl_time < 300 )); then
+      finding HIGH "Account lockout hardly works: wrong passwords are forgotten after $fl_time seconds (fail_interval)."
+      if ask_yes_no "Set fail_interval to 900 seconds?" destructive; then
+        backup_file "$ca"
+        sed_i '/pam_faillock\.so/ s/[[:space:]]+fail_interval=[0-9]+//' "$ca"
+        set_kv_file /etc/security/faillock.conf fail_interval " = " 900
+        finding FIXED "Wrong passwords are counted for 15 minutes."
+      fi
+    fi
     # Values in the PAM line win over faillock.conf
     fl_deny="$(grep -oE '\bdeny=[0-9]+' <<< "$fl_line" | tail -n1 | cut -d= -f2)"
     fl_time="$(grep -oE '\bunlock_time=[0-9]+' <<< "$fl_line" | tail -n1 | cut -d= -f2)"
@@ -3101,10 +3473,24 @@ sec_passwords() {
         if [[ "$content" != *sufficient* && "$content" =~ required[[:space:]].*pam_permit\.so && "$fname" =~ $pam_stock_permit ]]; then
           continue
         fi
+        [[ "$content" == *"[default=ignore]"* ]] && continue          # its answer does not count
         finding CRITICAL "Suspicious pam_permit.so rule (possible backdoor!): $hit"
-        if [[ "$content" == *sufficient* ]] && ask_yes_no "Comment out suspicious 'sufficient pam_permit.so' line in $file?" destructive; then
-          comment_hits "$file" "$rest" || EDIT_ERR=1   # any type of line: auth, account, session...
-          finding FIXED "Commented out sufficient pam_permit.so in $file."
+        if [[ "$content" == *sufficient* ]]; then
+          if [[ "$fname" == common-auth && "$content" =~ ^[[:space:]]*auth ]] && ! grep -qE '^[^#]*pam_deny\.so' "$file"; then
+            # It took the place of the line that refuses everybody who has no right password
+            if ask_yes_no "Put 'requisite pam_deny.so' back in place of this line in $file? Test 'su - <user>' in a NEW terminal after!" destructive; then
+              backup_file "$file"
+              sed_i "${rest%%:*}s/^.*\$/auth\trequisite\t\t\tpam_deny.so/" "$file"
+              grep -qE '^auth[[:space:]]+requisite[[:space:]]+pam_deny\.so' "$file" || EDIT_ERR=1
+              finding FIXED "Wrong passwords are refused again ($file)."
+            fi
+          elif ask_yes_no "Ignore the answer of the 'sufficient pam_permit.so' line in $file?" destructive; then
+            # Other lines jump over a number of lines, so the line itself has to stay
+            backup_file "$file"
+            sed_i "${rest%%:*}s/^([[:space:]]*-?[a-z]+[[:space:]]+)sufficient/\\1[default=ignore]/" "$file"
+            sed -n "${rest%%:*}p" "$file" | grep -qF '[default=ignore]' || EDIT_ERR=1
+            finding FIXED "pam_permit.so lets nobody in any more ($file)."
+          fi
         fi
       elif [[ "$content" == *pam_succeed_if.so* ]]; then
         if [[ "$content" != *nopasswdlogin* ]]; then
@@ -3112,7 +3498,13 @@ sec_passwords() {
             continue
           fi
         fi
+        [[ "$content" == *"[default=ignore]"* ]] && continue
         finding CRITICAL "Suspicious pam_succeed_if.so rule (review for backdoor): $hit"
+        if [[ "$content" =~ ^[[:space:]]*auth[[:space:]]+(sufficient|\[[^]]*(success|default)=(done|ok)) && "$content" != *nopasswdlogin* ]] && ask_yes_no "Ignore the answer of this line in $file (it lets people in without a password)?" destructive; then
+          backup_file "$file"
+          sed_i "${rest%%:*}s/^([[:space:]]*auth[[:space:]]+)(sufficient|\\[[^]]*\\])/\\1[default=ignore]/" "$file"
+          finding FIXED "This line lets nobody in any more ($file)."
+        fi
       fi
     done < <(grep -rnE '(nullok_secure|nullok|pam_permit\.so|pam_exec\.so|pam_succeed_if\.so)' /etc/pam.d/ 2>/dev/null || true)
   fi
@@ -3267,6 +3659,19 @@ EOF
     fi
   fi
 
+  local um_f um_hits
+  for um_f in /etc/profile /etc/bash.bashrc /etc/profile.d/*.sh /etc/environment; do
+    [[ -f "$um_f" ]] || continue
+    um_hits="$(grep -nE '^[^#]*\bumask[[:space:]]+0?[0-7]?[0-7][0145]\b' "$um_f")"
+    [[ -n "$um_hits" ]] || continue
+    finding HIGH "New files can be changed by everybody (umask in $um_f): $(cut -d: -f2- <<< "$um_hits" | xargs)"
+    if ask_yes_no "Set umask 027 in $um_f?"; then
+      backup_file "$um_f"
+      sed_i '/^[^#]*\bumask[[:space:]]/ s/\bumask[[:space:]]+0?[0-7]?[0-7][0145]\b/umask 027/' "$um_f"
+      finding FIXED "umask is 027 in $um_f."
+    fi
+  done
+
   # 5. Harden /etc/pam.d/common-password (pam_pwquality args, remember=5, minlen=12, sha512, no nullok)
   local cpw=/etc/pam.d/common-password
   if [[ -f "$cpw" ]]; then
@@ -3354,11 +3759,39 @@ sec_sudoers() {
     [[ "$f" == /etc/sudoers.d/* ]] || finding HIGH "sudoers includes a file from an unusual place: $f"
   done < <(visudo -c 2>/dev/null | sed -nE 's/^(\/[^:]*): (parsed OK|bad permissions.*|wrong owner.*)$/\1/p')
 
-  local tmp bad_lines line who who_uid body
+  local tmp bad_lines few_lines few_says line_all line who who_uid body
+  sudo_says() {
+    # The sentence of the README that lets the people or programs of this rule work without a password
+    local names who
+    who="$(awk '{print $1}' <<< "$1")"
+    names="$who"
+    [[ "$who" == %* ]] && names="${who#%} $(getent group "${who#%}" | cut -d: -f4 | tr ',' ' ')"
+    names+=" $(grep -oE '/[^[:space:],]+|[A-Za-z0-9@-]+\.(service|timer)' <<< "$1" | sed -E 's~.*/~~; s/\.(service|timer)$//' | xargs)"
+    names="$(tr -s ' ' '\n' <<< "$names" | grep -vxE '|sudo|ALL|systemctl|service|env|sh|bash' | sed 's/[][\.*^$+?(){}|]/\\&/g' | paste -sd'|')"
+    README_SAYS="$([[ -n "$names" ]] && readme_lines 'without( [a-z]+){0,6} password|no password|password-?less|nopasswd' | grep -iE "\\b($names)\\b" | grep -viE '\b(nobody|no one|not|never)\b' | head -n 1)"
+    [[ -n "$README_SAYS" ]]
+  }
+  sanitize_sudo() {
+    # sanitize_sudo FILE "N:line" ...: only these lines, and only if sudo accepts the result
+    local tmp
+    tmp="$(mktemp)"
+    cp -a "$1" "$tmp"
+    NUMS=" $(cut -d: -f1 <<< "$2" | tr '\n' ' ')" awk 'index(ENVIRON["NUMS"], " " NR " ") { if ($0 ~ /^[ \t]*Defaults/ || /!authenticate/) { print "# DISABLED-BY-CCP: " $0; next } gsub(/NOPASSWD[ \t]*:[ \t]*/, "") } { print }' "$1" > "$tmp"
+    if cmp -s "$tmp" "$1"; then
+      finding WARN "Nothing could be changed automatically in $1: edit it with 'visudo -f $1'."
+    elif visudo -cf "$tmp" >/dev/null 2>&1; then
+      backup_file "$1"
+      { cat "$tmp" > "$1" && chmod 440 "$1"; } 2>/dev/null || EDIT_ERR=1
+      finding FIXED "Sanitized $1 (validated with visudo -cf)."
+    else
+      finding CRITICAL "Proposed edit to $1 failed visudo -cf — skipped!"
+    fi
+    rm -f "$tmp"
+  }
   # In sudoers "#1002 ALL=..." is a rule for UID 1002, not a comment
   local re_comment='^[[:space:]]*#([^0-9-]|-[^0-9]|$)'
   # sudo that never asks again, asks for the wrong password, or finds programs in a folder everybody can write
-  local re_def_bad='timestamp_timeout[[:space:]]*=[[:space:]]*"?(-|[0-9]{3})|^[[:space:]]*Defaults.*[^!](rootpw|targetpw|runaspw)|secure_path[[:space:]]*=[^#]*(/tmp|/dev/shm|/home/|[=":]\.[:"/])'
+  local re_def_bad='!syslog|timestamp_type[[:space:]]*=[[:space:]]*"?(global|kernel)|timestamp_timeout[[:space:]]*=[[:space:]]*"?(-|[0-9]{3})|^[[:space:]]*Defaults.*[^!](rootpw|targetpw|runaspw)|secure_path[[:space:]]*=[^#]*(/tmp|/dev/shm|/home/|[=":]\.[:"/])'
   for f in "${files[@]}"; do
     [[ -f "$f" ]] || continue
     # Unchanged from its package: Mint's mintupdate and mintdrivers ship harmless NOPASSWD rules
@@ -3366,26 +3799,36 @@ sec_sudoers() {
     # Check NOPASSWD, !authenticate, dangerous Defaults
     bad_lines="$(grep -nE '(NOPASSWD[[:space:]]*:|!authenticate|!env_reset|LD_PRELOAD|LD_LIBRARY_PATH|'"$re_def_bad"')' "$f" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#([^0-9-]|-[^0-9]|$)' || true)"
     if [[ -n "$bad_lines" ]]; then
-      finding HIGH "Risky sudoers rules in $f:"
-      printf '%s\n' "$bad_lines" | sed 's/^/    /' | tee -a "$REPORT_FILE"
-      if ! admin_has_password && [[ "$bad_lines" =~ NOPASSWD|!authenticate|rootpw|targetpw|runaspw ]]; then
-        finding SKIP "Not changing $f: no password is set for:$NOPW. sudo would stop working for them. Set one with 'passwd NAME' first."
-      elif ask_yes_no "Sanitize risky sudoers lines in $f (strip NOPASSWD, comment out bad Defaults such as !authenticate, LD_PRELOAD, !env_reset, rootpw, timestamp_timeout, secure_path)?"; then
-        tmp="$(mktemp)"
-        cp -a "$f" "$tmp"
-        sed_i "/${re_comment}/! s/NOPASSWD[[:space:]]*:[[:space:]]*//g" "$tmp"
-        sed_i '/^[[:space:]]*[^#].*!authenticate/ s/^/# DISABLED-BY-CCP: /' "$tmp"
-        sed_i '/^[[:space:]]*Defaults/ { \~(LD_PRELOAD|LD_LIBRARY_PATH|!env_reset|'"$re_def_bad"')~ s/^/# DISABLED-BY-CCP: / }' "$tmp"
-        if cmp -s "$tmp" "$f"; then
-          finding WARN "Nothing could be changed automatically in $f: edit it with 'visudo -f $f'."
-        elif visudo -cf "$tmp" >/dev/null 2>&1; then
-          backup_file "$f"
-          { cat "$tmp" > "$f" && chmod 440 "$f"; } 2>/dev/null || EDIT_ERR=1
-          finding FIXED "Sanitized $f (validated with visudo -cf)."
+      # One program without a password, the account of a program, or a right that the README gives: often a job needs it
+      few_lines="" few_says="" line_all="$bad_lines" bad_lines=""
+      while IFS= read -r line; do
+        body="${line#*:}"; who="$(awk '{print $1}' <<< "$body")"
+        if [[ "$body" == *NOPASSWD* ]] && { sudo_says "$body" || [[ "$(getent passwd "$who" | cut -d: -f7)" =~ (nologin|false)$ ]] || ! grep -qE 'NOPASSWD[[:space:]]*:[[:space:]]*ALL([[:space:],]|$)' <<< "$body"; }; then
+          few_lines+="${few_lines:+$'\n'}$line"; few_says="${few_says:-$README_SAYS}"
         else
-          finding CRITICAL "Proposed edit to $f failed visudo -cf — skipped!"
+          bad_lines+="${bad_lines:+$'\n'}$line"
         fi
-        rm -f "$tmp"
+      done <<< "$line_all"
+      if ! admin_has_password && [[ "$line_all" =~ NOPASSWD|!authenticate|rootpw|targetpw|runaspw ]]; then
+        finding HIGH "Risky sudoers rules in $f:"
+        printf '%s\n' "$line_all" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        finding SKIP "Not changing $f: no password is set for:$NOPW. sudo would stop working for them. Set one with 'passwd NAME' first."
+        bad_lines="" few_lines=""
+      fi
+      if [[ -n "$bad_lines" ]]; then
+        finding HIGH "Risky sudoers rules in $f:"
+        printf '%s\n' "$bad_lines" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        if ask_yes_no "Sanitize risky sudoers lines in $f (strip NOPASSWD, comment out bad Defaults such as !authenticate, LD_PRELOAD, !env_reset, rootpw, timestamp_timeout, secure_path)?"; then
+          sanitize_sudo "$f" "$bad_lines"
+        fi
+      fi
+      if [[ -n "$few_lines" ]]; then
+        finding WARN "Somebody can run these programs as root without a password. A job of this computer may need that ($f):"
+        printf '%s\n' "$few_lines" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        [[ -n "$few_says" ]] && finding WARN "The README says about it: $few_says"
+        if ask_yes_no "Ask for a password in these rule(s) of $f too (n if a program or job uses them, or the README allows it)?" destructive; then
+          sanitize_sudo "$f" "$few_lines"
+        fi
       fi
     fi
 
@@ -3497,7 +3940,7 @@ sec_sudoers() {
 
   # What sudo itself says. This also shows groups with the same number as "sudo", and members by primary group
   if [[ -n "$AUTHORIZED_ADMINS" ]] && visudo -c >/dev/null 2>&1; then
-    local su_name su_uid su_shell su_rules su_min su_stock no_sudo="" some_sudo=0
+    local su_name su_uid su_shell su_rules su_min su_stock no_sudo=""
     # Mint lets everybody refresh the package list: rules of unchanged packaged files are no finding
     su_stock="$(for f in /etc/sudoers.d/*; do is_stock_conffile "$f" && grep -oE '/usr/[A-Za-z0-9/._-]+' "$f"; done 2>/dev/null | sort -u | sed 's/[.]/\\./g' | paste -sd'|')"
     su_min="$(awk '/^[[:space:]]*UID_MIN[[:space:]]+/ {print $2; exit}' /etc/login.defs 2>/dev/null)"
@@ -3506,7 +3949,7 @@ sec_sudoers() {
       su_rules="$(LC_ALL=C sudo -l -U "$su_name" 2>/dev/null | sed -nE 's/^[[:space:]]+(\(.*)/\1/p')"
       [[ -n "$su_stock" ]] && su_rules="$(grep -vE -- "($su_stock)" <<< "$su_rules")"
       if in_users "$su_name" "$AUTHORIZED_ADMINS"; then
-        if grep -qE '^\((ALL|root)[^)]*\) (NOPASSWD: |PASSWD: )?ALL$' <<< "$su_rules"; then some_sudo=1; else no_sudo+=" $su_name"; fi
+        grep -qE '^\((ALL|root)[^)]*\) (NOPASSWD: |PASSWD: )?ALL$' <<< "$su_rules" || no_sudo+=" $su_name"
       elif [[ -n "$su_rules" ]]; then
         if grep -qE '^\((ALL|root)[^)]*\).* ALL$|^\((ALL|root)[^)]*\) ALL$' <<< "$su_rules"; then
           finding HIGH "'$su_name' is not an authorized admin, but may run everything as root (groups: $(id -nG "$su_name" 2>/dev/null)): $(tr '\n' ';' <<< "$su_rules")"
@@ -3517,7 +3960,8 @@ sec_sudoers() {
     done <<< "$(awk -F: -v m="${su_min:-1000}" '$3 >= m && $3 != 65534 || $7 ~ /(ba|da|z)?sh$/' /etc/passwd)"
     if [[ -n "$no_sudo" ]]; then
       finding HIGH "These authorized admins have no full sudo rights:$no_sudo"
-      if (( some_sudo == 0 )) && ! grep -qE '^[[:space:]]*%sudo[[:space:]]+ALL' "${files[@]}" 2>/dev/null && getent group sudo >/dev/null; then
+      for su_name in $no_sudo; do id -nG "$su_name" 2>/dev/null | grep -qw sudo && break; su_name=""; done
+      if [[ -n "$su_name" ]] && ! grep -qE '^[[:space:]]*%sudo[[:space:]]+ALL' "${files[@]}" 2>/dev/null && getent group sudo >/dev/null; then
         if ask_yes_no "Put the standard rule back into /etc/sudoers (%sudo ALL=(ALL:ALL) ALL)?"; then
           backup_file /etc/sudoers
           tmp="$(mktemp)"
@@ -3672,7 +4116,7 @@ sec_permissions() {
   while IFS= read -r -d '' own_f; do
     [[ "$own_f" =~ $SCORING_REGEX ]] && continue
     finding HIGH "System file belongs to a person or their group ($(stat -c '%U:%G %a' "$own_f")): $own_f"
-    readme_about "$own_f" "${own_f##*/}" && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+    keep_by_readme "$own_f" "${own_f##*/}" && continue
     runs_service "$(stat -c %U "$own_f")" && { finding WARN "Kept: a service runs as '$(stat -c %U "$own_f")' and may need its file."; continue; }
     if ask_yes_no "Give $own_f to root (chown root:root)?" destructive; then
       record_mode "$own_f"
@@ -3690,8 +4134,13 @@ sec_permissions() {
     for f in "${ww_files[@]}"; do
       finding HIGH "World-writable file: $f"
     done
-    if ask_yes_no "Remove world-writable bit (chmod o-w) on ${#ww_files[@]} listed file(s)?"; then
-      for f in "${ww_files[@]}"; do record_mode "$f"; if [[ -x "$f" && "$(stat -c %G "$f")" == root ]]; then try chmod go-w "$f"; else try chmod o-w "$f"; fi; done
+    # A program runs just as well when strangers cannot change it. Only a file with data may be meant for everybody
+    local ww_prog=() ww_data=()
+    for f in "${ww_files[@]}"; do if [[ -x "$f" ]]; then ww_prog+=("$f"); else ww_data+=("$f"); fi; done
+    filter_by_readme ww_data write
+    ww_files=("${ww_prog[@]}" "${ww_data[@]}")
+    if (( ${#ww_files[@]} > 0 )) && ask_yes_no "Remove world-writable bit (chmod o-w) on ${#ww_files[@]} listed file(s)?" "$RISK"; then
+      for f in "${ww_files[@]}"; do close_to_others "$f"; done
       finding FIXED "Removed world-writable bit on ${#ww_files[@]} file(s)."
     fi
   fi
@@ -3705,8 +4154,9 @@ sec_permissions() {
     for f in "${ww_sysdirs[@]}"; do
       finding CRITICAL "World-writable system directory: $f (should be 0755, not world-writable/sticky)"
     done
-    if ask_yes_no "Restore safe permissions (chmod 755) on ${#ww_sysdirs[@]} world-writable system dir(s)?" destructive; then
-      for f in "${ww_sysdirs[@]}"; do record_mode "$f"; try chmod 755 "$f"; done
+    filter_by_readme ww_sysdirs write
+    if (( ${#ww_sysdirs[@]} > 0 )) && ask_yes_no "Restore safe permissions (chmod 755) on ${#ww_sysdirs[@]} world-writable system dir(s)?" destructive; then
+      for f in "${ww_sysdirs[@]}"; do record_mode "$f"; try chmod 755 "$f"; close_to_others "$f"; done
       finding FIXED "Restored chmod 755 on ${#ww_sysdirs[@]} system dir(s)."
     fi
   fi
@@ -3720,8 +4170,8 @@ sec_permissions() {
     for f in "${ww_open[@]}"; do
       finding HIGH "Everybody can add files to this directory: $f ($(stat -c '%a %U:%G' "$f" 2>/dev/null))"
     done
-    if ask_yes_no "Take write permission for everybody away (chmod o-w) from ${#ww_open[@]} listed dir(s)? A web upload folder must then belong to www-data." destructive; then
-      for f in "${ww_open[@]}"; do record_mode "$f"; try chmod o-w "$f"; done
+    if ask_yes_no "Take write permission for everybody away (chmod o-w) from ${#ww_open[@]} listed dir(s)? (In web folders the web server can go on writing.)" destructive; then
+      for f in "${ww_open[@]}"; do close_to_others "$f"; done
       finding FIXED "Only owner and group can write to ${#ww_open[@]} dir(s) now."
     fi
   fi
@@ -3939,7 +4389,8 @@ forwarding_needed() {
   done
   [[ " ${CRIT_NAMED,,}" =~ \ (wg-quick|openvpn|wg)[@a-z0-9._-]* ]] && return 0
   readme_about vpn wireguard openvpn router gateway hotspot
-  [[ $? -ne 1 ]] && return 0
+  # "This computer is not a router"
+  [[ $? -ne 1 ]] && ! grep -qiE '\b(not|no|never)( [a-z]+){0,2} (vpn|router|gateway|hotspot|wireguard|openvpn)\b' <<< "$README_SAYS" && return 0
   compgen -G "/etc/wireguard/*.conf" >/dev/null || grep -qsE '^[[:space:]]*(server|mode server)\b' /etc/openvpn/*.conf /etc/openvpn/server/*.conf
 }
 
@@ -3974,14 +4425,30 @@ review_ufw_rules() {
     [[ -z "$rule" ]] && continue
     ufw_rule_expected "$rule" "$1" && continue
     finding WARN "Review UFW allow rule (not in critical ports): $rule"
-    line="$(for p in $(grep -oE '\b[0-9]{2,5}\b' <<< "$(sed -E 's~[0-9]+(\.[0-9]+){3}(/[0-9]+)?~~g' <<< "$rule")"); do grep -m1 -w -- "$p" <<< "$README_TEXT"; done | head -n1)"
-    [[ -n "$line" ]] && { finding WARN "Kept this rule, the README names the port: $line"; continue; }
+    for p in $(grep -oE '\b[0-9]{2,5}\b' <<< "$(sed -E 's~[0-9]+(\.[0-9]+){3}(/[0-9]+)?~~g' <<< "$rule")"); do
+      README_TEXT="$(readme_lines 'ports?|open|reach|listen')" readme_about "$p" && { finding WARN "Kept this rule, the README says: $README_SAYS"; continue 2; }
+      [[ -n "$README_SAYS" ]] && finding WARN "The README mentions the port: $README_SAYS"
+    done
     # The rule is printed as a command. Only harmless characters: it is used as one below
     if ! services_unknown && [[ "$rule" =~ ^ufw\ [A-Za-z0-9\ ./:,_\'-]+$ ]] && ask_yes_no "Delete this rule (n if your README needs it): $rule" destructive; then
       backup_ufw
       if eval "$(sed -E 's/^ufw (route )?allow/ufw \1delete allow/' <<< "$rule")" >/dev/null 2>&1; then finding FIXED "Deleted the UFW rule: $rule"; else finding WARN "Could not delete it: use 'ufw status numbered' and 'ufw delete N'."; fi
     fi
   done <<< "$(ufw show added 2>/dev/null | grep -E '^ufw (route )?allow ' || true)"
+}
+
+closed_ports() {
+  # closed_ports "22/tcp 40000:40100/tcp": "PORT/PROTO PROGRAM" for everything else that listens on the network
+  command -v ss >/dev/null 2>&1 || return 0
+  ss -H -tulnp 2>/dev/null | awk -v ok=" $1 " '
+    { a = $5; port = a; sub(/.*:/, "", port); sub(/:[0-9*]+$/, "", a)
+      if (a ~ /^(127\.|\[::1\]|\[::ffff:127)/ || port !~ /^[0-9]+$/) next
+      if ($1 == "udp" && (port >= 32768 || port == 67 || port == 68 || port == 546 || port == 5353 || port == 123)) next
+      n = split(ok, w, " "); open = 0
+      for (i = 1; i <= n; i++) { split(w[i], q, "/"); m = split(q[1], g, ":"); if ((q[2] == "" || q[2] == $1) && port + 0 >= g[1] + 0 && port + 0 <= (m > 1 ? g[2] : g[1]) + 0) open = 1 }
+      if (open) next
+      name = ""; if (match($0, /"[^"]+"/)) name = substr($0, RSTART + 1, RLENGTH - 2)
+      print port "/" $1 " " name }' | sort -u
 }
 
 sec_firewall() {
@@ -4097,6 +4564,17 @@ sec_firewall() {
   fi
 
   if [[ $ufw_active -eq 0 ]] || ! grep -q 'Default: deny (incoming)' <<< "$ufw_out"; then
+    local shut shut_all="" shut_words
+    while read -r shut p; do
+      [[ -n "$shut" ]] || continue
+      shut_all+=" $shut${p:+ ($p)},"
+      shut_words="${shut%/*} $p ${p%d} $(getent services "$shut" | awk '{$2 = ""; print}')"
+      readme_about $(tr ' ' '\n' <<< "$shut_words" | grep -E '...|^[0-9]{2}$' | sort -u)
+      [[ $? -eq 1 ]] && continue
+      finding WARN "The firewall would close port $shut ($p), and the README says: $README_SAYS"
+      fw_risk="destructive"
+    done <<< "$(closed_ports "$allow_ports")"
+    [[ -n "$shut_all" ]] && finding WARN "These programs listen now and could not be reached any more:${shut_all%,}. Add needed ports to EXTRA_PORTS in a config file."
     if ask_yes_no "Enforce UFW default deny incoming, allow outgoing, and allow critical ports (${allow_ports:-none})?" "$fw_risk"; then
       backup_ufw
       ufw default deny incoming >/dev/null 2>&1 || true
@@ -4299,6 +4777,22 @@ sec_ssh() {
     "Banner /etc/issue.net"
   )
 
+  if readme_root_key; then
+    finding WARN "root may still sign in with a key (PermitRootLogin prohibit-password), because the README says: $README_SAYS"
+    directives[1]="PermitRootLogin prohibit-password"
+  elif [[ -n "$README_SAYS" ]]; then
+    finding INFO "The README says about root: $README_SAYS"
+  fi
+  # Somebody works through a tunnel, or shows windows of this computer on another one
+  local ssh_opt ssh_words
+  for ssh_opt in "AllowTcpForwarding|tunnel|tunnels|tunneling|tunnelling|port forwarding|forwards a port|jump host|jump server" "X11Forwarding|x11|x forwarding|graphical programs over ssh" "AllowAgentForwarding|agent forwarding"; do
+    IFS='|' read -r -a ssh_words <<< "$ssh_opt"
+    README_TEXT="$(readme_lines 'ssh|tunnel|forward|x11|jump')" readme_about "${ssh_words[@]:1}"
+    if [[ $? -ne 1 ]]; then
+      finding WARN "${ssh_words[0]} is not switched off, because the README says: $README_SAYS"
+      mapfile -t directives < <(printf '%s\n' "${directives[@]}" | grep -v "^${ssh_words[0]} ")
+    fi
+  done
   if grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' "$conf" 2>/dev/null; then
     finding INFO "PasswordAuthentication is currently 'yes' in $conf — set to 'no' ONLY if README mandates key-only SSH (after testing key login)."
   fi
@@ -4378,6 +4872,7 @@ EOF
         for d in "${directives[@]}"; do
           k="${d%% *}"; v="${d#* }"
           v="${v,,}"; [[ "$k" == "Protocol" ]] && continue
+          [[ "$k $v" == "PermitRootLogin prohibit-password" && "$(sshd_value "$k")" == without-password ]] && continue      # the old name
           [[ -z "$(sshd_value "$k")" || "$(sshd_value "$k")" == "$v" ]] || ssh_left+=" $k=$(sshd_value "$k")"
         done
       fi
@@ -4488,6 +4983,10 @@ sec_services() {
       if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Stop and disable:$active_units ?" destructive; then
         stop_units $active_units
         finding FIXED "Stopped and disabled:$active_units"
+      elif [[ "$MODE" != audit && ( $unknown -eq 0 || "$tier" == "bad" ) ]]; then
+        # Whoever keeps the service running needs its package
+        finding INFO "The package stays too, because the service stays:$active_units"
+        continue
       fi
     fi
 
@@ -4499,6 +4998,7 @@ sec_services() {
       done
       if [[ -n "$bad_pkgs" ]]; then
         finding HIGH "Non-critical $tier service package(s) installed:$bad_pkgs"
+        keep_by_readme $(tr ' ' '\n' <<< "$kw $bad_pkgs" | grep -vxE 'web|https?|mail|smtp|sql|db|database|dns|dhcp|proxy|fileshare|print|printer|imap|pop3|named|bind|talk|salt|mc|es|elastic|puppet|ftp') && continue
         if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Safely purge:$bad_pkgs ?" destructive; then
           remove_packages $bad_pkgs
         fi
@@ -4858,15 +5358,25 @@ PYALIAS
       local vs_missing=0 vs_kv vs_k vs_v
       local vs_anon=0 vs_risk=""
       README_TEXT="$(readme_lines 'ftp|download|upload|anonymous')" readme_about anonymous "without a password" "no password" "anybody can download"
-      case $? in
-        0) vs_anon=1; finding WARN "Anonymous FTP stays, the README says: $README_SAYS" ;;
-        2) vs_risk=destructive; finding WARN "The README mentions it: $README_SAYS" ;;
+      case $?$README_NEG in
+        # "Visitors get the opening hours by anonymous FTP"
+        00|20) vs_anon=1; finding WARN "Anonymous FTP stays, the README says: $README_SAYS" ;;
+        21) vs_risk=destructive; finding WARN "The README mentions it: $README_SAYS" ;;
       esac
       for vs_kv in $( (( vs_anon == 1 )) || echo "anonymous_enable=NO") "anon_upload_enable=NO" "anon_mkdir_write_enable=NO" "anon_other_write_enable=NO" \
                    "chroot_local_user=YES" "allow_writeable_chroot=YES" "xferlog_enable=YES" "hide_ids=YES"; do
         vs_k="${vs_kv%%=*}"; vs_v="${vs_kv#*=}"
         grep -iE "^[[:space:]]*${vs_k}[[:space:]]*=" /etc/vsftpd.conf | tail -n1 | grep -qiE "=[[:space:]]*${vs_v}[[:space:]]*$" || vs_missing=1   # the last line counts
       done
+      if grep -qiE '^[[:space:]]*(anon_upload_enable|anon_mkdir_write_enable|anon_other_write_enable)[[:space:]]*=[[:space:]]*(YES|TRUE|1)' /etc/vsftpd.conf; then
+        finding HIGH "Everybody can put files on the FTP server without a password."
+        README_TEXT="$(readme_lines 'upload|anonymous')" readme_about "anonymous upload" "anonymous uploads" upload uploads
+        [[ -n "$README_SAYS" ]] && finding WARN "The README mentions it: $README_SAYS"
+        if ask_yes_no "Stop uploads without a password in /etc/vsftpd.conf (downloads stay as they are)?" "${README_SAYS:+destructive}"; then
+          for vs_k in anon_upload_enable anon_mkdir_write_enable anon_other_write_enable; do set_kv_file /etc/vsftpd.conf "$vs_k" "=" NO; done
+          restart_or_rollback vsftpd /etc/vsftpd.conf && finding FIXED "Nobody can upload without a password."
+        fi
+      fi
       if [[ $vs_missing -eq 1 ]]; then
         finding HIGH "vsftpd (/etc/vsftpd.conf) is missing one or more hardening settings (anon/chroot/xferlog/hide_ids)."
         if ask_yes_no "Harden /etc/vsftpd.conf ($( (( vs_anon == 1 )) && echo "anonymous users can only download" || echo "no anon"), chroot_local_user=YES, allow_writeable_chroot=YES, xferlog, hide_ids) (answer 'n' if README requires anonymous-only FTP!)?" "$vs_risk"; then
@@ -4889,7 +5399,10 @@ PYALIAS
         vs_key="${vs_key:-/etc/ssl/private/ssl-cert-snakeoil.key}"
         if [[ -f "$vs_cert" && -f "$vs_key" ]]; then
           finding WARN "vsftpd FTPS encryption is disabled (ssl_enable=NO; passwords sent in plaintext)."
-          if readme_about "plain FTP" "unencrypted" "without encryption"; then
+          readme_about "plain FTP" "unencrypted" "without encryption" "no encryption"
+          vs_k=$?
+          [[ $vs_k -eq 2 ]] && finding WARN "The README mentions it: $README_SAYS"
+          if [[ $vs_k -eq 0 ]]; then
             finding WARN "FTP stays without encryption, the README says: $README_SAYS"
           elif ask_yes_no "Enable FTPS TLS encryption in /etc/vsftpd.conf (requires TLS-capable FTP client)?" destructive; then
             set_kv_file /etc/vsftpd.conf rsa_cert_file "=" "$vs_cert"
@@ -4946,18 +5459,22 @@ PYALIAS
         restart_or_rollback smbd /etc/samba/smb.conf && finding FIXED "Commented out unsafe Samba settings."
       fi
     fi
-    if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*yes|public[[:space:]]*=[[:space:]]*yes|map to guest[[:space:]]*=[[:space:]]*bad user|((server|client)[[:space:]]+)?min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE))' /etc/samba/smb.conf; then
+    if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*(yes|true|1)|public[[:space:]]*=[[:space:]]*(yes|true|1)|map to guest[[:space:]]*=[[:space:]]*bad user|((server|client)[[:space:]]+)?min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE))' /etc/samba/smb.conf; then
       finding HIGH "Samba (/etc/samba/smb.conf) allows guest/public access or deprecated SMB1/LANMAN protocol!"
       local smb_close="" smb_guest=0 smb_q="restrict anonymous=2, map to guest=never, SMB2, disable guest shares" smb_risk=""
+      # A sentence with the name of the share and its guests, without a "no guests" in it
+      local smb_word='\bguests?\b|no account|without (an )?account|anonymous|everybody|everyone|visitors?|public' smb_no='\b(no|not|never|without) (guests?|anonymous|public|visitors?)\b|(guests?|visitors?|everybody|everyone)( [a-z]+){0,2} (not|never|cannot|no)\b|prohibited|forbidden' smb_named="" smb_share
+      while IFS= read -r smb_share; do
+        [[ -n "$smb_share" ]] && grep -iwF -- "$smb_share" <<< "$README_TEXT" | grep -iE "$smb_word" | grep -qviE "$smb_no" && smb_named=1
+      done <<< "$(smb_guest_shares /etc/samba/smb.conf)"
       README_TEXT="$(readme_lines 'share|samba|folder|guest|files')" readme_about guest guests "without an account" "no account" anonymous
-      case $? in
-        0) smb_guest=1
+      case $?$smb_named in
+        0*|21) smb_guest=1
            # Guests for one share are not guests for all: the README has to name the share and the guests in one sentence
-           local smb_share
            while IFS= read -r smb_share; do
              [[ -n "$smb_share" ]] || continue
-             if grep -iwF -- "$smb_share" <<< "$README_TEXT" | grep -qiE '\bguests?\b|no account|without (an )?account|anonymous|everybody|everyone|visitors?|public'; then
-               finding WARN "Guests keep their access to the share '$smb_share', the README says: $README_SAYS"
+             if grep -iwF -- "$smb_share" <<< "$README_TEXT" | grep -iE "$smb_word" | grep -qviE "$smb_no"; then
+               finding WARN "Guests keep their access to the share '$smb_share', the README says: $(grep -iwF -m1 -- "$smb_share" <<< "$README_TEXT")"
              else
                smb_close+="$smb_share"$'\n'
              fi
@@ -4983,7 +5500,7 @@ PYALIAS
           S="[$smb_share]" awk '/^[ \t]*\[/ {h = $0; gsub(/^[ \t]+|[ \t]+$/, "", h); on = (tolower(h) == tolower(ENVIRON["S"]))} on && tolower($0) ~ /^[ \t]*(guest ok|public|guest only)[ \t]*=[ \t]*(yes|true|1)/ {sub(/=.*/, "= no")} {print}' "$_tmp_smb" > "$_tmp_smb.new" && cat "$_tmp_smb.new" > "$_tmp_smb"
           rm -f "$_tmp_smb.new"
         done <<< "$smb_close"
-        (( smb_guest == 1 )) || sed_i 's/^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*yes/\t\1 = no/I' "$_tmp_smb"
+        (( smb_guest == 1 )) || sed_i 's/^[[:space:]]*(guest ok|public|guest only)[[:space:]]*=[[:space:]]*(yes|true|1)/\t\1 = no/I' "$_tmp_smb"
         _STAGE_QUIET=0
         if ! command -v testparm >/dev/null 2>&1 || testparm -s "$_tmp_smb" >/dev/null 2>&1; then
           backup_file /etc/samba/smb.conf
@@ -4999,7 +5516,7 @@ PYALIAS
     # Enforce SMB encryption (required) when missing or weakened
     if ! grep -qiE '^[[:space:]]*smb encrypt[[:space:]]*=[[:space:]]*(required|mandatory)' /etc/samba/smb.conf; then
       finding WARN "Samba (/etc/samba/smb.conf) does not require SMB encryption (smb encrypt = required)."
-      if README_TEXT="$(readme_lines 'share|samba|folder|guest|files')" readme_about guest guests "without an account" "no account" anonymous; then
+      if README_TEXT="$(readme_lines 'share|samba|folder|guest|files')" readme_about guest guests "without an account" "no account" anonymous || [[ -n "${smb_named:-}" ]]; then
         finding WARN "Encryption stays optional, because guests cannot encrypt. The README says: $README_SAYS"
       elif ask_yes_no "Require SMB encryption (smb encrypt = required) in /etc/samba/smb.conf?" "${README_SAYS:+destructive}"; then
         local _tmp_smb
@@ -5114,7 +5631,7 @@ PYALIAS
   if (is_critical_service elasticsearch || [[ -f /etc/elasticsearch/elasticsearch.yml ]]) && [[ -f /etc/elasticsearch/elasticsearch.yml ]]; then
     if grep -qE '^[[:space:]]*network\.host:[[:space:]]*0\.0\.0\.0' /etc/elasticsearch/elasticsearch.yml; then
       finding HIGH "Elasticsearch binds to 0.0.0.0 (network.host) — should bind localhost unless remote access required!"
-      if ask_yes_no "Bind Elasticsearch network.host to localhost in /etc/elasticsearch/elasticsearch.yml?"; then
+      if ! keep_by_readme elasticsearch 9200 && ask_yes_no "Bind Elasticsearch network.host to localhost in /etc/elasticsearch/elasticsearch.yml (n if other computers use it)?" destructive; then
         backup_file /etc/elasticsearch/elasticsearch.yml
         sed_i 's~^[[:space:]]*network\.host:.*~network.host: localhost~' /etc/elasticsearch/elasticsearch.yml
         restart_or_rollback elasticsearch /etc/elasticsearch/elasticsearch.yml && finding FIXED "Bound Elasticsearch to localhost."
@@ -5204,11 +5721,16 @@ PYALIAS
       fi
     fi
     if ! grep -qE 'version[[:space:]]+"none";' /etc/bind/named.conf.options; then
-      if ask_yes_no "Add 'version \"none\";' and 'allow-transfer { none; };' to Bind9 named.conf.options?"; then
+      # A second name server gets its copy only if the README's sentence about it is respected
+      local bopt='version "none";'
+      if ! grep -qE '^[[:space:]]*allow-transfer' /etc/bind/named.conf.options; then
+        README_TEXT="$(readme_lines 'dns|zone|name ?server|bind|secondary|slave')" keep_by_readme secondary slave "second name server" zone zones ns2 || { [[ -z "$RISK" ]] && bopt+=$'\\n\tallow-transfer { none; };'; }
+      fi
+      if ask_yes_no "Add $(sed 's/\\n\t/ and /' <<< "$bopt") to Bind9 named.conf.options?"; then
         local _btmp2
         _btmp2="$(mktemp)"
         cp -a /etc/bind/named.conf.options "$_btmp2"
-        sed_i '/options[[:space:]]*\{/a \\tversion "none";\n\tallow-transfer { none; };' "$_btmp2"
+        sed_i "/options[[:space:]]*\\{/a \\\\t$bopt" "$_btmp2"
         if ! command -v named-checkconf >/dev/null 2>&1 || named-checkconf "$_btmp2" >/dev/null 2>&1; then
           backup_file /etc/bind/named.conf.options
           cat "$_btmp2" > /etc/bind/named.conf.options || EDIT_ERR=1
@@ -5676,8 +6198,14 @@ check_install_hooks() {
   # Runs before the first section that installs or removes packages: that would start the hooks
   (( HOOKS_CHECKED == 1 )) && return
   HOOKS_CHECKED=1
-  local file n cmd progs prog
-  for file in /etc/apt/apt.conf /etc/apt/apt.conf.d/* /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d/*; do
+  local file n cmd progs prog included
+  # "#include" looks like a comment, but APT reads that file too
+  included="$(grep -hsE '^[[:space:]]*#include[[:space:]]' /etc/apt/apt.conf /etc/apt/apt.conf.d/* | grep -oE '/[^";[:space:]]+' | sort -u)"
+  for file in $included; do
+    [[ -d "$file" ]] && included+=" $(ls -d "$file"/* 2>/dev/null)"
+    finding WARN "APT also reads $file (an #include line in /etc/apt/apt.conf.d)."
+  done
+  for file in /etc/apt/apt.conf /etc/apt/apt.conf.d/* $included /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d/*; do
     [[ -f "$file" ]] && ! is_stock_file "$file" || continue
     while IFS=$'\t' read -r n cmd <&4; do
       [[ -n "$cmd" ]] || continue
@@ -5698,9 +6226,10 @@ check_install_hooks() {
         fi
         for prog in $progs; do
           ask_yes_no "Remove $prog too, and stop it if it runs (backed up first)?" destructive || continue
+          detach_program "$prog"
           backup_file "$prog"
           chattr -ia "$prog" 2>/dev/null
-          pkill -f -- "$prog" 2>/dev/null
+          kill_program "$prog"
           rm -f -- "$prog" && finding FIXED "Removed $prog."
         done
       fi
@@ -5823,8 +6352,10 @@ sec_software() {
       [[ -z "$sname" ]] && continue
       if [[ "$sname" =~ $RE_PROHIB_HACKING || "$sname" =~ $RE_PROHIB_GAMES || "$sname" =~ $RE_PROHIB_P2P || "$sname" =~ $RE_PROHIB_REMOTE ]]; then
         finding HIGH "Prohibited Snap installed: $sname"
+        if grep -qxiF -- "$sname" <<< "${REQUIRED_SOFTWARE// /$'\n'}"; then finding INFO "Kept, it is in REQUIRED_SOFTWARE: $sname"; continue; fi
+        keep_by_readme "$sname" && continue
         if ask_yes_no "Remove Snap '$sname' (snap remove --purge)?" destructive; then
-          snap remove --purge "$sname" >/dev/null 2>&1 && finding FIXED "Removed Snap $sname."
+          if snap remove --purge "$sname" >/dev/null 2>&1; then finding FIXED "Removed Snap $sname."; else finding WARN "Snap could not remove $sname."; fi
         fi
       fi
     done < <(snap list 2>/dev/null | awk 'NR>1 {print $1}' || true)
@@ -5832,13 +6363,16 @@ sec_software() {
 
   # Flatpak check
   if command -v flatpak >/dev/null 2>&1; then
-    local fid re_fp='(transmission|qbittorrent|deluge|nicotine|steam|minetest|supertux|wireshark|teamviewer|anydesk|rustdesk|lutris)'
+    local fid fname re_fp='(transmission|qbittorrent|deluge|nicotine|steam|minetest|supertux|wireshark|teamviewer|anydesk|rustdesk|lutris)'
     while IFS= read -r fid; do
       [[ -z "$fid" ]] && continue
       if [[ "${fid,,}" =~ $re_fp ]]; then
+        fname="${BASH_REMATCH[1]}"
         finding HIGH "Prohibited Flatpak installed: $fid"
+        if grep -qxiF -- "$fname" <<< "${REQUIRED_SOFTWARE// /$'\n'}"; then finding INFO "Kept, it is in REQUIRED_SOFTWARE: $fname"; continue; fi
+        keep_by_readme "$fname" && continue
         if ask_yes_no "Uninstall Flatpak '$fid'?" destructive; then
-          flatpak uninstall -y --noninteractive "$fid" >/dev/null 2>&1 && finding FIXED "Removed Flatpak $fid."
+          if flatpak uninstall -y --noninteractive "$fid" >/dev/null 2>&1; then finding FIXED "Removed Flatpak $fid."; else finding WARN "Flatpak could not remove $fid."; fi
         fi
       fi
     done < <(flatpak list --app --columns=application 2>/dev/null || true)
@@ -5904,6 +6438,14 @@ sec_software() {
 # -----------------------------------------------------------------------------
 # SECTION 11: Prohibited Media (25 exts) & Sensitive Data Files
 # -----------------------------------------------------------------------------
+web_roots() {
+  # Folders of web pages, without those that lie in another one
+  { ls -d /var/www /srv/www 2>/dev/null
+    grep -Rhsi -E '^[[:space:]]*(DocumentRoot|Alias)[[:space:]]' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf | grep -vE '/usr/(share|lib)' | grep -oE '/[^"[:space:]]+' | grep -vE '/$' 
+    grep -RhsE '(^|[{;[:space:]])(root|alias)[[:space:]]+/' /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf | sed -E 's/.*(root|alias)[[:space:]]+([^;[:space:]]+).*/\2/'
+  } | sed 's:/*$::' | grep -vxE '|/home|/srv|/var|/opt|/tmp|/usr|/root|/etc|/usr/share.*' | sort -u | awk 'NR == 1 || index($0, last "/") != 1 {print; last = $0}' | while IFS= read -r f; do [[ -d "$f" ]] && echo "$f"; done
+}
+
 service_folders() {
   # Folders that web, file and FTP servers offer, and those of services that belong to no package, one per line
   local sf_dir sf_unit
@@ -5913,6 +6455,8 @@ service_folders() {
     grep -hsiE '^[[:space:]]*path[[:space:]]*=' /etc/samba/smb.conf
     grep -hsE '^/' /etc/exports | awk '{print $1}'
     grep -hsE '^(local_root|anon_root)=' /etc/vsftpd.conf
+    # Links inside of web folders lead out of them
+    find /var/www /srv/www /srv/http -maxdepth 4 -type l -exec readlink -f {} + 2>/dev/null
     for sf_unit in /etc/systemd/system/*.service /usr/local/lib/systemd/system/*.service; do
       [[ -f "$sf_unit" ]] || continue
       sed -nE 's/^WorkingDirectory=-?//p' "$sf_unit"
@@ -6058,7 +6602,8 @@ sec_files() {
     for f in "${macros[@]}"; do
       finding HIGH "Macro-enabled Office document (check for forensics first — possible malware dropper!): $f"
     done
-    if ask_yes_no "Delete listed ${#macros[@]} macro-enabled Office file(s) (backed up first)?" destructive; then
+    filter_by_readme macros
+    if (( ${#macros[@]} > 0 )) && ask_yes_no "Delete listed ${#macros[@]} macro-enabled Office file(s) (backed up first)?" destructive; then
       for f in "${macros[@]}"; do
         backup_file "$f"
         rm -f -- "$f"
@@ -6226,6 +6771,7 @@ sec_backdoors() {
         for bs in "${bscripts[@]}"; do
           in_list "$bs" "$handled_bscripts" || handled_bscripts+=" $bs"
           if ask_yes_no "Back up and delete non-packaged backdoor script '$bs'?" destructive; then
+            detach_program "$bs"
             command -v chattr >/dev/null 2>&1 && chattr -ia "$bs" 2>/dev/null || true
             backup_file "$bs"
             rm -f -- "$bs" && finding FIXED "Removed backdoor script $bs."
@@ -6391,7 +6937,7 @@ sec_backdoors() {
   done
 
   # 3c. Drop-ins that start a foreign program or load a foreign library into a service
-  local dunit dprogs dhits dline dprog
+  local dunit dprogs dhits dline dprog ltarget
   for hookf in {/etc,/run,/usr/local/lib,/usr/lib}/systemd/{system,user}/*.d/*.conf; do
     [[ -f "$hookf" && ! -L "$hookf" && ! "$hookf" =~ $SCORING_REGEX ]] && not_owned "$hookf" || continue
     dunit="$(basename "$(dirname "$hookf")")"; dunit="${dunit%.d}"
@@ -6399,29 +6945,50 @@ sec_backdoors() {
     while IFS= read -r dline; do
       [[ -n "$dline" ]] || continue
       dprog="$(foreign_programs "${dline#*=}" | xargs)"
+      ltarget="$(sed -E 's/^[0-9]+:[[:space:]]*Exec[A-Za-z]*=[@+!:]*//' <<< "$dline" | awk '{print $1}')"
+      if [[ "$ltarget" == /* && ! -e "$ltarget" ]]; then
+        dhits+="$dline"$'\n'
+        finding HIGH "$dunit cannot start: $hookf names a program that does not exist: $ltarget"
+        continue
+      fi
       if [[ -n "$dprog" || "$dline" =~ LD_(PRELOAD|AUDIT|LIBRARY_PATH) ]] || grep -qE "$re_susp" <<< "$dline"; then
         dhits+="$dline"$'\n'; dprogs+=" $dprog"
       fi
     done < <(grep -nE '^[[:space:]]*(Exec[A-Za-z]*=.|Environment=.*LD_(PRELOAD|AUDIT|LIBRARY_PATH))' "$hookf")
     [[ -n "$dhits" ]] || continue
     finding CRITICAL "An addition to $dunit starts something foreign or changes its libraries ($hookf): $(cut -d: -f2- <<< "$dhits" | tr '\n' ';')"
-    readme_about $dprogs $(for dprog in $dprogs; do basename "$dprog"; done) && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+    keep_by_readme $dprogs $(for dprog in $dprogs; do basename "$dprog"; done) && continue
     if ask_yes_no "Comment out these line(s) in $hookf?" destructive; then
       comment_hits "$hookf" "$dhits" || EDIT_ERR=1
-      [[ $HAS_SYSTEMD -eq 1 ]] && systemctl daemon-reload >/dev/null 2>&1
+      clear_empty_exec "$hookf"
+      if [[ $HAS_SYSTEMD -eq 1 ]]; then
+        systemctl daemon-reload >/dev/null 2>&1
+        if [[ "$dunit" == *.* && "$(systemctl show -p LoadState --value "$dunit" 2>/dev/null)" =~ ^(bad-setting|error)$ ]]; then
+          restore_backup "$hookf"
+          systemctl daemon-reload >/dev/null 2>&1
+          finding CRITICAL "$dunit could not start any more without these lines, so $hookf is as before. Edit it by hand: systemctl cat $dunit"
+          continue
+        fi
+      fi
       finding FIXED "Commented out the additions to $dunit in $hookf."
       for dprog in $dprogs; do
         ask_yes_no "Remove $dprog too, and stop it if it runs (backed up first)?" destructive || continue
+        detach_program "$dprog"
         backup_file "$dprog"
         chattr -ia "$dprog" 2>/dev/null
-        pkill -f -- "$dprog" 2>/dev/null
+        kill_program "$dprog"
         rm -f -- "$dprog" && finding FIXED "Removed $dprog."
         in_list "$dprog" "$handled_bscripts" || handled_bscripts+=" $dprog"
       done
+      # The service still runs with the old settings, or was stopped with the program
+      if [[ $HAS_SYSTEMD -eq 1 && "$dunit" == *.service && "$dunit" != *@.service ]] && systemctl is-enabled "$dunit" >/dev/null 2>&1; then
+        systemctl reset-failed "$dunit" >/dev/null 2>&1
+        systemctl restart "$dunit" >/dev/null 2>&1
+        unit_active "$dunit" || finding CRITICAL "$dunit does not run after this change. Look: systemctl status $dunit"
+      fi
     fi
   done
   # Units that are only linked from another place, and programs that write units at every start
-  local ltarget
   for hookf in /etc/systemd/system/*.{service,timer,socket,path} /etc/systemd/user/*.{service,timer}; do
     [[ -L "$hookf" ]] || continue
     ltarget="$(readlink -f "$hookf")"
@@ -6429,7 +6996,7 @@ sec_backdoors() {
     [[ "$ltarget" =~ $SCORING_REGEX ]] && continue
     finding HIGH "The unit ${hookf##*/} is linked from an unusual place: $ltarget ($(grep -hE '^Exec' "$ltarget" 2>/dev/null | head -n2 | xargs -d'\n'))"
     is_critical_service "${hookf##*/}" && continue
-    readme_about "$(sed 's/\.[a-z]*$//' <<< "${hookf##*/}")" && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+    keep_by_readme "$(sed 's/\.[a-z]*$//' <<< "${hookf##*/}")" "$ltarget" && continue
     if ask_yes_no "Stop and disable ${hookf##*/}?" destructive; then
       record_link "$hookf"
       stop_units "${hookf##*/}"
@@ -6451,9 +7018,16 @@ sec_backdoors() {
     [[ -f "$hookf" && ! -L "$hookf" && ! "$hookf" =~ $SCORING_REGEX ]] || continue
     not_owned "$hookf" || continue
     hshow="$(grep -aEv '^[[:space:]]*(#|;|$)' "$hookf" 2>/dev/null | head -n3 | cut -c1-160 | tr '\n' ';' | tr -cd '[:print:]')"
-    if grep -qaE "$re_susp" "$hookf" || [[ -n "$(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf")" ]]; then
+    if [[ "$hookf" == */@(site|user)customize.py ]] || grep -qaE "$re_susp" "$hookf" || [[ -n "$(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf")" ]]; then
       finding CRITICAL "The system runs this by itself, it belongs to no package and starts something foreign or suspicious: $hookf: $hshow"
-      readme_about "$hookf" "${hookf##*/}" && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+      keep_by_readme "$hookf" "${hookf##*/}" $(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf" | head -n 5) && continue
+      if ask_yes_no "Remove $hookf (backed up first)?" destructive; then
+        backup_file "$hookf"
+        rm -f -- "$hookf" && finding FIXED "Removed $hookf."
+      fi
+    elif [[ "$hookf" == */polkit-1/* ]] && grep -qE 'Result\.YES|^Result(Any|Inactive|Active)=yes' "$hookf"; then
+      finding CRITICAL "This rule gives rights of root without a password (polkit): $hookf: $hshow"
+      keep_by_readme "$hookf" polkit $(grep -oE 'user *== *"[^"]+"|isInGroup\("[^"]+"|Identity=.*' "$hookf" | grep -oE '[a-z_][a-z0-9_-]{2,}' | grep -vxE 'user|unix-(user|group)|isInGroup|sudo|adm') && continue
       if ask_yes_no "Remove $hookf (backed up first)?" destructive; then
         backup_file "$hookf"
         rm -f -- "$hookf" && finding FIXED "Removed $hookf."
@@ -6464,9 +7038,40 @@ sec_backdoors() {
   done < <(find /etc/logrotate.d /etc/network/if-up.d /etc/network/if-down.d /etc/network/if-pre-up.d /etc/network/if-post-down.d \
       /etc/dhcp/dhclient-enter-hooks.d /etc/dhcp/dhclient-exit-hooks.d /etc/ld.so.conf.d /etc/modules-load.d /etc/tmpfiles.d /etc/polkit-1/rules.d /etc/polkit-1/localauthority \
       /etc/kernel /etc/initramfs-tools/hooks /etc/initramfs-tools/scripts /etc/ppp /etc/acpi/events /etc/xdg/autostart /etc/X11/Xsession.d /etc/profile.d \
+      /etc/systemd/system-sleep /etc/systemd/system-shutdown /usr/lib/systemd/system-sleep /usr/lib/systemd/system-shutdown /etc/needrestart /etc/sysusers.d /usr/lib/sysusers.d /etc/modprobe.d \
       /usr/lib/udev/rules.d /usr/lib/tmpfiles.d /usr/lib/modules-load.d /usr/share/dbus-1/system-services /usr/share/polkit-1/rules.d /usr/share/polkit-1/actions \
       -maxdepth 3 -type f 2>/dev/null | head -n 200
-    ls /usr/lib/python3*/dist-packages/*.pth /usr/local/lib/python3*/dist-packages/*.pth /usr/lib/python3*/{sitecustomize,usercustomize}.py /usr/local/lib/python3*/dist-packages/{sitecustomize,usercustomize}.py 2>/dev/null)
+    ls /usr/lib/python3*/dist-packages/*.pth /usr/local/lib/python3*/dist-packages/*.pth /usr/lib/python3*/{sitecustomize,usercustomize}.py /usr/lib/python3*/dist-packages/{sitecustomize,usercustomize}.py /usr/local/lib/python3*/dist-packages/{sitecustomize,usercustomize}.py 2>/dev/null)
+
+  # 3e. Settings files that can run a command or make a user
+  special_lines() {
+    # special_lines "what it is" 'regular expression' FILE...
+    local what="$1" re="$2" f hits
+    shift 2
+    for f in "$@"; do
+      [[ -f "$f" && ! "$f" =~ $SCORING_REGEX ]] && ! is_stock_file "$f" || continue
+      hits="$(grep -nE "$re" "$f" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE "${SPECIAL_SKIP:-^\$}")"
+      [[ -n "$hits" ]] || continue
+      finding CRITICAL "$what ($f): $(cut -d: -f2- <<< "$hits" | head -n 5 | xargs -d'\n')"
+      if ask_yes_no "Comment out these line(s) in $f?" destructive; then
+        comment_hits "$f" "$hits" || EDIT_ERR=1
+        finding FIXED "Commented out these line(s) in $f."
+      fi
+    done
+  }
+  special_lines "needrestart runs a command at every installation" '\b(system|exec|qx|eval)\b|`|\bopen[[:space:]]*\(.*\|' /etc/needrestart/needrestart.conf /etc/needrestart/conf.d/*
+  special_lines "A second root user would come back at every start" '^[[:space:]]*u!?[[:space:]]+[^r[:space:]][^[:space:]]*[[:space:]]+"?0(:[0-9]+)?"?([[:space:]]|$)' /etc/sysusers.d/*.conf /usr/lib/sysusers.d/*.conf /run/sysusers.d/*.conf
+  # (switched off with /bin/true or /bin/false is what everybody wants)
+  SPECIAL_SKIP='^[0-9]+:[[:space:]]*install[[:space:]]+[^[:space:]]+[[:space:]]+(((/usr)?/s?bin/)?(true|false)[[:space:]]*(#.*)?|((/usr)?/s?bin/)?modprobe[[:space:]][^;|&`$]*(&&[[:space:]]*((/usr)?/s?bin/)?(modprobe[^;|&`$]*|true)[[:space:]]*)?)$' \
+    special_lines "Loading a kernel module runs this command" '^[[:space:]]*install[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]' /etc/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf /run/modprobe.d/*.conf
+  special_lines "A connection from outside starts a command" ':[[:space:]]*(spawn|twist)\b|:.*:[[:space:]]*(spawn|twist)\b' /etc/hosts.allow /etc/hosts.deny
+  hits="$(grep -nE '^[[:space:]]*(passwd|shadow|group|gshadow|sudoers):' /etc/nsswitch.conf 2>/dev/null | grep -vE ':[[:space:]]*((files|compat|systemd|sss|ldap|winbind|nis|nisplus|db|extrausers|\[[^]]*\])[[:space:]]*)*(#.*)?$')"
+  [[ -n "$hits" ]] && finding CRITICAL "Accounts also come from an unusual source, look for a library libnss_NAME.so without a package (/etc/nsswitch.conf): $(cut -d: -f2- <<< "$hits" | xargs -d'\n')"
+  for hookf in /root/.bash_history /home/*/.bash_history; do
+    [[ -L "$hookf" ]] || continue
+    finding WARN "The command history of $(stat -c %U "$hookf") is thrown away: $hookf is a link to $(readlink "$hookf")."
+    if ask_yes_no "Remove this link (new commands are then recorded again)?"; then record_link "$hookf"; rm -f -- "$hookf" && finding FIXED "Commands are recorded again."; fi
+  done
 
   local atj
   for atj in /var/spool/cron/atjobs/*; do
@@ -6502,7 +7107,7 @@ sec_backdoors() {
   local re_interp='^(python[0-9.]*|perl[0-9.]*|ruby|php[0-9.]*|bash|sh|dash|zsh|nc|nc\.traditional|ncat|netcat|socat)$'
   local re_script_ext='\.(py|pl|rb|php|sh)$'
   local _pf_list=() _pf_body=() _pf _cand _pl _prev_tok _pt _is_unowned_unit _tmp_p4
-  for _pf in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /etc/rc.local \
+  for _pf in /etc/crontab /etc/anacrontab /etc/cron.d/* /var/spool/cron/crontabs/* /etc/rc.local \
              /etc/systemd/system/*.service /lib/systemd/system/*.service /etc/init.d/*; do
     [[ -f "$_pf" && ! -L "$_pf" ]] || continue
     [[ "$_pf" =~ $SCORING_REGEX ]] && continue
@@ -6554,6 +7159,9 @@ sec_backdoors() {
               backup_file "$_pf"
               stop_units "${_pf##*/}"
               finding FIXED "Disabled systemd unit ${_pf##*/}."
+            elif [[ "$MODE" != audit ]]; then
+              finding INFO "Its program stays too: $_cand"      # whoever keeps the unit needs it
+              continue
             fi
           elif ask_yes_no "Comment out lines launching '${_cand##*/}' in $_pf?" destructive; then
             backup_file "$_pf"
@@ -6561,9 +7169,13 @@ sec_backdoors() {
             awk -v bfull="$_cand" '$0 !~ /^[[:space:]]*#/ && index($0, bfull) > 0 { print "# DISABLED-BY-CCP: " $0; next } { print }' "$_pf" > "$_tmp_p4" && cat "$_tmp_p4" > "$_pf" || EDIT_ERR=1
             rm -f "$_tmp_p4"
             finding FIXED "Commented out persistence line for $_cand in $_pf."
+          elif [[ "$MODE" != audit ]]; then
+            finding INFO "Its program stays too: $_cand"
+            continue
           fi
           if ask_yes_no "Kill if running, back up, and delete non-packaged script '$_cand'?" destructive; then
-            pkill -f -- "$_cand" 2>/dev/null || true
+            detach_program "$_cand"
+            kill_program "$_cand"
             command -v chattr >/dev/null 2>&1 && chattr -ia "$_cand" 2>/dev/null || true
             backup_file "$_cand"
             rm -f -- "$_cand" && finding FIXED "Removed non-packaged persistence script $_cand."
@@ -6576,7 +7188,7 @@ sec_backdoors() {
   ask_kill_suspicious
 
   # 5. Shell RC & alias hijack check
-  local re_rc_bad='(PATH=["'"'"']?(/tmp|/var/tmp|/dev/shm|\.?:)|PATH=[^#]*:(/tmp|/var/tmp|/dev/shm|\.)([:/"'"'"']|[[:space:]]|$)|LD_PRELOAD=|PROMPT_COMMAND=|alias[[:space:]]+(sudo|su|ls|ps|ss|netstat|apt|apt-get|passwd|ufw|cat)=)'
+  local re_rc_bad='(PATH=["'"'"']?(/tmp|/var/tmp|/dev/shm|\.?:)|PATH=[^#]*:(/tmp|/var/tmp|/dev/shm|\.)([:/"'"'"']|[[:space:]]|$)|LD_PRELOAD=|PROMPT_COMMAND=|HISTFILE=["'"'"']?(/dev/null|["'"'"']|[[:space:]]|$)|unset[[:space:]]+HISTFILE|HISTSIZE=0|alias[[:space:]]+(sudo|su|ls|ps|ss|netstat|apt|apt-get|passwd|ufw|cat)=)'
   local rcf
   for rcf in /etc/profile /etc/bash.bashrc /etc/environment /etc/profile.d/*.sh \
              /root/.bashrc /root/.profile /root/.bash_profile /root/.bash_aliases \
@@ -6586,7 +7198,13 @@ sec_backdoors() {
              /home/*/.bash_login /home/*/.bash_logout /home/*/.zprofile /home/*/.zshenv /home/*/.xprofile /home/*/.xsessionrc /home/*/.xsession /home/*/.ssh/rc; do
     [[ -f "$rcf" ]] || continue
     hits="$(grep -nE "($re_susp|$re_rc_bad)" "$rcf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
-    [[ -n "$hits" ]] && is_stock_conffile "$rcf" && continue
+    is_stock_conffile "$rcf" && continue
+    # Lines that start a program without a package. Lines that every new user gets are normal
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && ! grep -qxF -- "${line#*:}" /etc/skel/"${rcf##*/}" 2>/dev/null || continue
+      [[ "$rcf" == /etc/skel/* || -n "$(foreign_programs "${line#*:}")" ]] || continue
+      grep -qF -- "$line" <<< "$hits" || hits+="${hits:+$'\n'}$line"
+    done <<< "$([[ "$rcf" == /etc/skel/* ]] || grep -nE '^[^#]*/[A-Za-z0-9._-]+/' "$rcf" 2>/dev/null)"
     # Filter stock Ubuntu/Debian false positives (color ls alias & VTE prompt command)
     if [[ -n "$hits" ]]; then
       hits="$(printf '%s\n' "$hits" | grep -vE "alias[[:space:]]+ls=['\"]ls[[:space:]]+--color=auto['\"]" || true)"
@@ -6597,6 +7215,8 @@ sec_backdoors() {
     if [[ -n "$hits" ]]; then
       finding CRITICAL "Suspicious shell hook/alias in $rcf:"
       printf '%s\n' "$hits" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+      line="$(foreign_programs "$(cut -d: -f2- <<< "$hits")" | head -n 5)"
+      [[ -n "$line" ]] && keep_by_readme $line && continue
       if ask_yes_no "Comment out suspicious line(s) in $rcf?" destructive; then
         if comment_hits "$rcf" "$hits"; then
           finding FIXED "Commented out suspicious lines in $rcf."
@@ -6654,6 +7274,7 @@ sec_backdoors() {
     done
     if [[ $bad_host -eq 1 ]]; then
       finding HIGH "Non-standard /etc/hosts entry (possible hijack): $hline"
+      keep_by_readme $(sed 's/#.*//' <<< "$hline") $(sed 's/#.*//' <<< "$hline" | tr -s ' \t' '\n' | sed -nE 's/^([A-Za-z][A-Za-z0-9-]*)\..*/\1/p') && continue
       if ask_yes_no "Comment out this /etc/hosts line?" destructive; then
         if comment_exact /etc/hosts "$hline"; then
           finding FIXED "Commented out /etc/hosts line."
@@ -6672,7 +7293,7 @@ sec_backdoors() {
       local bname="${ulb##*/}"
       if [[ -e "/usr/bin/$bname" || -e "/bin/$bname" || -e "/usr/sbin/$bname" || -e "/sbin/$bname" ]]; then
         finding CRITICAL "PATH-shadow binary in /usr/local: $ulb shadows system '$bname'!"
-        readme_about "$ulb" && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+        keep_by_readme "$ulb" && continue
         if ask_yes_no "Remove $ulb, so that the system's own '$bname' is used (backed up first)?" destructive; then
           backup_file "$ulb"
           chattr -ia "$ulb" 2>/dev/null
@@ -6709,8 +7330,8 @@ sec_backdoors() {
   while IFS= read -r _ubf; do
     [[ -z "$_ubf" || "$_ubf" =~ $SCORING_REGEX ]] && continue
     in_list "$_ubf" "$div_all" && { finding INFO "$_ubf is the original of a diverted program (see above), so it stays."; continue; }
-    readme_about "$_ubf" "${_ubf##*/}" && { finding WARN "$_ubf belongs to no package, but the README says: $README_SAYS"; continue; }
     finding CRITICAL "Unpackaged file in system dir: $_ubf (possible exploit/PoC/backdoor)"
+    keep_by_readme "$_ubf" "${_ubf##*/}" && continue
     if ask_yes_no "Remove unpackaged file $_ubf (backed up first)?" destructive; then
       command -v chattr >/dev/null 2>&1 && chattr -ia "$_ubf" 2>/dev/null || true
       backup_file "$_ubf"
@@ -6778,8 +7399,14 @@ sec_backdoors() {
     fi
   done
 
-  # 10. PHP webshells & exposed credential files in /var/www
-  if [[ -d /var/www ]]; then
+  # 9b. Things that do not belong into a web folder
+  local web_dirs=()
+  mapfile -t web_dirs < <(web_roots)
+  hits="$(find "${web_dirs[@]}" -xdev \( -name .git -o -name .svn -o -iname '*.sql' -o -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -iname '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' -o -iname 'adminer*.php' \) -print 2>/dev/null | head -n 20 | xargs -d'\n')"
+  [[ -n "$hits" ]] && finding WARN "Everybody can perhaps download this from the web server, look at it and move it away: $hits"
+
+  # 10. PHP webshells & exposed credential files in web folders
+  if (( ${#web_dirs[@]} > 0 )); then
     local ws
     while IFS= read -r ws; do
       [[ -n "$ws" ]] || continue
@@ -6788,7 +7415,7 @@ sec_backdoors() {
         backup_file "$ws"
         rm -f "$ws" && finding FIXED "Removed $ws."
       fi
-    done < <(grep -rlE '(eval|assert)[[:space:]]*\(.*(base64_decode|gzinflate|str_rot13|\$_(GET|POST|REQUEST))|(shell_exec|passthru|system|proc_open)[[:space:]]*\(.*\$_(GET|POST|REQUEST)|(=|\(|;|\{|echo|print|return|<\?php|<\?=)[[:space:]]*@?`[^`]*\$_(GET|POST|REQUEST|COOKIE)|\$_(GET|POST|REQUEST|COOKIE)\[[^]]+\][[:space:]]*\(' /var/www --include='*.php*' --include='*.phtml' --include='*.phar' --include='*.inc' 2>/dev/null | head -n 20 || true)
+    done < <(grep -rlE '(eval|assert)[[:space:]]*\(.*(base64_decode|gzinflate|str_rot13|\$_(GET|POST|REQUEST))|(shell_exec|passthru|system|proc_open)[[:space:]]*\(.*\$_(GET|POST|REQUEST)|(=|\(|;|\{|echo|print|return|<\?php|<\?=)[[:space:]]*@?`[^`]*\$_(GET|POST|REQUEST|COOKIE)|\$_(GET|POST|REQUEST|COOKIE)\[[^]]+\][[:space:]]*\(' "${web_dirs[@]}" --include='*.php*' --include='*.phtml' --include='*.phar' --include='*.inc' 2>/dev/null | head -n 20 || true)
     # A page that only shows phpinfo(): a small file, not a program that contains such a page
     while IFS= read -r ws; do
       [[ -n "$ws" ]] || continue
@@ -6797,9 +7424,9 @@ sec_backdoors() {
         backup_file "$ws"
         rm -f -- "$ws" && finding FIXED "Removed $ws."
       fi
-    done < <(find /var/www -type f -name '*.php*' -size -1024c -exec grep -lE '\bphpinfo[[:space:]]*\(' {} + 2>/dev/null | head -n 20)
+    done < <(find "${web_dirs[@]}" -type f -name '*.php*' -size -1024c -exec grep -lE '\bphpinfo[[:space:]]*\(' {} + 2>/dev/null | head -n 20)
     local cf
-    for cf in /var/www/html/info.txt /var/www/html/passwords.txt /var/www/html/creds.txt /var/www/html/credentials.txt; do
+    for cf in $(for ws in "${web_dirs[@]}" /var/www/html; do [[ "$ws" == *[[:space:]]* ]] || printf '%s\n' "$ws"/{info,passwords,creds,credentials}.txt; done | sort -u); do
       [[ -f "$cf" ]] || continue
       finding HIGH "Exposed sensitive text file in webroot: $cf"
       if ask_yes_no "Remove exposed file $cf (backed up first)?" destructive; then
@@ -6879,16 +7506,19 @@ upgrade_blacklist() { apt-config dump 2>/dev/null | sed -nE 's/^Unattended-Upgra
 blocking_pins() {
   # Entries of an APT preferences file that hide or freeze updates, as "N<TAB>text". Normal and not listed:
   # snapd (Mint), the paid Ubuntu ESM archives, and low priorities for another release or for backports
-  awk -v RS= -v own="${OS_CODENAME:-none}|${UBUNTU_CODENAME:-none}" '
+  awk -v RS= -v own="${OS_CODENAME:-none}|${UBUNTU_CODENAME:-none}" -v base="${UBUNTU_CODENAME:-$OS_CODENAME}" '
     { pkg = pin = pri = ""; n = split($0, l, "\n")
       for (i = 1; i <= n; i++) {
         v = l[i]; sub(/^[A-Za-z-]+:[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v)
-        if (l[i] ~ /^Package:/) pkg = v; else if (l[i] ~ /^Pin:/) pin = v; else if (l[i] ~ /^Pin-Priority:/) pri = v
+        k = tolower(l[i])   # APT does not care about capital letters
+        if (k ~ /^package:/) pkg = v; else if (k ~ /^pin:/) pin = v; else if (k ~ /^pin-priority:/) pri = v
       }
       if (pkg == "" || pri == "" || pkg == "snapd" || pin ~ /UbuntuESM/) next
       rel = ""
       if (match(pin, /[ ,](a|n)=[^, ]+/)) { rel = substr(pin, RSTART, RLENGTH); sub(/.*=/, "", rel) }
       if (rel != "" && (rel !~ ("^([*]|(old)?stable|" own ")") || rel ~ /backports|proposed/)) next
+      # 1000 and more for the first release only: APT would even go back to it from a security update
+      if (pri + 0 >= 1000 && rel == base && pin !~ /linuxmint/) { print NR "\t" "Package " pkg "; Pin " pin "; Pin-Priority " pri; next }
       if (pri + 0 < 100 || (pin ~ /^version/ && pin !~ /^version[ \t]*[*]$/)) print NR "\t" "Package " pkg "; Pin " pin "; Pin-Priority " pri }' "$1"
 }
 
@@ -7068,7 +7698,7 @@ sec_updates() {
   fi
 
   # 2. Comment out AllowUnauthenticated / AllowInsecureRepositories in apt.conf*
-  local ac
+  local ac held
   for ac in /etc/apt/apt.conf /etc/apt/apt.conf.d/*; do
     [[ -f "$ac" ]] || continue
     # APT also takes yes, on, with and enable as "true"
@@ -7092,8 +7722,12 @@ sec_updates() {
     fi
   done
 
+  # Keys that belong to no package: whoever has them can sign packages for this computer
+  held=""
+  for ac in /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/*; do [[ -f "$ac" ]] && not_owned "$ac" && held+=" $ac"; done
+  [[ -n "$held" ]] && finding WARN "APT trusts key files that belong to no package, check whose they are ('gpg --show-keys FILE'):$held"
+
   # 3. Held packages
-  local held
   held="$(apt-mark showhold 2>/dev/null | tr '\n' ' ' | xargs 2>/dev/null || true)"
   if [[ -n "$held" ]]; then
     finding WARN "APT packages are held (frozen from updates): $held"
@@ -7153,12 +7787,12 @@ sec_updates() {
     while IFS=$'\t' read -r pin_no pin_text <&4; do
       [[ -n "$pin_no" ]] || continue
       finding HIGH "APT is told never to install or update: $pin_text ($pf)"
-      if ask_yes_no "$([[ "$(grep -c '^Package:' "$pf")" -le 1 ]] && echo "Remove $pf" || echo "Remove this entry from $pf") (backed up first)?" destructive; then
+      if ask_yes_no "$([[ "$(grep -ci '^Package:' "$pf")" -le 1 ]] && echo "Remove $pf" || echo "Remove this entry from $pf") (backed up first)?" destructive; then
         backup_file "$pf"
         tmp="$(mktemp)"
         awk -v RS= -v ORS='\n\n' -v no="$pin_no" 'NR != no' "$pf" > "$tmp" && cat "$tmp" > "$pf" || EDIT_ERR=1
         rm -f "$tmp"
-        grep -q '^Package:' "$pf" || rm -f -- "$pf"
+        grep -qi '^Package:' "$pf" || rm -f -- "$pf"
         finding FIXED "Removed from $pf: $pin_text"
       fi
     done 4< <(blocking_pins "$pf" | sort -t$'\t' -k1,1nr)
@@ -7530,6 +8164,17 @@ sec_logging() {
     fi
   fi
 
+  # The clock: without the right time, logs and certificates are worth little
+  if [[ $HAS_SYSTEMD -eq 1 ]] && ! unit_active chrony && ! unit_active chronyd && ! unit_active ntp && ! unit_active ntpsec && ! unit_active systemd-timesyncd; then
+    finding WARN "Nothing keeps the clock right (no time service runs)."
+    if unit_exists systemd-timesyncd.service && ask_yes_no "Start systemd-timesyncd?"; then
+      record_unit systemd-timesyncd.service
+      systemctl unmask systemd-timesyncd.service >/dev/null 2>&1
+      try systemctl enable --now systemd-timesyncd.service
+      finding FIXED "The clock is set over the network."
+    fi
+  fi
+
   # World-writable /var/log files
   local wwlogs=() lf
   while IFS= read -r -d '' lf; do
@@ -7557,7 +8202,10 @@ sec_desktop() {
     if grep -rqE '^[[:space:]]*(allow-guest|autologin-guest)[[:space:]]*=[[:space:]]*true' /etc/lightdm /etc/xdg/lightdm/lightdm.conf.d /usr/share/lightdm/lightdm.conf.d 2>/dev/null; then
       finding HIGH "LightDM guest login is enabled!"
     fi
-    if ask_yes_no "Harden LightDM (disable guest, hide user list, manual login in /etc/lightdm/lightdm.conf)?"; then
+    if ! grep -rqE '^[[:space:]]*(allow-guest|autologin-guest)[[:space:]]*=[[:space:]]*true' /etc/lightdm /etc/xdg/lightdm/lightdm.conf.d /usr/share/lightdm/lightdm.conf.d 2>/dev/null \
+       && [[ "$(grep -cE '^(allow-guest=false|greeter-hide-users=true|greeter-show-manual-login=true|xserver-allow-tcp=false)$' /etc/lightdm/lightdm.conf 2>/dev/null)" == 4 ]]; then
+      finding INFO "LightDM is already hardened."
+    elif ask_yes_no "Harden LightDM (disable guest, hide user list, manual login in /etc/lightdm/lightdm.conf)?"; then
       disable_guest=1
     fi
     if [[ -n "$auto_hits" ]]; then
