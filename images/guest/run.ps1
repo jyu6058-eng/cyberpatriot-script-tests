@@ -181,12 +181,14 @@ function Probe([string]$tag) {
     if (Wait-Job $j -Timeout 180) { Receive-Job $j -ErrorAction SilentlyContinue | ForEach-Object { $L.Add("$_") } } else { $L.Add('web probe timed out') }
     Remove-Job $j -Force -ErrorAction SilentlyContinue
     # Critical services must still answer from outside the program itself, with their own greeting where they have one
-    $ans = foreach ($pt in 21, 22, 25, 53, 80, 88, 110, 143, 389, 443, 445, 3389) {
+    # SSH can be on its own port (Town of Salem: 223)
+    $sshPorts = @(22) + @(Get-Content "$env:ProgramData\ssh\sshd_config" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*Port\s+(\d+)' } | ForEach-Object { [int]($_ -replace '\D') }) | Select-Object -Unique
+    $ans = foreach ($pt in @(21, 25, 53, 80, 88, 110, 143, 389, 443, 445, 3389) + $sshPorts | Sort-Object -Unique) {
         $c = New-Object Net.Sockets.TcpClient
         try {
             if ($c.ConnectAsync('127.0.0.1', $pt).Wait(3000)) {
                 $hi = ''
-                if ($pt -in 21, 22, 25, 110, 143) { $st = $c.GetStream(); $st.ReadTimeout = 5000; $buf = New-Object byte[] 200; try { $k = $st.Read($buf, 0, 200); $hi = ' (' + ([Text.Encoding]::ASCII.GetString($buf, 0, $k) -split "`r?`n")[0].Trim() + ')' } catch { $hi = ' (open, but says nothing)' } }
+                if ($pt -in @(21, 25, 110, 143) + $sshPorts) { $st = $c.GetStream(); $st.ReadTimeout = 5000; $buf = New-Object byte[] 200; try { $k = $st.Read($buf, 0, 200); $hi = ' (' + ([Text.Encoding]::ASCII.GetString($buf, 0, $k) -split "`r?`n")[0].Trim() + ')' } catch { $hi = ' (open, but says nothing)' } }
                 "$pt$hi"
             }
         } catch { } finally { $c.Close() }
