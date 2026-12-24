@@ -1,0 +1,365 @@
+# Synthetic, non-elevated tests. Parse production functions only. Never run
+# either script's entry point or any Windows account, policy or storage API.
+$ErrorActionPreference = 'Stop'
+$checks = 0
+function Check($ok, [string]$label) {
+    if (-not $ok) { throw "FAIL $label" }
+    $script:checks++
+    Write-Output "PASS $label"
+}
+function Throws([scriptblock]$action) {
+    try { & $action *> $null } catch { return $true }
+    return $false
+}
+$include = @{
+    'AccountSafety' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse'
+    'Harden' = 'Get-SignInState','Protect-SignIns','Confirm-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
+    'Users' = 'Read-AccountList','Test-ListIncomplete','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Ask',
+              'Confirm-RecoveryAcl','Write-RecoveryRecord','Invoke-PasswordChange','Ensure-UsersMembership','Try-Change',
+              'Invoke-LocalReview','Invoke-DomainReview'
+}
+foreach ($file in $include.Keys) {
+    $errors = $null
+    $tree = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\..\scripts\$file.ps1",[ref]$null,[ref]$errors)
+    if ($errors) { throw "Parse failure in $file" }
+    $functions = $tree.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] }
+    foreach ($fn in $include[$file]) {
+        $def = $functions | Where-Object { $_.Name -eq $fn }
+        if (-not $def) { throw "Missing function $fn" }
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    if ($file -eq 'Harden') { $harden = $tree.Extent.Text }
+    if ($file -eq 'Users') { $usersCode = $tree.Extent.Text }
+}
+
+function Account([string]$Name,[int]$rid) {
+    [pscustomobject]@{
+        Name=$Name; SamAccountName=$Name; ObjectClass='user'; SID=[pscustomobject]@{ Value="S-1-5-21-1-2-3-$rid" }
+        FullName=''; DisplayName=''; Enabled=$true; PasswordLastSet=(Get-Date).AddDays(-90); PasswordRequired=$true
+        PasswordExpires=$null; UserMayChangePassword=$true; UserPrincipalName=''; ServicePrincipalName=$null
+        PasswordExpired=0; UserFlags=0; AccountExpires=$null
+    }
+}
+function Task([string]$id, $kind='Password') { [pscustomobject]@{ TaskName='nightly'; Principal=@{UserId=$id;LogonType=$kind} } }
+function Get-CimInstance { $services }
+function Get-ScheduledTask { if ($taskError) { throw 'unavailable' }; $tasks }
+function Get-ADDomain { [pscustomobject]@{ NetBIOSName='CORP'; DNSRoot='corp.invalid' } }
+function Get-IisAccounts { Read-IisAccounts ([Xml.XmlReader]::Create([IO.StringReader]::new($fakeXml))) }
+function Get-Item { $registry }
+$registry = [pscustomobject]@{ DefaultUserName='auto'; DefaultDomainName='LAB'; DefaultPassword='synthetic-marker' }
+$registry | Add-Member ScriptMethod GetValue { param($name) $this.$name }
+$registry | Add-Member ScriptMethod GetValueNames { @('DefaultPassword') }
+$registry | Add-Member ScriptMethod GetValueKind { 'String' }
+$op = Account 'operator' 700
+$job = Account 'job' 701
+$web = Account 'web' 702
+$svc = Account 'svc' 703
+$ordinary = Account 'other' 704
+$reserved = Account 'Magistrate' 705
+$auto = Account 'auto' 706
+$old = Account 'old' 707
+$off = Account 'off' 708
+$foreign = Account 'foreign' 709
+$meSid=$op.SID.Value; $me=$op.Name
+$accounts=@($op,$job,$web,$svc,$ordinary,$reserved,$auto,$old,$off,$foreign)
+$web.UserPrincipalName='web.alias@partner.invalid'
+$services=@(@{Name='export';StartName='.\svc'},@{Name='unrelated';StartName='FOREST\other'})
+$tasks=@((Task $job.SID.Value),(Task 'LAB\old' 1),(Task '.\off' 'InteractiveOrPassword'),
+    (Task 'FOREST\other'),(Task 'foreign@corp.invalid'),(Task 'S-1-5-21-9-9-9-704'),(Task 'other' 'S4U'))
+$fakeXml="<configuration><location path='Example'><identity`n userName='LAB\web' password='synthetic-marker' /><other userName='CORP\other'/></location></configuration>"
+$usedAccounts = Get-AccountUse $accounts $false 'LAB' $meSid
+$uncertain=@{}
+Check ((Get-AppUse job) -match 'scheduled task nightly' -and (Get-AppUse old) -and (Get-AppUse off)) 'task SID, qualified name, numeric and interactive password logons'
+Check ((Get-AppUse web) -match 'web site Example' -and (Get-AppUse svc) -match 'service export' -and (Get-AppUse auto)) 'multiline IIS XML, service and qualified default user'
+Check ((Get-AppUse operator) -and (Get-AppUse Magistrate) -and -not (Get-AppUse other) -and -not (Get-AppUse foreign)) 'operator by SID, reserved name, no foreign short-name or S4U collision'
+$services=@(@{Name='export';StartName='CORP\svc'})
+$tasks=@((Task 'job' 6),(Task 'CORP\old'),(Task 'corp.invalid\off'),(Task 'LAB\foreign'),(Task 'web.alias@partner.invalid'))
+$fakeXml="<configuration><identity userName='web.alias@partner.invalid'/><identity userName='OUTSIDE\foreign'/></configuration>"
+$domainUse=Get-AccountUse $accounts $true 'LAB' $meSid
+Check ($domainUse.web -match 'scheduled task' -and $domainUse.web -match 'IIS' -and $domainUse.job -and $domainUse.old -and $domainUse.off -and $domainUse.svc) 'bare name, AD NetBIOS, DNS and exact alternate UPN resolve to SAM account'
+Check (-not $domainUse.foreign -and -not $domainUse.auto) 'domain review excludes machine and unrelated domain accounts'
+$taskError=$true
+Check (Throws { Get-AccountUse $accounts $false 'LAB' $meSid }) 'failed inventory stops changes'
+$taskError=$false; $tasks=@((Task ''))
+Check (Throws { Get-AccountUse $accounts $false 'LAB' $meSid }) 'missing password principal stops changes'
+$tasks=@((Task 'missing@corp.invalid'))
+Check (Throws { Get-AccountUse $accounts $true 'LAB' $meSid }) 'unknown UPN in this domain stops changes'
+$tasks=@(); $fakeXml='<invalid'
+Check (Throws { Get-AccountUse $accounts $true 'LAB' $meSid }) 'unreadable IIS configuration stops changes'
+
+# Exercise the actual expiry classifier, flags and pre/post checks on a model.
+function Say([string]$text) { $log.Add($text) }
+$log = [Collections.Generic.List[string]]::new()
+$events = [Collections.Generic.List[string]]::new()
+function Get-LocalUser($SID,$Name) {
+    if ($SID) { return $accounts | Where-Object { $_.SID.Value -eq $SID.Value } }
+    if ($Name) { return $accounts | Where-Object { $_.Name -eq $Name } }
+    return $accounts
+}
+function Get-LocalSignInEntry($Name) {
+    $a = Get-LocalUser -Name $Name
+    return @{ PasswordExpired=@{Value=$a.PasswordExpired}; UserFlags=@{Value=$a.UserFlags} }
+}
+function Set-LocalUser($SID,$PasswordNeverExpires,$UserMayChangePassword) {
+    $a = Get-LocalUser -SID $SID
+    $events.Add("flag $($a.Name) $PasswordNeverExpires")
+    if (-not $ignoreWrite) { $a.UserFlags=if ($PasswordNeverExpires) { 65536 } else { 0 } }
+}
+function net {
+    $a=Get-LocalUser -Name $args[1]
+    $events.Add("required $($a.Name)")
+    $a.PasswordRequired=$true
+    $script:LASTEXITCODE=0
+}
+$old.PasswordExpired=1; $off.Enabled=$false; $auto.UserFlags=65536
+$ordinary.PasswordRequired=$false; $ordinary.UserFlags=65536
+$op.PasswordLastSet=Get-Date; $reserved.PasswordLastSet=Get-Date
+$isDC=$false; $maxAge=60; $DryRun=$true
+$null=Protect-SignIns $accounts
+Set-OrdinaryUserFlags $accounts
+Check ($events.Count -eq 0) 'dry run makes no password or flag writes'
+$DryRun=$false; $SkipUserFlags=$true
+Check (Throws { Protect-SignIns $accounts }) 'SkipUserFlags refuses unsafe policy without a bypass'
+$SkipUserFlags=$false; $ignoreWrite=$true
+Check (Throws { Protect-SignIns $accounts }) 'ignored protection write stops policy'
+$ignoreWrite=$false; $job.PasswordExpired=$null
+Check (Throws { Protect-SignIns $accounts }) 'unknown initial expiry stops policy'
+$job.PasswordExpired=0; $events.Clear()
+$watch=Protect-SignIns $accounts
+Set-OrdinaryUserFlags $accounts
+Confirm-SignIns $watch
+$events.Add('apply')
+foreach ($a in $accounts) {
+    if ($a.Enabled -and $a.UserFlags -eq 0 -and $a.PasswordLastSet.AddDays($maxAge) -le (Get-Date)) { $a.PasswordExpired=1 }
+}
+# Interruption here: no final check or repair, new invocation with the same accounts.
+Check (-not $job.PasswordExpired -and -not $web.PasswordExpired -and -not $svc.PasswordExpired -and $ordinary.PasswordExpired) 'interruption leaves dependencies usable while ordinary control expires'
+Check ($events.IndexOf('required other') -ge 0 -and $events.IndexOf('required other') -lt $events.IndexOf('apply') -and
+    $harden -match '(?s)Protect-SignIns \$accounts\s+Set-OrdinaryUserFlags \$accounts\s+Confirm-SignIns \$watch.*?secedit /configure /db \$dbPath.*?Confirm-SignIns \$watch.*?gpupdate /force.*?Confirm-SignIns \$watch') 'blank-password flags and protections precede actual policy call, verification follows policy and refresh'
+$events.Clear()
+$watch=Protect-SignIns $accounts
+Set-OrdinaryUserFlags $accounts
+Confirm-SignIns $watch
+Check (-not $job.PasswordExpired -and -not ($events -match 'job|web|svc|auto|Magistrate|old|off|operator')) 'retry preserves service, task, IIS, operator and reserved accounts without extra writes'
+Check ($old.PasswordExpired -eq 1 -and -not $off.Enabled -and $old.UserFlags -eq 0 -and $off.UserFlags -eq 0) 'no revival of pre-expired or disabled accounts'
+$job.PasswordExpired=1
+Check ((Throws { Confirm-SignIns $watch }) -and $job.PasswordExpired) 'new expiry after policy fails verification without overriding intent'
+$job.PasswordExpired=0
+$reserved.PasswordLastSet=(Get-Date).AddDays(-90)
+Check (Throws { Protect-SignIns $accounts }) 'cannot change a reserved identity to allow policy'
+$reserved.PasswordLastSet=Get-Date
+$guest=Account 'visitor' 501
+$guest.PasswordLastSet=Get-Date
+$accounts+=$guest; $usedAccounts.visitor='used by a task'
+Check (Throws { Protect-SignIns $accounts }) 'template cannot disable a required guest account'
+
+# README parsing and both review loops. Even an automatic "yes" may not
+# bypass a protection. Decline only deletion of the control to test F19.
+$people=@('operator','member01','other')
+foreach ($body in 'All employees','Domain Users','Staff','Finance','',"member01`nAll employees","none`nmember01","member01`nProhibited Software`nexample","member01`nUnrecognized:`nexample","member01`n[unexpected]`nexample","member01`nAmy Lee","member01,other") {
+    $list=Read-AccountList "[admins]`noperator`n[users]`n$body"
+    Check (Test-ListIncomplete $list $people) ("report only for [{0}]" -f ($body -replace '\n',' / '))
+}
+$list=Read-AccountList "[admins]`noperator`n[users]`nmember01`nUsername: synthetic-marker"
+Check ($list.Unclear -and $list.Users -notcontains 'synthetic-marker') 'ambiguous label cannot expose a password through a user prompt'
+$list=Read-AccountList "[admins]`noperator`n[users]`nmember01`nFinance`n[group Finance]`nmember01"
+Check $list.Unclear 'group name mistaken for a person keeps mixed list report only'
+$list=Read-AccountList "[admins]`noperator`n[users]`nmember01`n# other"
+Check (Test-ListIncomplete $list @('operator','other')) 'no standard name matched even though the admins matched'
+$list=Read-AccountList "[admins]`noperator`nAuthorized Users on this server`nmember01"
+Check ($list.Users -contains 'member01' -and $list.Admins -notcontains 'member01' -and -not (Test-ListIncomplete $list $people)) 'unpunctuated standard user heading cannot confer admin rights'
+$list=Read-AccountList "[admins]`noperator`n[users]`nnone"
+Check (-not (Test-ListIncomplete $list $people)) 'explicit none allowed with a recognized admin'
+$list=Read-AccountList "Authorized Administrators (user:password):`noperator:synthetic-marker (you)`nAuthorized Users:`n$([char]0x2022) member01`nCritical Services:`nRDP`n[group Finance]`nmember01"
+Check ($list.Admins -contains 'operator' -and $list.Users.Count -eq 1 -and $list.Groups.Finance -contains 'member01' -and -not (Test-ListIncomplete $list $people)) 'password pairs, copied bullets, end of list and optional groups'
+$renamed=Account 'mr.stevenson' 710
+$short=Account 'alee' 711
+$short.FullName='Amy Lee'; $short.DisplayName='Amy Lee'
+$initial=Account 'jsmith' 712
+$member=Account 'member01' 713
+$local=@($op,$job,$web,$svc,$ordinary,$reserved,$renamed,$short,$initial,$member)
+$listText="[admins]`noperator`nstanley.stevenson`njohn.smith`n[users]`nmember01`njob`nMagistrate`n# Amy Lee"
+$list=Read-AccountList $listText
+$authorized=@($list.Admins)+@($list.Users); $admins=$list.Admins; $groups=$list.Groups
+$uncertain=Get-UncertainNames $local
+Check ($uncertain['mr.stevenson'] -and $uncertain['stanley.stevenson'] -and $uncertain.alee -and $uncertain.jsmith -and $uncertain['john.smith']) 'renames, short full name in text and first initial protect both sides'
+$skipRid='-(500|501|502|503|504)$'; $Apply=$true; $ResetPasswords=$false
+$deleted=[Collections.Generic.HashSet[string]]::new()
+$created=[Collections.Generic.List[string]]::new()
+$questions=[Collections.Generic.List[string]]::new()
+function Read-Host($prompt) {
+    $questions.Add($prompt)
+    if ($prompt -like "*Delete*'other'*") { return 'n' }
+    return 'y'
+}
+function Get-LocalGroup($SID,$Name) {
+    if ($SID -eq 'S-1-5-32-544') { return @{ Name='Administrators'; SID=@{ Value=$SID } } }
+    if ($Name -eq 'Example') { return @{ Name=$Name; SID=@{ Value='S-1-5-21-1-2-3-999' } } }
+}
+function Get-LocalGroupMember($Group,$SID) {
+    if ($SID -eq 'S-1-5-32-545') { if ($wasAdded) { $ordinary }; return }
+    if ($Group.Name -eq 'Example') { return @($job,$svc,$reserved,$script:member) }
+    return $local | Where-Object { $_.Name -ne 'member01' }
+}
+function Read-AdminMembers { throw 'mock group unavailable' }
+function Add-LocalGroupMember($SID,$Member) {
+    $events.Add("add $SID $Member")
+    if (-not $dropAdd) { $script:wasAdded=$true }
+}
+function Remove-LocalGroupMember($Member) { $events.Add("demote $Member") }
+function Remove-LocalUser { $events.Add('unexpected deletion') }
+function Enable-LocalUser { $events.Add('unexpected enable') }
+function New-LocalGroup { $events.Add('unexpected group') }
+function Get-ADGroupMember($Identity) { if ($Identity -eq 'Domain Admins') { $local | Where-Object { $_.Name -ne 'member01' } } }
+function Remove-ADGroupMember($Members) { $events.Add("demote $($Members.SamAccountName)") }
+function Add-ADGroupMember { $events.Add('unexpected promotion') }
+function Remove-ADUser { $events.Add('unexpected deletion') }
+function Enable-ADAccount { $events.Add('unexpected enable') }
+function New-LocalUser { $events.Add('unexpected create') }
+function New-ADUser { $events.Add('unexpected create') }
+$reportOnly=$true; $events.Clear()
+Invoke-LocalReview *> $null
+Check (-not $questions.Count -and -not $events.Count) 'report-only mode asks no mutation questions'
+$reportOnly=$false; $dropAdd=$true; $wasAdded=$false
+Invoke-LocalReview *> $null
+Check ($events.Count -eq 1 -and $events[0] -like 'add S-1-5-32-545 *' -and -not ($questions -match 'Magistrate|svc|job|web|alee|jsmith|stevenson|john.smith')) 'protected local users never offered, unverified Users membership blocks demotion'
+$dropAdd=$false; $events.Clear(); $questions.Clear()
+$groups=@{ Example=@('member01') }
+Invoke-LocalReview *> $null
+Check ($events.Count -eq 2 -and $events[0] -eq "add S-1-5-32-545 $($ordinary.SID.Value)" -and $events[1] -eq "demote $($ordinary.SID.Value)") 'even unlisted retained user joins Users before demotion, protected custom members kept'
+$adUsers=$local; $isDC=$true; $events.Clear(); $questions.Clear(); $groups=@{}
+$uncertain=Get-UncertainNames $adUsers
+Invoke-DomainReview *> $null
+Check ($events.Count -eq 1 -and $events[0] -eq 'demote other' -and -not ($questions -match 'Magistrate|svc|job|web|alee|jsmith|stevenson|john.smith')) 'domain deletion, promotion and demotion use the same protections'
+& {
+    function Invoke-PasswordChange($Name,$Existing) { $events.Add("reset $Name") }
+    $ResetPasswords=$true
+    $authorized=@($script:authorized)+@('web','svc','alee')
+    $accounts=$local
+    foreach ($isDC in $true,$false) {
+        $events.Clear()
+        if ($isDC) { Invoke-DomainReview *> $null } else { Invoke-LocalReview *> $null }
+        Check ((($events -match '^reset ') -join ',') -eq 'reset member01') "bulk reset protects dependencies, operator, reserved and ambiguous accounts (domain $isDC)"
+    }
+}
+$isDC=$false
+
+# Dry-run, backup and policy refresh paths must not leak Winlogon values.
+function Export-Clixml { }
+function Remove-ItemProperty { }
+$backup='.'; $want=[ordered]@{}; $undo=[Collections.Generic.List[object]]::new()
+$log.Clear(); $DryRun=$true
+Remove-RegValue 'mock' 'DefaultPassword'
+$DryRun=$false
+Remove-RegValue 'mock' 'DefaultPassword'
+Repair-AfterPolicy
+Check ($undo[0].Value -is [Security.SecureString] -and -not ($log -match 'synthetic-marker') -and
+    $harden -notmatch 'Say .*\$\(\$wlKey.GetValue\(''DefaultPassword''') 'no Winlogon secret in dry run, policy refresh log or serialized plaintext'
+
+# In-memory ACL only. Do not create files or look up real principals.
+$ownerSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1234')
+$acl=[Security.AccessControl.FileSecurity]::new()
+$acl.SetOwner($ownerSid); $acl.SetAccessRuleProtection($true,$false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerSid,'FullControl','Allow'))
+Check (-not (Throws { Confirm-RecoveryAcl $acl $ownerSid })) 'explicit owner-only ACL accepted'
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
+Check ((Throws { Confirm-RecoveryAcl $acl $ownerSid }) -and $usersCode -match '(?s)CreateNew.*WriteThrough.*Confirm-RecoveryAcl \$actual \$Owner.*Open-RecoveryFile \$pwFile.*try \{\s+if \(\$isDC\) \{ Invoke-DomainReview') 'extra reader rejected, exclusive storage checked before review'
+function MemoryJournal([int]$FailAt=0,[switch]$BadRead) {
+    $j=[pscustomobject]@{ Position=0; Length=0; Writes=0; FailAt=$FailAt; BadRead=$BadRead; Bytes=[byte[]]@(); Flushed=$false }
+    $j | Add-Member ScriptMethod Write {
+        param($bytes,$start,$length)
+        $this.Writes++
+        if ($this.Writes -eq $this.FailAt) { throw 'synthetic-marker' }
+        if ($this.Position -ne $this.Length) { throw 'overwriting pending record' }
+        $this.Bytes += $bytes
+        $this.Length += $length
+        $this.Flushed = $false
+    }
+    $j | Add-Member ScriptMethod Flush { param($toDisk) $this.Flushed=$toDisk }
+    $j | Add-Member ScriptMethod Read {
+        param($bytes,$start,$length)
+        if (-not $this.Flushed) { throw 'missing durable flush' }
+        [Array]::Copy($this.Bytes,$this.Position,$bytes,$start,$length)
+        if ($this.BadRead) { $bytes[0]=0 }
+        $events.Add('read back')
+        return $length
+    }
+    return $j
+}
+function Rows {
+    [Text.Encoding]::UTF8.GetString($journal.Bytes) -split "`r`n" | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }
+}
+function New-StrongPassword {
+    $pw=[Security.SecureString]::new()
+    foreach ($ch in 'synthetic-marker'.ToCharArray()) { $pw.AppendChar($ch) }
+    return $pw
+}
+function ConvertFrom-SecureString($SecureString) {
+    if ($failProtect) { throw 'synthetic-marker' }
+    return 'protected-placeholder'
+}
+function ConvertTo-SecureString($String) { if ($String -ne 'protected-placeholder') { throw 'bad ciphertext' }; New-StrongPassword }
+function MockMutation($Password,$Kind) {
+    if ($Password -isnot [Security.SecureString]) { throw 'expected secure input' }
+    $events.Add($Kind)
+    if ($refuse) { throw 'synthetic-marker' }
+    return $readback
+}
+function Set-LocalUser($Password) { MockMutation $Password 'local-reset' }
+function New-LocalUser($Password) { MockMutation $Password 'local-create' }
+function Set-ADAccountPassword($NewPassword) { MockMutation $NewPassword 'domain-reset' }
+function New-ADUser($AccountPassword) { MockMutation $AccountPassword 'domain-create' }
+function Get-LocalUser { $readback }
+function Get-ADUser { $readback }
+function Capture-Change($before) {
+    $output = & {
+        try { [void](Invoke-PasswordChange 'example' $before) }
+        catch { Write-Output $_.Exception.Message }
+    } *>&1
+    $all=$output -join ' '
+    if ($all -match 'synthetic-marker|protected-placeholder' -or [Text.Encoding]::UTF8.GetString($journal.Bytes) -match 'synthetic-marker') {
+        throw 'secret escaped into output or journal'
+    }
+    return $all
+}
+$pwFile='memory'; $original=Account 'example' 790; $readback=Account 'example' 790
+$readback.PasswordLastSet=Get-Date
+foreach ($isDC in $false,$true) {
+    foreach ($create in $true,$false) {
+        $kind = if ($isDC) { 'domain' } else { 'local' }
+        if ($create) { $existing=$null; $kind+='-create' } else { $existing=$original; $kind+='-reset' }
+        $changes=0; $events.Clear(); $uncertain=@{}
+        $journal=MemoryJournal 1
+        $out=Capture-Change $existing
+        Check ($out -match 'FAILED before' -and -not $events.Count -and -not $changes) "$kind first write failure blocks mutation"
+        $journal=MemoryJournal 2
+        $out=Capture-Change $existing
+        $rows=@(Rows)
+        Check ($out -match 'FAILED.*pending' -and $changes -eq 0 -and $rows.Count -eq 1 -and $rows[0].status -eq 'pending' -and
+            $rows[0].protected -eq 'protected-placeholder' -and ($events -join ',') -eq "read back,$kind") "$kind final write failure leaves pending recovery and no success"
+        $journal=MemoryJournal; $events.Clear(); $refuse=$true
+        $out=Capture-Change $existing
+        $rows=@(Rows); $refuse=$false
+        Check ($out -match 'FAILED' -and -not $changes -and $rows[1].status -eq 'failed' -and $uncertain.example) "$kind provider failure redacted and quarantined"
+        $journal=MemoryJournal; $events.Clear(); $uncertain=@{}
+        $out=Capture-Change $existing
+        $rows=@(Rows)
+        Check ($out -match 'verified' -and $changes -eq 1 -and $rows[0].status -eq 'pending' -and $rows[1].status -eq 'verified' -and
+            $rows[0].id -eq $rows[1].id -and ($events -join ',') -eq "read back,$kind,read back") "$kind verified and counted only after both writes"
+    }
+}
+$isDC=$false; $changes=0; $events.Clear(); $journal=MemoryJournal -BadRead
+$out=Capture-Change $original
+Check ($out -match 'FAILED before' -and ($events -join ',') -eq 'read back') 'damaged readback blocks reset'
+$events.Clear(); $journal=MemoryJournal; $failProtect=$true
+$out=Capture-Change $original
+Check ($out -match 'FAILED before' -and -not $events.Count -and -not $journal.Length) 'protection failure redacted before storage or mutation'
+$failProtect=$false; $readback=$original
+$out=Capture-Change $original
+Check ($out -match 'unverified' -and -not $changes -and @(Rows)[1].status -eq 'unverified') 'timestamp did not advance, no false reset success'
+$journal=MemoryJournal 3; $readback=Account 'example' 790; $readback.PasswordLastSet=Get-Date
+$events.Clear()
+$null=Capture-Change $original
+$out=Capture-Change $original
+Check ($changes -eq 1 -and $out -match 'FAILED before' -and @(Rows).Count -eq 2 -and ($events -join ',') -eq 'read back,local-reset,read back') 'later failure leaves previous recovery intact and skips next mutation'
+Write-Output "Passed $checks account safety checks"

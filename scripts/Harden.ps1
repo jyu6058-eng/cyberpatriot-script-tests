@@ -17,7 +17,10 @@
   old security policy, audit policy, firewall and the registry keys it edits.
 
 .USAGE
-  Elevated PowerShell:
+  Keep AccountSafety.ps1 next to this script. Run elevated PowerShell.
+  Required local accounts at risk of immediate expiry are exempted before policy.
+  Rotate these passwords with their dependencies and restore expiry manually.
+  Run registry undo as the same operator on this computer.
     Set-ExecutionPolicy -Scope Process Bypass -Force
     .\Harden.ps1 -DryRun      # show what would change, change nothing
     .\Harden.ps1              # apply
@@ -65,6 +68,12 @@ function Save-Old($Key, [string]$Path, [string]$Name) {
     if ($Key -and $Key.GetValueNames() -contains $Name) {
         $old.Kind  = [string]$Key.GetValueKind($Name)
         $old.Value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($Name -eq 'DefaultPassword') {
+            # Export-Clixml protects SecureString for the current Windows user.
+            $secret = [Security.SecureString]::new()
+            foreach ($ch in ([string]$old.Value).ToCharArray()) { $secret.AppendChar($ch) }
+            $old.Value = $secret
+        }
     }
     $undo.Add($old)
     $undo | Export-Clixml -Path (Join-Path $backup 'registry-before.xml') -ErrorAction Stop
@@ -90,12 +99,20 @@ function Remove-RegValue([string]$Path, [string]$Name) {
     $want["$Path|$Name"] = @{ Path = $Path; Name = $Name; Remove = $true }
     $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $k -or $null -eq $k.GetValue($Name, $null)) { return }
-    if ($DryRun) { Say "  would remove $Path\$Name (currently $($k.GetValue($Name)))" 'Yellow'; return }
+    if ($DryRun) {
+        $display = if ($Name -eq 'DefaultPassword') { '[redacted]' } else { $k.GetValue($Name) }
+        Say "  would remove $Path\$Name (currently $display)" 'Yellow'
+        return
+    }
     try {
         Save-Old $k $Path $Name
         Remove-ItemProperty -LiteralPath $Path -Name $Name -Force -ErrorAction Stop
         Say "  removed $Path\$Name" 'Green'
-    } catch { $want.Remove("$Path|$Name"); Say "  FAILED: remove $Path\$Name - $($_.Exception.Message)" 'Red' }
+    } catch {
+        $want.Remove("$Path|$Name")
+        $reason = if ($Name -eq 'DefaultPassword') { 'check the protected backup and Winlogon' } else { $_.Exception.Message }
+        Say "  FAILED: remove $Path\$Name - $reason" 'Red'
+    }
 }
 # Group Policy runs again at the end, so read every wanted value back and put it right once more
 function Repair-AfterPolicy {
@@ -114,7 +131,8 @@ function Repair-AfterPolicy {
                 if (-not $k) { New-Item -Path $w.Path -Force -ErrorAction Stop | Out-Null }
                 New-ItemProperty -LiteralPath $w.Path -Name $w.Name -Value $w.Value -PropertyType $w.Type -Force -ErrorAction Stop | Out-Null
             }
-        } catch { $did = "NOT fixed: $($_.Exception.Message)" }
+        } catch { $did = if ($w.Name -eq 'DefaultPassword') { 'NOT fixed' } else { "NOT fixed: $($_.Exception.Message)" } }
+        if ($w.Name -eq 'DefaultPassword') { $now = '[redacted]' }
         Say "  [!] Group Policy changed $($w.Path)\$($w.Name) back to $(if ($null -eq $now) { '(not set)' } else { "'$now'" }) - $did" 'Red'
     }
     if ($back) {
@@ -132,38 +150,118 @@ function Start-Needed([string]$n, [string]$mode) {
     Start-Service $n -ErrorAction Stop
 }
 
-# Accounts that IIS signs in with: a web site's visitors, an application pool, a shared folder. Name -> what uses it.
-function Get-IisAccounts {
-    $found = @{}; $cfg = "$env:windir\System32\inetsrv\config\applicationHost.config"
-    if (-not (Test-Path -LiteralPath $cfg)) { return $found }
-    $where = 'IIS'
-    foreach ($l in Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue) {
-        if ($l -match '<location\s+path="([^"]*)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '<add\s+name="([^"]+)".*(managedRuntimeVersion|autoStart|managedPipelineMode)') { $where = "the application pool $($Matches[1])" } elseif ($l -match '<site\s+name="([^"]+)"') { $where = "the web site $($Matches[1])" } elseif ($l -match '</location>') { $where = 'IIS' }
-        if ($l -match '\buserName="([^"]+)"' -and $Matches[1] -ne 'IUSR') { $found[($Matches[1] -split '\\')[-1]] = $where }
+. "$PSScriptRoot\AccountSafety.ps1"
+
+function Get-LocalSignInEntry([string]$Name) {
+    return [ADSI]"WinNT://$env:COMPUTERNAME/$Name,user"
+}
+
+# A late repair cannot tell an interruption from an intentional expiry.
+# Re-read by SID and treat unknown status as a stop, never as "not expired".
+function Get-SignInState($Account) {
+    $ErrorActionPreference = 'Stop'
+    $sid = $Account.SID
+    if ($isDC) {
+        $u = Get-ADUser -Identity $sid.Value -Properties PasswordExpired,AccountExpirationDate -ErrorAction Stop
+        $expires = $u.AccountExpirationDate
+    } else {
+        $u = Get-LocalUser -SID $sid -ErrorAction Stop
+        $expires = $u.AccountExpires
     }
-    return $found
+    if ($u.SID.Value -ne $sid.Value -or $null -eq $u.Enabled) { throw 'Unknown account state' }
+    if (-not $u.Enabled -or ($expires -and $expires -le (Get-Date))) { return 'inactive' }
+    if ($isDC) { $expired = $u.PasswordExpired }
+    else {
+        if ($u.Name -ne $Account.Name) { throw 'Account renamed during check' }
+        $entry = Get-LocalSignInEntry $u.Name
+        $expired = $entry.PasswordExpired.Value
+        $flags = $entry.UserFlags.Value
+    }
+    if ($null -eq $expired -or [int]$expired -notin 0,1) { throw 'Unknown password state' }
+    if ([int]$expired -eq 1) { return 'expired' }
+    if ($isDC) { return 'active' } # this script never sets the domain maximum
+    if ($null -eq $flags) { throw 'Missing account flags' }
+    if ($flags -band 0x10000) { return 'exempt' }
+    if ($null -eq $u.PasswordLastSet) { throw 'Unknown last password change' }
+    # Include a day of margin for the rest of the run and policy refresh.
+    if ($u.PasswordLastSet.AddDays($maxAge) -le (Get-Date).AddDays(1)) { return 'at risk' }
+    return 'active'
 }
-# Accounts that must keep signing in after Harden: you, the automatic sign-in user, and what services, tasks and IIS use
-function Get-UsedAccounts {
-    $used = @{}
-    foreach ($sv in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) { $w = "$($sv.StartName)"; if ($w -and $w -notmatch '^(?i)(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $used[($w -split '\\')[-1] -replace '@.*$', ''] = "the service $($sv.Name)" } }
-    foreach ($st in Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.Principal.LogonType)" -match 'Password' }) { $w = "$($st.Principal.UserId)"; if ($w -and $w -notmatch '^S-1-') { $used[($w -split '\\')[-1]] = "the scheduled task $($st.TaskName)" } }
-    $ii = Get-IisAccounts; foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
-    $wk = Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
-    if ($wk -and "$($wk.GetValue('DefaultUserName', ''))") { $used["$($wk.GetValue('DefaultUserName', ''))"] = 'the main user' }
-    if ($meSid -notmatch '^S-1-5-18$') { $used[$meName] = 'you' }
-    return $used
+
+function Protect-SignIns($Accounts) {
+    $watch = @{}
+    foreach ($account in $Accounts) {
+        $name = if ($isDC) { $account.SamAccountName } else { $account.Name }
+        if (-not $usedAccounts.ContainsKey($name)) { continue }
+        $state = Get-SignInState $account
+        if ($state -in 'inactive','expired') {
+            Say "  $name was already $state. Left alone. Check its dependency manually." 'Yellow'
+            continue
+        }
+        if (-not $isDC -and $account.SID.Value -match '-501$') {
+            throw 'Guest is used for sign-in. Review this dependency before applying the policy that disables Guest.'
+        }
+        if ($state -eq 'at risk') {
+            if ($SkipUserFlags -or (Test-ReservedAccount $name)) {
+                throw "Cannot safely apply the age limit to $name. Review it first."
+            }
+            $why = $usedAccounts[$name] -replace '^signs in for ', ''
+            Say "  $name ($why): the password is near or beyond the $maxAge-day limit. $(if ($DryRun) { 'Would exempt' } else { 'Exempting' }) it before policy. Rotate it and its saved credentials together, then restore expiry." 'Yellow'
+            if (-not $DryRun) {
+                # One change, by SID. Never toggle must-change-at-logon or
+                # reset the age on a retry. An interruption leaves it usable.
+                if ((Get-SignInState $account) -ne 'at risk') { throw 'Account state changed' }
+                Set-LocalUser -SID $account.SID -PasswordNeverExpires $true -ErrorAction Stop
+                if ((Get-SignInState $account) -ne 'exempt') { throw 'Exemption not verified' }
+            }
+        } elseif ($state -eq 'exempt') {
+            Say "  $name already has no password expiry. Review and rotate it with its dependencies." 'Yellow'
+        }
+        $watch[$name] = $account
+    }
+    return $watch
 }
-function Test-PasswordExpired([string]$n) {   # $null = no such account
-    try {
-        if ($isDC) { return [bool](Get-ADUser -Identity $n -Properties PasswordExpired -ErrorAction Stop).PasswordExpired }
-        $lu = Get-LocalUser -Name $n -ErrorAction Stop; if (-not $lu) { return $null }
-        return ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$n,user").PasswordExpired.Value -eq 1)
-    } catch { return $null }
+
+function Confirm-SignIns($Watch) {
+    if ($DryRun) { return }
+    foreach ($name in $Watch.Keys) {
+        try { $state = Get-SignInState $Watch[$name] } catch { $state = 'unknown' }
+        if ($state -notin 'active','exempt') {
+            Say "  FAILED: $name is $state after policy. Check sign-in manually. No expiry was cleared." 'Red'
+            throw 'Required account verification failed'
+        }
+    }
 }
-if ($isDC) { Import-Module ActiveDirectory -ErrorAction SilentlyContinue }
-$usedAccounts = Get-UsedAccounts
-$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
+
+function Set-OrdinaryUserFlags($Accounts) {
+    if ($SkipUserFlags) { return }
+    foreach ($u in $Accounts) {
+        if (-not $u.Enabled -or $u.SID.Value -match '-(500|501|503|504)$' -or $usedAccounts.ContainsKey($u.Name)) { continue }
+        # Windows can refuse flag changes for blank passwords after the
+        # minimum length is raised. Do these before applying the template.
+        if (-not $u.PasswordRequired) {
+            Run "user $($u.Name): password required" {
+                net user "$($u.Name)" /passwordreq:yes | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Get-LocalUser -SID $u.SID -ErrorAction Stop).PasswordRequired) { throw 'Password requirement not verified' }
+            }
+        }
+        if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
+            Run "user $($u.Name): password expires, user may change password" {
+                Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop
+            }
+        }
+    }
+    Say "  Other users with passwords older than $maxAge days may need a password change before remote sign-in." 'Yellow'
+}
+
+try {
+    if ($isDC) {
+        Import-Module ActiveDirectory -ErrorAction Stop
+        $accounts = @(Get-ADUser -Filter * -Properties UserPrincipalName,ServicePrincipalName -ErrorAction Stop)
+    } else { $accounts = @(Get-LocalUser -ErrorAction Stop) }
+    if (-not $accounts.Count) { throw 'No accounts found' }
+    $usedAccounts = Get-AccountUse $accounts $isDC $env:COMPUTERNAME $meSid
+} catch { throw 'Cannot verify account dependencies. Check users, services, tasks, IIS and sign-in settings before hardening.' }
 
 Say "CyberPatriot Harden.ps1  $(if ($DryRun) {'(DRY RUN - nothing will change)'})" 'Cyan'
 Say "Role: $(switch ($productType) { 1 {'Workstation'} 2 {'Domain Controller'} 3 {'Server'} })   User: $meName"
@@ -200,6 +298,10 @@ foreach ($e in Import-Clixml $xml) {
     try {
         if ($e.Kind) {
             $v = $e.Value
+            if ($e.Name -eq 'DefaultPassword') {
+                if ($v -isnot [Security.SecureString]) { throw 'Cannot recover the saved sign-in secret as this operator' }
+                $v = [Net.NetworkCredential]::new('', $v).Password
+            }
             if ($e.Kind -eq 'MultiString') { $v = [string[]]@($v) }
             if ($e.Kind -eq 'Binary') { $v = [byte[]]@($v) }
             $k = $root.CreateSubKey($sub)
@@ -221,6 +323,7 @@ foreach ($e in Import-Clixml $xml) {
 # ------------------------------------------------------------------ 1. account policy + user rights
 Step 'Account policy (password + lockout) and dangerous user rights'
 if ($isDC) {
+    $watch = Protect-SignIns $accounts
     Say '  DOMAIN CONTROLLER: local secpol does not control the domain password policy.' 'Yellow'
     Say '  Open gpmc.msc > Forest > Domains > <domain> > Default Domain Policy > Edit >' 'Yellow'
     Say '    Computer Configuration > Policies > Windows Settings > Security Settings > Account Policies' 'Yellow'
@@ -239,6 +342,9 @@ if ($isDC) {
     $minLen  = if ($now['MinimumPasswordLength'] -gt 14) { $now['MinimumPasswordLength'] } else { 14 }
     $lockout = if ($now['LockoutBadCount'] -ge 5 -and $now['LockoutBadCount'] -lt 10) { $now['LockoutBadCount'] } else { 10 }
     $lockMin = if ($now['LockoutDuration'] -gt 30) { $now['LockoutDuration'] } else { 30 }
+    $watch = Protect-SignIns $accounts
+    Set-OrdinaryUserFlags $accounts
+    Confirm-SignIns $watch
     $inf = @"
 [Unicode]
 Unicode=yes
@@ -288,6 +394,7 @@ SeDenyServiceLogonRight = *S-1-5-32-546
         $inf | Set-Content -Path $infPath -Encoding Unicode
         $out = secedit /configure /db $dbPath /cfg $infPath /areas SECURITYPOLICY USER_RIGHTS /quiet 2>&1
         if ($LASTEXITCODE -eq 0) { Say '  secedit applied OK' 'Green' } else { Say "  secedit exit code $LASTEXITCODE (check %windir%\security\logs\scesrv.log): $out" 'Red' }
+        Confirm-SignIns $watch
     } else { Say '  would apply the template above with secedit' 'Yellow' }
 }
 
@@ -366,7 +473,7 @@ if ($isDC) {
 Step 'Credential protection'
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $wlKey = Get-Item -LiteralPath $wl -ErrorAction SilentlyContinue
-if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say "  Winlogon stored a plain-text password for '$($wlKey.GetValue('DefaultUserName', ''))': '$($wlKey.GetValue('DefaultPassword'))' (write it down, a forensics question may ask for it)" 'Yellow' }
+if ($wlKey -and $wlKey.GetValue('DefaultPassword', $null)) { Say '  Winlogon stored a plain-text password. Check any required sign-in before removal. The registry backup requires the same Windows user and computer.' 'Yellow' }
 Remove-RegValue $wl 'DefaultPassword'
 if ($wlKey -and [string]$wlKey.GetValue('AutoAdminLogon', '') -eq '1') { Set-Reg $wl 'AutoAdminLogon' '0' 'String' }
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0
@@ -613,35 +720,23 @@ Say '  Firefox: change settings inside the browser (Settings > Privacy & Securit
 Step 'Built-in accounts and per-user flags'
 if (-not $isDC) {
     $guest = Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }
-    if ($guest -and $guest.Enabled) { Run "disable Guest account '$($guest.Name)'" { Disable-LocalUser -SID $guest.SID -ErrorAction Stop } }
+    if ($guest -and $guest.Enabled -and -not $usedAccounts.ContainsKey($guest.Name)) { Run "disable Guest account '$($guest.Name)'" { Disable-LocalUser -SID $guest.SID -ErrorAction Stop } }
     $admin = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
     if ($admin -and $admin.Enabled) {
         if ($meSid -like '*-500') { Say "  You are logged in as the built-in Administrator - leaving it enabled." 'Yellow' }
         else { Say "  Built-in Administrator '$($admin.Name)' is enabled. Disable it yourself if the README allows: Disable-LocalUser -Name '$($admin.Name)'" 'Yellow' }
     }
-    if (-not $SkipUserFlags) {
-        foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' }) {
-            if (-not $u.PasswordExpires -or -not $u.UserMayChangePassword) {
-                Run "user $($u.Name): password expires, user may change password" { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop }
-            }
-            if (-not $u.PasswordRequired) {
-                Run "user $($u.Name): password required" { net user "$($u.Name)" /passwordreq:yes | Out-Null; if ($LASTEXITCODE -ne 0) { throw "net user exit $LASTEXITCODE" } }
-            }
-        }
-        Say "  Note: other users whose password is older than $maxAge days must change it when they next sign in (or run Users.ps1 -Apply -ResetPasswords)." 'DarkGray'
-    }
 } else {
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
     $g = Get-ADUser -Filter * -Properties Enabled | Where-Object { $_.SID.Value -like '*-501' }
-    if ($g -and $g.Enabled) { Run 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
+    if ($g -and $g.Enabled -and -not $usedAccounts.ContainsKey($g.SamAccountName)) { Run 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
     if (-not $SkipUserFlags) {
-        foreach ($u in Get-ADUser -Filter * -Properties PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, ServicePrincipalName) {
-            if ($u.SamAccountName -eq 'krbtgt') { continue }
+        foreach ($u in Get-ADUser -Filter * -Properties Enabled,PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, ServicePrincipalName) {
+            if (-not $u.Enabled -or $u.SamAccountName -eq 'krbtgt' -or $usedAccounts.ContainsKey($u.SamAccountName) -or $u.ServicePrincipalName) { continue }
             if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop } }
             if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
             if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-            if ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
-            elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
+            if ($u.PasswordNeverExpires) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
         }
     }
 }
@@ -656,20 +751,7 @@ if (-not $DryRun) {
         Run 'enable Success+Failure auditing again after gpupdate' $auditAll
     }
     Repair-AfterPolicy
-    # A maximum password age makes every OLD password expire at once. For ordinary users that is right (Users.ps1 -ResetPasswords gives new
-    # ones), but an account that a web site, a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points).
-    # Its password stays the same; only its age starts again today.
-    foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
-        if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
-        Run "$n ($($usedAccounts[$n])): the password was older than the new $maxAge-day limit, so its $maxAge days start today and it can still sign in" {
-            if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
-            else { net user "$n" /logonpasswordchg:no 2>&1 | Out-Null }
-            if (Test-PasswordExpired $n) {
-                if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
-                if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
-            }
-        }
-    }
+    Confirm-SignIns $watch
     $log | Out-File (Join-Path $backup 'harden-log.txt') -Encoding UTF8
     Say "Log and backups: $backup" 'Cyan'
 }

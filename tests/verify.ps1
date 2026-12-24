@@ -136,7 +136,7 @@ if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" is in Users now, so
 if (Planted 'orphan-admin-sid')    { Rec 'Users.ps1' 'Dead SID reported, and akim next to it' ((Has $uDry '\[!\] S-1-5-21-1111111111') -and (Has $uDry '\[!\] akim is an administrator')) }
 if (Planted 'orphan-admin-sid')    { Rec 'Users.ps1' 'Dead SID removed from Administrators' ($admins.Count -gt 0 -and -not (Has $uAgain 'S-1-5-21-1111111111')) }
 Rec 'Users.ps1' 'New README admin "zadmin" created and made an admin' ($admins -contains 'zadmin')
-Rec 'Users.ps1' 'Failed create says FAILED, not created' ((Has $uDone 'FAILED, nothing changed') -and -not (U 'a-name-that-is-much')) (($uDone | Where-Object { $_ -match 'FAILED' } | Select-Object -First 2) -join ' | ')
+Rec 'Users.ps1' 'Failed create says FAILED, not created' ((Has $uDone 'FAILED create for a-name-that-is-much-too-long') -and -not (U 'a-name-that-is-much')) (($uDone | Where-Object { $_ -match 'FAILED' } | Select-Object -First 2) -join ' | ')
 Rec 'Users.ps1' 'README text after the lists is not a user name' (-not (Has $uDry 'RDP does not exist'))
 Rec 'Users.ps1' 'Bullet in front of a name is understood' (-not (Has $uDry '- carol'))
 if (Planted 'group-finance') {
@@ -155,7 +155,7 @@ if (Planted 'site-old-password') {
     Restart-WebAppPool CI_OldPw; Start-Sleep 3
     $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
     Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
-    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    Rec 'Harden.ps1' 'Reports keeping the old password usable' (Has (Read-Report out\harden-1.txt) 'webuser .*the web site CI OldPw|webuser already has no password expiry')
     Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
 }
 if (Planted 'old-password-user') {
@@ -164,12 +164,28 @@ if (Planted 'old-password-user') {
 Rec 'Harden.ps1' 'Your own account can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/$env:USERNAME,user").PasswordExpired.Value -eq 0)
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
 Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
-$pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+$pwFile = Get-ChildItem ([Environment]::GetFolderPath('LocalApplicationData')) -Filter 'CP-account-recovery-*.jsonl' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Length -gt 0 } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($pwFile) {
-    $names = @(Get-Content $pwFile.FullName | ForEach-Object { ($_ -split "`t")[0] })
+    $rows = @(Get-Content -LiteralPath $pwFile.FullName -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+    $names = @($rows | Where-Object { $_.status -eq 'verified' } | Select-Object -ExpandProperty name)
     $okNames = ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and (@($names | Where-Object { $_ -eq 'bwong' }).Count -eq 1) -and (@($names | Where-Object { $_ -eq 'mlee' }).Count -eq 1) -and ($names -notcontains 'a-name-that-is-much-too-long') -and ($names -notcontains $env:USERNAME)
-    Rec 'Users.ps1' 'Password file: each user once, current user excluded' $okNames ($names -join ', ')
-} else { Rec 'Users.ps1' 'Password file written to Desktop' $false }
+    Rec 'Users.ps1' 'Verified changes exclude failed creates, dependencies and the operator' ($okNames -and $names -notcontains 'svcacct') ($names -join ', ')
+    $acl = Get-Acl -LiteralPath $pwFile.FullName
+    $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    $op = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Rec 'Users.ps1' 'Recovery ACL grants only the operator access' ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $op)
+    $ok = $true
+    foreach ($record in $rows | Where-Object { $_.status -eq 'verified' }) {
+        $plan = @($rows | Where-Object { $_.id -eq $record.id -and $_.status -eq 'pending' })
+        try {
+            $secret = ConvertTo-SecureString -String $plan[0].protected -ErrorAction Stop
+            if ($plan.Count -ne 1 -or -not $secret.Length) { $ok = $false }
+            $secret.Dispose()
+        } catch { $ok = $false }
+    }
+    Rec 'Users.ps1' 'Each verified password has a recoverable protected record' ($ok -and $names.Count -gt 0)
+} else { Rec 'Users.ps1' 'Protected recovery journal created' $false }
 function Compare-Snapshot([string]$a, [string]$b) {
     $x = @(Get-Content $a); $y = @(Get-Content $b)
     # Defender can stop or start by itself between two snapshots: that is not a change made by a script
@@ -281,7 +297,7 @@ if (Planted 'service-account') {
     Rec 'Harden.ps1' 'Account of a service can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/svcacct,user").PasswordExpired.Value -eq 0)
     Rec 'Harden.ps1' 'Normal account loses "password never expires"' ($null -ne (U 'mlee').PasswordExpires)
 }
-if (Planted 'autologon') { Rec 'Harden.ps1' 'Deleted plain-text password is shown first' (Has $h1 'Plain!Text1') }
+if (Planted 'autologon') { Rec 'Harden.ps1' 'Winlogon password absent in dry run and apply' (-not (Has (@($h1) + @(Read-Report out\harden-dryrun.txt)) 'Plain!Text1')) }
 $fails = @($h1 | Where-Object { $_ -match 'FAILED' -and $_ -notmatch '\\Edge\\' })
 Rec 'Harden.ps1' 'No step reported FAILED' ($fails.Count -eq 0) (($fails | Select-Object -First 4) -join ' | ')
 $redo = @($h2 | Where-Object { $_ -match '^\s+set HK' })
