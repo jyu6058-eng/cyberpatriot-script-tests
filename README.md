@@ -88,9 +88,16 @@ login.conf, pkg). The Linux script does not run there. **Practice only**, for th
     sh scripts/ccp-freebsd.sh --apply           # asks before each change
     sh scripts/ccp-freebsd.sh --undo RUN_ID
 
-It does not read README web pages: type the user and service lists when asked, or use `--config FILE`
-(see the top of the script). It has no desktop or browser section. Settings of MySQL, PostgreSQL, Redis and NFS
-are only reported, not changed. `tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
+It does not take the lists from the README by itself: type them when asked, or use `--config FILE` with the same lines
+as above. Here too an empty list means "not known" and `none` means nobody. `CRITICAL_SERVICES` may also name the server's
+own programs (the name of their start script): their files, account and ports are then left alone.
+
+If you add `--readme FILE` (plain text or HTML; without it the script looks in the home folders), the script shows what the README
+says next to the question, for example about a file it wants to delete. It does not understand the sentence, you decide.
+Before the firewall question it lists what listens now and would be closed: compare that with your README.
+
+It has no desktop or browser section. Settings of MySQL, PostgreSQL, Redis and NFS are only reported, not changed.
+`tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
 
 ## License
 

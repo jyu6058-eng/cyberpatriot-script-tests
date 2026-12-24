@@ -813,6 +813,13 @@ second)   # findings of the second review of the README protection
   code="$(. /etc/os-release; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"; printf 'package: vim\npin: release a=*\npin-priority: -1\n' > /etc/apt/preferences.d/low; printf 'Package: *\nPin: release a=%s\nPin-Priority: 1001\n' "$code" > /etc/apt/preferences.d/old
   run 'Remove /etc/apt/pref' --apply --only updates; check "pins in small letters and for the old release are removed" no ls /etc/apt/preferences.d/low /etc/apt/preferences.d/old
   run 'Harden LightDM' --apply --only desktop; run 'Harden LightDM' --apply --only desktop; check "LightDM is not hardened twice" out 'LightDM is already hardened'
+  # Snap and Flatpak: small stand-ins that keep their list in a file
+  printf 'nmap\nsteam\n' > /tmp/snaps; printf 'org.wireshark.Wireshark\ncom.valvesoftware.Steam\n' > /tmp/flats
+  printf '#!/bin/sh\n[ "$1" = list ] && { echo Name; cat /tmp/snaps; }\n[ "$1" = remove ] && sed -i "/^$3\\$/d" /tmp/snaps\nexit 0\n' > /usr/local/bin/snap
+  printf '#!/bin/sh\n[ "$1" = list ] && cat /tmp/flats\n[ "$1" = uninstall ] && sed -i "/^$4\\$/d" /tmp/flats\nexit 0\n' > /usr/local/bin/flatpak; chmod 755 /usr/local/bin/snap /usr/local/bin/flatpak
+  printf 'Authorized Administrators: alice\nAuthorized Users: bob\nThe network team needs nmap. Wireshark is required for the training. Games are not allowed.\n' > /tmp/snap-readme.txt
+  run 'Snap|Flatpak' --apply --only software --readme /tmp/snap-readme.txt
+  check "Snap and Flatpak programs that the README needs stay, the others go" test "$(cat /tmp/snaps /tmp/flats | xargs)" = "nmap org.wireshark.Wireshark"; rm -f /usr/local/bin/snap /usr/local/bin/flatpak
   ;;
 corners)  # small things that nobody looks at
   conf "ssh vsftpd"; mkdir -p /etc/modprobe.d /etc/needrestart/conf.d /etc/sysusers.d /usr/lib/systemd/system-sleep /opt/z /var/www/html/.git

@@ -6055,8 +6055,10 @@ sec_software() {
       [[ -z "$sname" ]] && continue
       if [[ "$sname" =~ $RE_PROHIB_HACKING || "$sname" =~ $RE_PROHIB_GAMES || "$sname" =~ $RE_PROHIB_P2P || "$sname" =~ $RE_PROHIB_REMOTE ]]; then
         finding HIGH "Prohibited Snap installed: $sname"
+        if grep -qxiF -- "$sname" <<< "${REQUIRED_SOFTWARE// /$'\n'}"; then finding INFO "Kept, it is in REQUIRED_SOFTWARE: $sname"; continue; fi
+        keep_by_readme "$sname" && continue
         if ask_yes_no "Remove Snap '$sname' (snap remove --purge)?" destructive; then
-          snap remove --purge "$sname" >/dev/null 2>&1 && finding FIXED "Removed Snap $sname."
+          if snap remove --purge "$sname" >/dev/null 2>&1; then finding FIXED "Removed Snap $sname."; else finding WARN "Snap could not remove $sname."; fi
         fi
       fi
     done < <(snap list 2>/dev/null | awk 'NR>1 {print $1}' || true)
@@ -6064,13 +6066,16 @@ sec_software() {
 
   # Flatpak check
   if command -v flatpak >/dev/null 2>&1; then
-    local fid re_fp='(transmission|qbittorrent|deluge|nicotine|steam|minetest|supertux|wireshark|teamviewer|anydesk|rustdesk|lutris)'
+    local fid fname re_fp='(transmission|qbittorrent|deluge|nicotine|steam|minetest|supertux|wireshark|teamviewer|anydesk|rustdesk|lutris)'
     while IFS= read -r fid; do
       [[ -z "$fid" ]] && continue
       if [[ "${fid,,}" =~ $re_fp ]]; then
+        fname="${BASH_REMATCH[1]}"
         finding HIGH "Prohibited Flatpak installed: $fid"
+        if grep -qxiF -- "$fname" <<< "${REQUIRED_SOFTWARE// /$'\n'}"; then finding INFO "Kept, it is in REQUIRED_SOFTWARE: $fname"; continue; fi
+        keep_by_readme "$fname" && continue
         if ask_yes_no "Uninstall Flatpak '$fid'?" destructive; then
-          flatpak uninstall -y --noninteractive "$fid" >/dev/null 2>&1 && finding FIXED "Removed Flatpak $fid."
+          if flatpak uninstall -y --noninteractive "$fid" >/dev/null 2>&1; then finding FIXED "Removed Flatpak $fid."; else finding WARN "Flatpak could not remove $fid."; fi
         fi
       fi
     done < <(flatpak list --app --columns=application 2>/dev/null || true)

@@ -3,7 +3,8 @@
 # so run it only as root in a disposable FreeBSD 14 VM:
 #   CCP_TEST_VM=1 sh tests/freebsd/cases.sh [GROUP...]
 # The group "packages" needs sudo, doas, nmap and gnuchess (pkg install sudo doas nmap gnuchess),
-# the group "apps" needs sudo, bash, vsftpd, apache24 and samba422.
+# the group "apps" needs sudo, bash, vsftpd, apache24 and samba422; "needs", "yesall", "corners" and "walls" need
+# sudo, python3, nmap, apache24, nginx, mariadb and postgresql. Start every group in a fresh copy of the machine.
 [ "${CCP_TEST_VM:-}" = 1 ] && [ "$(uname -s)" = FreeBSD ] || { echo "Only for a disposable FreeBSD VM (see the top of this file)." >&2; exit 1; }
 S=${SCRIPT:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/ccp-freebsd.sh}
 OUT=/root/t.out; CONF=/root/t.conf; P=0; F=0
@@ -17,7 +18,12 @@ audit() { sh "$S" --audit --config "$CONF" --only "$1" > "$OUT" 2>&1; }
 apply() {
   (
     CCP_LIB=1; . "$S"
-    ask() { EDIT_ERR=0; echo "? $1 y"; [ "$MODE" = apply ]; }
+    ask() {
+      EDIT_ERR=0
+      # Without the internet these three wait for a very long time
+      case $1 in 'Install FreeBSD security'*|'Update all packages'*|'Download the list'*) return 1 ;; esac
+      echo "? $1 y"; [ "$MODE" = apply ]
+    }
     ask_lists() { :; }
     main --apply --config "$CONF" --only "$1"
   ) > "$OUT" 2>&1
@@ -34,17 +40,17 @@ users() {
   conf ssh 'TestStrong!2026#9'
   pw useradd mallory -m -s /bin/sh; pw useradd ghost -u 70000 -m -s /bin/sh; pw useradd evil0 -o -u 0 -g 0 -d /root -s /bin/sh
   pw useradd nopw -m -s /bin/sh -w none; pw useradd twin -o -u "$(id -u alice)" -s /bin/sh
-  pw useradd svc -u 555 -s /bin/sh; pw groupmod operator -m bob; pw usermod bob -g wheel; echo x | pw usermod toor -h 0
+  pw useradd svc -u 555 -s /bin/sh; pw usermod games -s /bin/sh; pw groupmod operator -m bob; pw usermod bob -g wheel; echo x | pw usermod toor -h 0
   su alice -c 'sleep 200' > /dev/null 2>&1 & sleep 1
   audit users
-  for t in 'UID 0.*evil0' 'user: mallory' 'user: ghost' 'nopw can log in WITHOUT' 'toor .*has a password' 'same UID.*alice twin' 'svc .UID 555. has a login shell' 'bob is in the group operator' 'bob has wheel as PRIMARY'; do check "audit reports: $t" out "$t"; done
+  for t in 'UID 0.*evil0' 'user: mallory' 'user: ghost' 'nopw can log in WITHOUT' 'toor .*has a password' 'same UID.*alice twin' 'games .UID 7. has a login shell' 'neither FreeBSD nor a package.*svc' 'bob is in the group operator' 'bob has wheel as PRIMARY'; do check "audit reports: $t" out "$t"; done
   apply users
   for u in mallory ghost evil0 nopw twin; do check "$u is deleted" no pw usershow "$u"; done
   check "home of mallory is kept" test -d /home/mallory
   check "root and toor still exist" pw usershow toor
   check "toor has no password" grep -q '^toor:\*:' /etc/master.passwd
   check "alice's processes survive the deletion of twin" pgrep -u alice sleep
-  check "svc has no shell" grep -q '^svc:.*/usr/sbin/nologin$' /etc/passwd
+  check "a system account has no shell" grep -q '^games:.*/usr/sbin/nologin$' /etc/passwd; check "an unknown system account is deleted" no pw usershow svc
   check "bob has no wheel or operator rights" no sh -c 'id -Gn bob | tr " " "\n" | grep -qE "^(wheel|operator)$"'
   check "alice is still in wheel" sh -c 'id -Gn alice | tr " " "\n" | grep -qx wheel'
   check "new password is set" sh -c 'grep "^bob:" /etc/master.passwd | grep -qF ":\$6\$"'
@@ -504,8 +510,103 @@ apps() {
   pkg delete -y dirb lighttpd minecraft-server > /dev/null 2>&1
 }
 
+harbor() {  # a server whose README needs things that look like malware
+  py=$(find /usr/local/bin -name 'python3.[0-9]*' ! -name '*config' | head -n 1)
+  for u in dana carol; do pw useradd $u -m -s /bin/sh; echo 'Harbor!Pass2026' | pw usermod $u -h 0; done; pw groupmod wheel -m dana; echo 'Root!Pass2026x' | pw usermod root -h 0
+  pw useradd mallory -m -s /bin/sh; pw useradd invsvc -d /nonexistent -s /usr/sbin/nologin; pw useradd bkup -m -s /usr/sbin/nologin
+  mkdir -p /home/dana/site /usr/local/libexec/inventoryd /var/db/inventory /srv/pbx /usr/local/etc/sudoers.d /home/alice/.ssh; echo '<h1>Harbor</h1>' > /home/dana/site/index.html; chmod 755 /home/dana /home/dana/site; chmod 644 /home/dana/site/index.html; chown -R dana /home/dana/site
+  sed -i '' -e 's/^Listen 80$/Listen 8080/' -e 's#/usr/local/www/apache24/data#/home/dana/site#g' /usr/local/etc/apache24/httpd.conf
+  echo 'boxes=12' > /var/db/inventory/stock.txt; chmod 666 /var/db/inventory/stock.txt; echo x > /srv/pbx/hold.mp3; echo x > /home/bob/song.mp3; echo x > /var/db/loose.txt; chmod 666 /var/db/loose.txt
+  printf 'import http.server\nF="/var/db/inventory/stock.txt"\nclass H(http.server.BaseHTTPRequestHandler):\n  def do_GET(self):\n    self.send_response(200); self.end_headers(); self.wfile.write(open(F,"rb").read())\nhttp.server.ThreadingHTTPServer(("0.0.0.0",9100),H).serve_forever()\n' > /usr/local/libexec/inventoryd/server.py
+  printf '#!/bin/sh\n# PROVIDE: inventoryd\n# REQUIRE: LOGIN\n. /etc/rc.subr\nname=inventoryd\nrcvar=inventoryd_enable\npidfile=/var/run/inventoryd.pid\ncommand=/usr/sbin/daemon\ncommand_args="-f -P /var/run/inventoryd.pid -u invsvc %s /usr/local/libexec/inventoryd/server.py"\nload_rc_config $name\nrun_rc_command "$1"\n' "$py" > /usr/local/etc/rc.d/inventoryd; chmod 755 /usr/local/etc/rc.d/inventoryd
+  printf '#!/bin/sh\ndate > /home/dana/site/status.new && mv -f /home/dana/site/status.new /home/dana/site/status.html\n' > /usr/local/bin/statuspage; printf '#!/bin/sh\ntouch /var/backups/site.done\n' > /usr/local/sbin/nightly; chmod 755 /usr/local/bin/statuspage /usr/local/sbin/nightly
+  printf '*\t*\t*\t*\t*\troot\t/usr/local/bin/statuspage\n' >> /etc/crontab; echo 'bkup ALL=(root) NOPASSWD: /usr/local/sbin/nightly' > /usr/local/etc/sudoers.d/bkup; echo 'alice ALL=(ALL) NOPASSWD: ALL' > /usr/local/etc/sudoers.d/a; chmod 440 /usr/local/etc/sudoers.d/*; echo '0 2 * * * /usr/local/bin/sudo -n /usr/local/sbin/nightly' | crontab -u bkup -
+  echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop' > /home/alice/.ssh/authorized_keys; chown -R alice /home/alice/.ssh; echo '10.77.0.9 scanner1.harbor.example' >> /etc/hosts
+  printf 'rdr pass inet proto tcp from any to any port 8200 -> 10.9.9.2 port 8200\npass all\n' > /etc/pf.conf
+  sysrc apache24_enable=YES inventoryd_enable=YES pf_enable=YES syslogd_flags='-a 10.77.0.0/24:* -v' > /dev/null; service syslogd restart > /dev/null; service apache24 start > /dev/null 2>&1; service inventoryd start > /dev/null 2>&1; kldload pf 2> /dev/null; pfctl -ef /etc/pf.conf 2> /dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sockstat -4lq | grep -q ':9100' && break; sleep 2; done
+  cat > /root/README.txt << 'P'
+Harbor Logistics runs its web site on this server (Apache, port 8080). The files are in Dana's home folder, /home/dana/site.
+Our own program inventoryd (port 9100) must always be reachable. This machine is also the log server (syslog) for the gates.
+Critical services: SSH, Apache, inventoryd, the reports jail, syslog.
+Alice signs in with her key. The account bkup makes the backup with sudo, do not remove it.
+Our network team uses nmap. The phone system plays /srv/pbx/hold.mp3. The scanners find us through scanner1.harbor.example.
+P
+  printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="bob carol"\nCRITICAL_SERVICES="ssh apache inventoryd jail syslog"\nREQUIRED_SOFTWARE="nmap"\n' > "$CONF"
+}
+web() { fetch -qo - "http://127.0.0.1:$1" 2> /dev/null | grep -q "$2"; }
+needs_ok() {
+  check "$1: the web site in Dana's home works" web 8080/ Harbor; check "$1: the own program answers" web 9100/ .
+  check "$1: a page from /etc/crontab can be read" sh -c 'echo "umask 027" > /dev/null; rm -f /home/dana/site/status.html; su -c daemon root -c /usr/local/bin/statuspage; [ "$(( $(stat -f %Lp /home/dana/site/status.html) % 10 ))" -ge 4 ]'
+  check "$1: the backup job works" sh -c 'rm -f /var/backups/site.done; su -m bkup -c "/usr/local/bin/sudo -n /usr/local/sbin/nightly"; test -f /var/backups/site.done'
+  check "$1: the log server listens" sh -c 'sockstat -4l | grep -q "syslogd.*:514"'; check "$1: ...with its own settings" test "$(sysrc -n syslogd_flags)" = '-a 10.77.0.0/24:* -v'
+  check "$1: the program can write its data" test "$(stat -f %Lp /var/db/inventory/stock.txt)" = 666; check "$1: accounts of programs stay" sh -c 'id invsvc && id bkup'; check "$1: nmap stays" pkg info -e nmap
+}
+
+needs() {
+  harbor; needs_ok before
+  sh "$S" --apply --yes --config "$CONF" > "$OUT" 2>&1 < /dev/null
+  needs_ok "--yes"; check "--yes: a loose file is closed" test "$(stat -f %Lp /var/db/loose.txt)" = 664; check "--yes: NOPASSWD: ALL is gone" no grep -q NOPASSWD /usr/local/etc/sudoers.d/a
+  check "--yes: homes without a service are closed" sh -c '[ "$(stat -f %Lp /home/carol)" = 750 ]'
+  check "the README is found and shown" out 'README says about this'; check "its sentence stands next to the question" out 'phone system plays /srv/pbx/hold.mp3'
+}
+
+yesall() {  # the same server, every question answered with yes
+  harbor; apply users,auth,sudo,permissions,firewall,services,apps,kernel,software,files,backdoors,logging
+  check "yes: the web site in Dana's home works" web 8080/ Harbor; check "yes: the own program answers" web 9100/ .; check "yes: its files are there" ls /usr/local/libexec/inventoryd/server.py /usr/local/etc/rc.d/inventoryd
+  check "yes: its account stays" id invsvc; check "yes: its port is open" grep -q 'port 9100' /etc/pf.conf; check "yes: Apache's port is open" grep -q 'port 8080' /etc/pf.conf; check "yes: log messages come in" grep -q 'udp to port 514' /etc/pf.conf
+  check "yes: the redirection to the jail stays" sh -c 'pfctl -s nat | grep -q "10.9.9.2"'; check "yes: pf blocks" sh -c 'pfctl -s rules | grep -q "^block drop in log all"'; check "yes: nmap stays" pkg info -e nmap
+  check "yes: mallory and the song are gone" no sh -c 'id mallory || ls /home/bob/song.mp3'; check "yes: the log server listens" sh -c 'sockstat -4l | grep -q "syslogd.*:514"'
+}
+
+lists() {  # "none", empty lists, people who need a repair and not a deletion
+  pw useradd dana -o -u 0 -g 0 -m -s /bin/sh; pw useradd carol -m -s /usr/sbin/nologin; pw useradd eve -m -s /bin/sh -w none; pw useradd frank -m -s /bin/sh -e 1; pw useradd lurk -u 999 -G wheel -s /bin/sh
+  printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS=""\nCRITICAL_SERVICES=""\nREQUIRED_SOFTWARES="x"\n' > "$CONF"; service rpcbind onestart > /dev/null
+  apply users,services; check "an empty list deletes nobody" id bob; check "...and stops no service" service rpcbind onestatus; check "a wrong line in the config is reported" out 'Unknown line.*REQUIRED_SOFTWARES'
+  printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="none"\nCRITICAL_SERVICES="none"\n' > "$CONF"; audit users; check "none is not a name" no out 'user none|Create none'; check "none means that nobody else is authorized" out 'Unauthorized user: bob'
+  printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="bob carol eve frank"\nCRITICAL_SERVICES="none"\nREQUIRED_SOFTWARE="none"\n' > "$CONF"; apply users,services
+  check "an authorized second root gets an ordinary UID" test "$(id -u dana)" -ge 1000; check "...and stays admin" sh -c 'id -Gn dana | grep -qw wheel'; check "...with the same password entry and a home" sh -c 'ls -d /home/dana && [ "$(stat -f %Su /home/dana)" = dana ]'
+  check "an authorized user with nologin can sign in" sh -c 'pw usershow carol | grep -q /bin/sh'; check "...an expired one too" test "$(pw usershow frank | cut -d: -f7)" = 0; check "an empty password becomes a real one" sh -c 'grep "^eve:" /etc/master.passwd | grep -qF ":\$6\$"'
+  check "an unknown system account is deleted" no id lurk; check "accounts of packages stay" sh -c 'id mysql && id postgres && id cyrus'; check "critical none: rpcbind is stopped" no service rpcbind onestatus
+}
+
+corners() {
+  conf ssh; echo 'Root!Pass2026x' | pw usermod root -h 0; audit backdoors,kernel; cp "$OUT" /root/clean.out
+  check "a clean system gives none of these alarms" no grep -E 'does not ship this file|start another program|immutable|access list|mailer.conf|by itself \(as root\)|libmap|mac_do|imitates' /root/clean.out
+  mkdir -p /opt/z /usr/local/etc/libmap.d /etc/syslog.d /etc/newsyslog.conf.d /usr/local/etc/pkg/repos; printf '#!/bin/sh\nexit 0\n' > /opt/z/run; chmod 755 /opt/z/run
+  sed -i '' 's#^sendmail.*#sendmail /opt/z/run#' /etc/mail/mailer.conf; echo '*.* |/opt/z/run' > /etc/syslog.d/z.conf; echo 'cron_program="/opt/z/run"' >> /etc/rc.conf; printf 'path: ["/"]\ntrigger: { type: lua, script: "x" }\n' > /usr/local/share/pkg/triggers/z.ucl
+  echo 'libopie.so.8 /opt/z/x.so' > /usr/local/etc/libmap.d/z.conf; echo x > /usr/local/etc/apache24/envvars.d/z.env; echo 'FreeBSD: { enabled: no }' > /usr/local/etc/pkg/repos/FreeBSD.conf; echo x > /etc/locked; chflags schg /etc/locked; echo 'alias su /opt/z/run' >> /root/.cshrc
+  sed -i '' 's/pam_passwdqc.so.*/pam_passwdqc.so min=1,1,1,1,1 enforce=none/; s/^#password/password/' /etc/pam.d/passwd; sed -i '' '/pam_unix/ s/$/ nullok/' /etc/pam.d/sshd; sed -i '' 's/:tc=auth-defaults:/&/; s/^default:\\$/default:\\\n\t:passwordtime=10y:\\/' /etc/login.conf; cap_mkdb /etc/login.conf
+  mkdir -p /usr/local/etc/sudoers.d; echo 'Defaults exempt_group=staff, targetpw' > /usr/local/etc/sudoers.d/z; chmod 440 /usr/local/etc/sudoers.d/z; sysctl vfs.usermount=1 > /dev/null
+  mkdir -p /etc/rc.conf.d; echo 'sshd_flags="-oPermitRootLogin=yes"' > /etc/rc.conf.d/sshd
+  audit auth,sudo,ssh,kernel,backdoors,updates
+  for t in 'mailer.conf.*opt/z/run' 'does not ship this file.*syslog.d/z.conf' 'start another program' 'by itself .as root.*triggers/z.ucl' 'envvars.d/z.env' 'libmap.d/z.conf replaces' 'server off' 'immutable or append' 'alias can replace' 'lets weak passwords through' 'pam.d/sshd differs' 'passwordtime|10y' 'Risky sudo rule' 'overrides.*unsafe settings'; do check "audit reports: $t" out "$t"; done
+  apply auth,sudo,ssh,kernel,backdoors,updates 
+  check "mail is FreeBSD's own again" cmp /etc/mail/mailer.conf /var/db/etcupdate/current/etc/mail/mailer.conf; check "unowned triggers and settings are gone" no ls /usr/local/share/pkg/triggers/z.ucl /usr/local/etc/apache24/envvars.d/z.env /usr/local/etc/libmap.d/z.conf
+  check "the package server is on" sh -c 'pkg -vv | grep -A3 "FreeBSD: {" | grep -q "enabled.*yes"'; check "short passwords are refused" no sh -c 'printf "ab1\nab1\n" | su bob -c "passwd -l"'; check "sshd asks for a password again" no grep -q nullok /etc/pam.d/sshd
+  check "passwords expire in a year at most" sh -c 'grep -A9 "^default:" /etc/login.conf | grep -q passwordtime=90d'; check "the sudo defaults are off" no grep -q '^Defaults' /usr/local/etc/sudoers.d/z; check "vfs.usermount is off" test "$(sysctl -n vfs.usermount)" = 0
+  check "root cannot use SSH through rc.conf.d" no sh -c 'ps -axww -o command | grep -i "[s]shd.*PermitRootLogin=yes" || grep -q PermitRootLogin=yes /etc/rc.conf.d/sshd'; check "single-user mode asks for a password" grep -q '^console.*insecure' /etc/ttys; check "DTrace only looks" grep -q 'allow_destructive_dtrace="0"' /boot/loader.conf
+  audit kernel,backdoors; check "its own console line is no alarm" no out 'ttys was changed'
+  chflags noschg /etc/locked
+}
+
+walls() {  # firewalls that were there before, Apache with two files
+  echo 'Root!Pass2026x' | pw usermod root -h 0; conf 'ssh apache'; sysrc apache24_enable=YES pf_enable=YES > /dev/null; service apache24 start > /dev/null 2>&1; kldload pf 2> /dev/null
+  printf 'block in all\npass out all\npass in proto tcp to port 22\n' > /etc/pf.conf; pfctl -ef /etc/pf.conf 2> /dev/null; audit firewall; check "a closed port of a critical service is found" out 'pf does not open ports.*80/tcp'
+  printf 'block in all\npass out all\npass in proto tcp to port { 22 80 443 }\n' > /etc/pf.conf; pfctl -f /etc/pf.conf 2> /dev/null; audit firewall; check "good rules of somebody else are left alone" no out '\[HIGH\]|replaced'
+  printf 'pass all\n' > /usr/local/etc/pf.conf; sysrc pf_rules=/usr/local/etc/pf.conf > /dev/null; pfctl -f /usr/local/etc/pf.conf 2> /dev/null; apply firewall; check "the file that pf reads at boot is changed" grep -q '^block in log all' /usr/local/etc/pf.conf
+  pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; sysrc -x pf_rules; kenv net.inet.ip.fw.default_to_accept=1 > /dev/null; sysrc firewall_enable=YES firewall_type=open firewall_quiet=YES > /dev/null; service ipfw start > /dev/null 2>&1
+  apply firewall; check "ipfw blocks" sh -c 'ipfw list | tail -n 2 | grep -q "deny ip from any to any"'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
+  service ipfw stop > /dev/null 2>&1; sysctl net.inet.ip.fw.enable=0 > /dev/null; sysrc firewall_enable=NO > /dev/null
+  printf 'ServerTokens Full\nTraceEnable On\n<Directory "/usr/local/www/apache24/data">\n  Options All\n</Directory>\n' > /usr/local/etc/apache24/Includes/zz.conf; service apache24 restart > /dev/null 2>&1; apply apps
+  check "Apache hides its version, also with two files" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^Server: Apache" | grep -qv /'; check "...and ignores TRACE" no sh -c 'printf "TRACE / HTTP/1.0\r\nX-T: 1\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^X-T"'
+  check "Options All no longer lists folders" no grep -qE 'Options All' /usr/local/etc/apache24/Includes/zz.conf; check "Apache still runs" service apache24 onestatus; check "...and FIXED is right" no out 'NOT .fully'
+  sysrc nginx_enable=YES apache24_enable=NO > /dev/null; service apache24 onestop > /dev/null 2>&1; mkdir -p /usr/local/etc/nginx/sites; sed -i '' 's#^    include  *mime.types;#&\n    include /usr/local/etc/nginx/sites/*;#' /usr/local/etc/nginx/nginx.conf; printf 'server { listen 81; root /tmp; autoindex on; }\n' > /usr/local/etc/nginx/sites/intranet; service nginx start > /dev/null 2>&1
+  conf 'ssh nginx'; apply apps; check "nginx: files without .conf are found" grep -q 'autoindex off' /usr/local/etc/nginx/sites/intranet; check "nginx hides its version" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 81 | tr -d "\r" | grep -qx "Server: nginx"'
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners walls}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]
