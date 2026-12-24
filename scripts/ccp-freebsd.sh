@@ -1523,9 +1523,10 @@ closed_ports() {
 }
 
 pf_misses() {
-  # pf_misses "22/tcp ...": ports that the rules now in force do not let in
+  # pf_misses "22/tcp ..." [FILE]: ports that the rules in force (or those of FILE) do not let in
   local p
-  { pfctl -P -s rules 2>/dev/null || pfctl -s rules 2>/dev/null; } > "$TMP/pfr"
+  if [ -n "${2:-}" ]; then pfctl -P -nvf "$2" 2>/dev/null
+  else pfctl -P -s rules 2>/dev/null || pfctl -s rules 2>/dev/null; fi > "$TMP/pfr"
   for p in $1; do
     awk -v p="${p%/*}" -v pr="${p#*/}" '
       BEGIN { n = split(p, a, ":"); lo = a[1] + 0; hi = (n > 1 ? a[2] : a[1]) + 0; ok = 0 }
@@ -1631,8 +1632,20 @@ sec_firewall() {
     finding INFO "pf is on and blocks by default. Rules that let traffic in:"
     pfctl -s rules 2>/dev/null | grep -E '^pass in|^pass all|^pass quick' | show
     miss=$(pf_misses "$ports")
+    [ -z "$miss" ] || finding HIGH "pf does not open ports that your critical services or EXTRA_PORTS need:$miss"
+    # After a reboot the file counts
+    if ! pfctl -nf "$pff" > /dev/null 2>&1; then
+      finding HIGH "pf cannot read $pff, so there is no firewall after a reboot: $(pfctl -nf "$pff" 2>&1 | head -n 1)"
+      miss='file'
+    elif [ -z "$miss" ]; then
+      miss=$(pf_misses "$ports" "$pff")
+      [ -z "$miss" ] || finding HIGH "After a reboot pf does not open ports that your critical services or EXTRA_PORTS need ($pff):$miss"
+      if ! pfctl -P -nvf "$pff" 2>/dev/null | grep -qE '^block (drop |return )?(in |log )*(all|in all|log all)'; then
+        finding HIGH "After a reboot pf does not block incoming traffic any more: $pff has other rules than those in force."
+        miss='file'
+      fi
+    fi
     [ -n "$miss" ] || return 0
-    finding HIGH "pf does not open ports that your critical services or EXTRA_PORTS need:$miss"
   fi
   [ $pf_on -eq 1 ] || finding HIGH "No firewall is running."
   [ $pf_on -eq 1 ] && [ $pf_block -eq 0 ] && finding HIGH "pf is on but does not block incoming traffic by default."
@@ -2434,6 +2447,11 @@ rc_commands() {
       if (v !~ /^[ \t]*(#.*)?$/) print NR ":" $0 }' "$1"
 }
 
+harmless_script() {
+  # A readable script without the commands of malware, and without files in temporary or hidden places
+  grep -Iq . "$1" 2>/dev/null && [ -z "$(active_hits "$SUSP|/\\.[A-Za-z0-9]|/tmp/|/dev/shm|eval |base64|openssl enc" "$1")" ]
+}
+
 needed_process() {
   # needed_process PID "COMMAND LINE": prints the file of a critical own program that this process runs
   local f
@@ -2703,7 +2721,14 @@ sec_backdoors() {
       if [ -e "/bin/$base" ] || [ -e "/usr/bin/$base" ] || [ -e "/sbin/$base" ] || [ -e "/usr/sbin/$base" ]; then
         finding CRITICAL "$f imitates the system program '$base' and belongs to no package."
       else
-        needed_file "$f" || finding HIGH "Program that belongs to no package: $f"
+        if needed_file "$f"; then finding INFO "Kept, because it belongs to $NEED: $f"; continue; fi
+        u=$(used_by "$f")
+        if [ -n "$u" ] && harmless_script "$f"; then
+          finding WARN "A job of this server runs this program (${u% }). Nothing in it looks like malware, so it stays. Read it, and remove it by hand if your README does not explain it: $f"
+          active_hits '[^[:space:]]' "$f" | head -n 6 | show
+          continue
+        fi
+        finding HIGH "Program that belongs to no package: $f"
       fi
       quarantine "$f" "belongs to no package"
     done 3< "$TMP/unowned"
