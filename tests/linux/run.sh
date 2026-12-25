@@ -7,7 +7,7 @@
 set -uo pipefail
 LIVE=0; [[ "${1:-}" == live ]] && { LIVE=1; shift; }
 V="${1:-ubuntu24}"; REPO="$(cd "$(dirname "$0")/../.." && pwd)"; SCRIPT="$(realpath "${2:-$REPO/scripts/ccp-script.sh}")"
-TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places exam second corners proof readme-find readme unit)
+TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places exam second corners proof crash readme-find readme unit)
 PKGS="python3 sudo procps iproute2 cron libpam-pwquality cracklib-runtime pamtester openssh-server apache2 nginx samba dovecot-core ufw file gawk vim lightdm lightdm-gtk-greeter hydra netcat-openbsd"
 SETUP=""
 case "$V" in

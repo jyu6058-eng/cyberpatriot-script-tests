@@ -6,9 +6,6 @@ on:
     paths: ['images/linux/**', '.github/workflows/practice-images-linux.yml']
 permissions:
   contents: read
-concurrency:
-  group: images-linux-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
   image:
     name: ${{ matrix.key }}

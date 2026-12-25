@@ -903,6 +903,24 @@ corners)  # small things that nobody looks at
   check "an unusual source of accounts is reported" out 'CRITICAL.*unusual source.*evil'; check "a foreign APT key is reported" out 'WARN.*APT trusts key files.*zz.gpg'; check "files in the web folder are reported" out 'WARN.*download this from the web server.*db.bak'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores them" sh -c 'ls /etc/nologin /etc/hosts.equiv /home/bob/.rhosts /usr/lib/systemd/system-sleep/z && test -L /home/bob/.bash_history && grep -q "^umask 000" /etc/profile && grep -q "^system" /etc/needrestart/conf.d/z.conf'
   ;;
+crash)   # a mistake in one section must not stop the others
+  conf ssh; useradd -m mallory
+  sed 's/^sec_sudoers() {$/&\n  echo "$NO_SUCH_VARIABLE"/' "$S" > /root/broken.sh; check "(plant) one section is broken" no cmp -s "$S" /root/broken.sh
+  broken() { python3 "$HERE/drive.py" 'mallory|login.defs|apport|sysctl' -- bash /root/broken.sh --no-color --config /root/t.conf "$@" > /tmp/out 2>&1; }
+  broken --apply --only users,sudoers,permissions,kernel
+  check "the broken section is named" out "CRITICAL.*Section 'sudo[a-z]*' stopped"; check "the section before it was done" no id mallory
+  check "the sections after it run too" out '^=== [0-9]+[.] Kernel'; check "...up to the summary" out 'Undo cmd: sudo bash'
+  check "...once each" test "$(grep -c '^=== 1. Users' /tmp/out) $(grep -c '^=== Summary' /tmp/out)" = "1 1"
+  check "...with the counts of the whole run" test "$(sed -nE 's/.*FIXED: ([0-9]+).*/\1/p' /tmp/out)" = "$(grep -c '^\[FIXED\]' /tmp/out)"
+  check "no state file is left" no ls /root/cp-super/continue-*
+  bash /root/broken.sh --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo knows the whole run" id mallory
+  # names of the README's own network in /etc/hosts
+  printf '<html><body><p>Webmail runs at http://mail.inside.out and help is on https://www.example.com</p><h2>Critical Services:</h2><ul><li>SSH</li></ul><h2>Authorized Administrators</h2><pre>\nalice (you)\n</pre><h2>Authorized Users</h2><pre>\nbob\n</pre></body></html>' > /home/alice/README.html
+  cp /etc/hosts /tmp/h; printf '127.0.0.1 smb.inside.out\n10.9.9.9 shop.inside.out\n127.0.0.1 www.example.com.evil.org\n' >> /etc/hosts
+  SUDO_USER=alice timeout 100 bash "$S" --no-color --audit --only backdoors --readme /home/alice/README.html < /dev/null > /tmp/out 2>&1
+  check "an address like mail.inside.out does not stop the script" out '^=== Summary'
+  check "another name of the same network on this computer is fine" no out 'hosts entry.*smb.inside.out'; check "...but not on a foreign address" out 'hosts entry.*shop.inside.out'
+  check "...and not for a public domain" out 'hosts entry.*evil.org'; cat /tmp/h > /etc/hosts ;;
 readme-find)   # real practice images: a link "ReadMe.desktop" on the Desktop that opens a local file, old READMEs, PDFs
   D=/home/alice/Desktop; mkdir -p "$D" /opt/aeacus/assets
   link() { printf '[Desktop Entry]\nType=Application\nExec=%s\nName=ReadMe\n' "$1" > "$D/ReadMe.desktop"; }
@@ -923,6 +941,17 @@ readme-find)   # real practice images: a link "ReadMe.desktop" on the Desktop th
   check "a PDF on the Desktop is read" got alice 'bob erin'; check "...'Critical Service Passwords' is no service" no out 'Critical Services: .*Critical( |$)'
   rm /usr/local/bin/pdftotext; command -v pdftotext >/dev/null || command -v mutool >/dev/null || { look; check "a PDF that cannot be read is named" out 'is a PDF and cannot be read'; }
   rm "$D/README.pdf"; mkdir -p /home/bob/Desktop; lists "" "mallory" > /home/bob/Desktop/README.html; look; check "the README of another user does not come first" got alice 'bob carol'; rm -r /home/bob/Desktop
+  # plain text with drawn lines, Markdown, tables of people
+  rm -f "$D"/*; plain() { printf '%b' "$1" > "$D/$2"; look; got "$3" "$4"; }
+  check "plain text with lines below the headings" plain 'SHOP\n\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\nWe sell bikes.\n\nAUTHORIZED ADMINISTRATORS\n==========\n  alice (Alice Ford) - Owner\n\nAUTHORIZED USERS\n----------\n  bob (Bob Lee) - Support\n\nCRITICAL SERVICES\n\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\nThe following services must remain:\n\n  - SSH (port 22)\n  - Nginx\n\nSCORING\n\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\xe2\x95\x90\nPoints are awarded for:\n  - Removing malware\n  - Hardening services\n' ReadMe.txt alice bob
+  check "...the text after the services is no service" grep -qE '^  Critical Services: +SSH Nginx$' /tmp/out; rm "$D/ReadMe.txt"
+  check "Markdown" plain '# Shop\n\nText.\n\n## Critical Services\n- **OpenSSH**\n- `nginx`\n\n## Authorized Administrators\n- alice\n\n### Authorized Users\n- bob\n- carol\n\n## Notes\n- nothing\n' README.md alice 'bob carol'
+  check "...with its services" grep -qE '^  Critical Services: +OpenSSH nginx$' /tmp/out; rm "$D/README.md"
+  printf '<html><body><h2>People</h2><table><tr><th>Administrators</th><th>Name</th><th>Password</th></tr><tr><td>alice</td><td>Alice Ford (you)</td><td>x</td></tr><tr><td>dave</td><td>Dave left the board, he is no longer administrator.</td><td>y</td></tr></table><table><tr><th>Standard users</th><th>Name</th></tr><tr><td>bob</td><td>Bob Lee. Bob used to be an administrator, that is no longer the case.</td></tr><tr><td>carol</td><td>no longer with us</td></tr></table><h2>To do</h2><ul><li>A new standard user <b>saoirse</b> (Saoirse Quill) with the first password <code>Meadow#Lark-55</code>.</li><li>A new group <b>field</b> with exactly these members: bob and saoirse.</li></ul></body></html>' > "$D/README.html"; look
+  check "tables of people: 'no longer administrator' is a user, 'no longer with us' is nobody" got alice 'dave bob'
+  check "'A new standard user saoirse' is a new account" out 'New accounts in text: +saoirse'; check "...and a new group with its members" out 'Custom Group Adds: +bob:field saoirse:field'
+  SUDO_USER=alice python3 "$HERE/drive.py" 'saoirse|README ask' -- bash "$S" --no-color --apply --only users > /tmp/out 2>&1
+  check "...it gets the first password of the README" bash -c 'h="$(getent shadow saoirse | cut -d: -f2)"; [[ "$h" == \$* ]] && [[ "$(perl -e "print crypt(q(Meadow#Lark-55), q($h))")" == "$h" ]]'; userdel -r saoirse 2>/dev/null; rm "$D/README.html"
   # one list for everybody, and people who only get a mailbox
   printf '<html><body><h2>Critical Services:</h2><ul><li>SSH</li></ul><h2>Authorized Users</h2><h3>Linux System Users (Red Team):</h3><ul><li>alice:pw1 (you)</li><li>dave (admin)</li><li>bob</li><li>carol</li></ul><h3>Mail-Only Users (create mailboxes only, do NOT add as Linux users):</h3><h4>Blue Team:</h4><ul><li>zed</li><li>yan</li></ul></body></html>' > /opt/aeacus/assets/ReadMe.html; look
   check "'dave (admin)' is an administrator, 'alice:pw (you)' a user" got dave 'alice bob carol'; check "'alice:pw (you)' is no group" out 'Custom Groups: +<none>'; check "people with only a mailbox are not authorized here" no grep -qE 'Authorized (Admins|Users):.*(zed|yan)' /tmp/out

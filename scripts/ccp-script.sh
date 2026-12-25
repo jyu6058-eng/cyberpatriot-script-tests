@@ -380,6 +380,7 @@ backup_file() {
   try_backup "$1" && return 0
   finding CRITICAL "Could not back up $1 (disk full?). Stopping here; nothing else was changed."
   echo "  Undo what was done so far with: sudo bash $0 --undo $RUN_ID" >&2
+  ON_PURPOSE=1
   exit 1
 }
 
@@ -1210,9 +1211,9 @@ pkg_stem() {
 # "has to go" only if the order clearly means this very word. Everything else is shown to a person.
 README_OFF='(uninstalled|removed|deleted|purged|disabled|deactivated|stopped|closed|blocked|locked|gone|(turned|switched|shut) (off|down)|off)'
 # "must not be removed", "never stop": keep it
-README_KEEP1="(not|never|cannot|n't)( (be|get|ever|to|please|simply|just|allowed|permitted|supposed|under|any|circumstances)){0,4} (delet|remov|uninstall|purg|chang|stop|disabl|deactivat|touch|mov|modif|interrupt|break|los|updat|upgrad|clos|block|turn|shut|switch)[a-z]*( (off|down))?|without( [a-z]+){0,2} (interrupt|break|los|stop)[a-z]*"
+README_KEEP1="(not|never|cannot|n't)( (be|get|ever|to|please|simply|just|allowed|permitted|supposed|under|any|circumstances)){0,4} (delet|remov|uninstall|purg|chang|stop|disabl|deactivat|touch|mov|modif|configur|reconfigur|alter|edit|adjust|interrupt|break|los|updat|upgrad|clos|block|turn|shut|switch)[a-z]*( (off|down))?|without( [a-z]+){0,2} (interrupt|break|los|stop)[a-z]*"
 # "must stay", "keep"
-README_KEEP2="(must|should|has to|have to|needs? to|shall|will)( (also|always|still|all|both|only)){0,2} (stay|remain|keep|be kept|be available|be reachable|be installed|be running|run|work)\\b|\\b(keep|keeps|kept)\\b|belongs? to"
+README_KEEP2="(must|should|has to|have to|needs? to|shall|will)( (also|always|still|all|both|only)){0,2} (stay|remain|keep|be kept|be available|be reachable|be installed|be running|run|work)\\b|\\b(keep|keeps|kept)\\b|belongs? to|\\bleave ([a-z]+ ){0,5}(as[- ]is|as it is|as they are|alone|untouched|unchanged)\\b"
 README_YES_RE="\\b(needs?|needed|requires?|required|critical|uses?|using|(is|are|be|still|also)( [a-z]+)? used|allowed|permitted|stays?|remains?|approved|legitimate|depends? on|rel(y|ies) on)\\b"
 README_VERB_OUT="(uninstall|remove|delete|purge|disable|deactivate|stop|close|block|get rid of|turn off|switch off|shut down)"
 README_NOT_RE="\\b(not|no|never|none|nobody|nothing|cannot|neither|nor|without)\\b|n't\\b"
@@ -1880,6 +1881,32 @@ def dedupe(seq):
     return res
 
 
+RULE_LINE_RE = re.compile(r"\s*[^\w\s\"'().,]{4,}\s*")
+
+
+def plain_to_html(text):
+    """Plain text and Markdown: a line with a drawn line below it, or with # in front, is a heading"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = []
+    for i, ln in enumerate(lines):
+        if RULE_LINE_RE.fullmatch(ln) or re.fullmatch(r"\s*\|?(?:\s*:?-{2,}:?\s*\|?)+\s*", ln):
+            continue
+        s = ln.replace("<", "&lt;")
+        md = re.match(r"\s{0,3}#{1,6}\s+(.+?)[\s#]*$", s)
+        below = lines[i + 1] if i + 1 < len(lines) else ""
+        if md or (s.strip() and len(s.strip()) <= 70 and RULE_LINE_RE.fullmatch(below) and not re.match(r"\s*(?:[-*\u2022]\s|\|)", s)):
+            out.append("<h2>" + re.sub(r"[*_`]{1,3}", "", (md.group(1) if md else s.strip())) + "</h2>")
+            continue
+        if re.match(r"\s*\|.*\|\s*$", s):
+            cells = [c.strip() for c in s.strip().strip("|").split("|")]
+            out.append("<table><tr>" + "".join("<td>" + re.sub(r"\*\*|`", "", c) + "</td>" for c in cells) + "</tr>")
+            continue
+        out.append(re.sub(r"\*\*|__|(?<!\w)`|`(?!\w)", "", s))
+    return "\n".join(out)
+
+
+if not re.search(r"<\s*(?:html|body|h[1-6]|p|div|li|br|table|pre)\b", raw, re.I):
+    raw = plain_to_html(raw)
 parser = ReadmeParser()
 parser.feed(raw)
 parser.close()
@@ -5173,6 +5200,16 @@ sec_services() {
   ss -tulnp 2>/dev/null | sed 's/^/    /' | tee -a "$REPORT_FILE" || true
 
   local entry kw pkgs units ports tier u active_units bad_pkgs unknown=0
+  # Without this line many services do not find their own computer at the start ("host not found in upstream localhost")
+  if [[ -f /etc/hosts ]] && ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+([^#]*[[:space:]])?localhost([[:space:]]|$)' /etc/hosts; then
+    finding HIGH "/etc/hosts has no line for localhost: services that look for it at the start can fail."
+    if ask_yes_no "Add '127.0.0.1 localhost' to /etc/hosts?"; then
+      backup_file /etc/hosts; chattr -ia /etc/hosts 2>/dev/null
+      { printf '127.0.0.1\tlocalhost\n'; cat "$BACKUP_DIR/etc/hosts" 2>/dev/null || cat /etc/hosts; } > /etc/hosts.ccp-new && cat /etc/hosts.ccp-new > /etc/hosts || EDIT_ERR=1
+      rm -f /etc/hosts.ccp-new
+      finding FIXED "localhost has its line in /etc/hosts again."
+    fi
+  fi
   if services_unknown; then
     unknown=1
     finding WARN "The critical services are not known, so only services like telnet are offered for stopping. Give their names and run this section again."
@@ -5241,7 +5278,16 @@ sec_services() {
       u=$?
       [[ $u -eq 0 && "$tier" == "bad" ]] && u=2
       case $u in
-        0) finding WARN "Kept$active_units, although it is not in your list of critical services. The README says: $README_SAYS"; continue ;;
+        0) finding WARN "Kept$active_units, although it is not in your list of critical services. The README says: $README_SAYS"
+           for u in $active_units; do
+             unit_active "$u" || ! unit_enabled "$u" || [[ "$(systemctl show -p ActiveState --value "$u" 2>/dev/null)" != failed ]] && continue
+             finding HIGH "'$u' should run, but it failed: $(journalctl -b -u "$u" --no-pager -o cat 2>/dev/null | grep -iE 'emerg|error|fatal|fail|not found' | head -n 1 | cut -c1-200)"
+             if ask_yes_no "Start '$u' again?"; then
+               systemctl reset-failed "$u" >/dev/null 2>&1
+               if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u."; else finding WARN "Could not start $u: see 'journalctl -u $u'."; fi
+             fi
+           done
+           continue ;;
         2) finding WARN "The README mentions it: $README_SAYS" ;;
       esac
       if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Stop and disable:$active_units ?" destructive; then
@@ -5279,6 +5325,16 @@ sec_services() {
 # -----------------------------------------------------------------------------
 # SECTION 8: Critical Service Hardening
 # -----------------------------------------------------------------------------
+readme_remote() {
+  # Does the README say that other computers use this service? "analysis of our network" does not
+  local w line
+  for w in "$@"; do
+    line="$(grep -iwF -- "$w" <<< "$README_TEXT" | grep -iE '\b(other|remote|external|all) (computer|machine|server|host|client|system|site|office)s?\b|\bremote(ly)?\b|\b(from|over|across|via) (the|our|other|any|every) (network|lan|internet|computers|servers|office)|\bclients? (connect|use|send)|\b(must|should|has to|have to|needs? to) be reachable' | head -n 1)"
+    [[ -n "$line" ]] && ! grep -qiE '\b(this|the same) (computer|machine|server) only|only (from|on|by) (this|the same)|\bnot\b[^.]*(remote|network|other)' <<< "$line" && { README_SAYS="$line"; finding WARN "Other computers use '$w', the README says: $line"; return 0; }
+  done
+  return 1
+}
+
 readme_wants_list() {
   # readme_wants_list /downloads/ : does the README want visitors to see the list of files there?
   local w="${1%/}" line re='\b(list(ing)?s?|index|browse|browsing|director(y|ies)|downloads?|download list|files)\b'
@@ -6005,7 +6061,7 @@ PYALIAS
   if (is_critical_service elasticsearch || [[ -f /etc/elasticsearch/elasticsearch.yml ]]) && [[ -f /etc/elasticsearch/elasticsearch.yml ]]; then
     if grep -qE '^[[:space:]]*network\.host:[[:space:]]*0\.0\.0\.0' /etc/elasticsearch/elasticsearch.yml; then
       finding HIGH "Elasticsearch binds to 0.0.0.0 (network.host) — should bind localhost unless remote access required!"
-      if ! keep_by_readme elasticsearch 9200 && ask_yes_no "Bind Elasticsearch network.host to localhost in /etc/elasticsearch/elasticsearch.yml (n if other computers use it)?" destructive; then
+      if ! readme_remote elasticsearch 9200 && ask_yes_no "Bind Elasticsearch network.host to localhost in /etc/elasticsearch/elasticsearch.yml (n if other computers use it)?" destructive; then
         backup_file /etc/elasticsearch/elasticsearch.yml
         sed_i 's~^[[:space:]]*network\.host:.*~network.host: localhost~' /etc/elasticsearch/elasticsearch.yml
         restart_or_rollback elasticsearch /etc/elasticsearch/elasticsearch.yml && finding FIXED "Bound Elasticsearch to localhost."
@@ -7766,7 +7822,10 @@ sec_backdoors() {
   own_ips=" $(hostname -I 2>/dev/null) "
   # "kibana.inside.out" stands in the README, so "smb.inside.out 127.0.0.1" is one of its own names too (not for public domains)
   local _rh_dom="" _rh_n
-  for _rh_n in $_rh_extra; do [[ "$_rh_n" =~ ([A-Za-z0-9-]+\.([A-Za-z0-9-]+))$ && ! "${BASH_REMATCH[2],,}" =~ ^(com|org|net|edu|gov|io|us|uk|de|info|biz|co|me|dev|app)$ ]] && _rh_dom+=" ${BASH_REMATCH[1],,}"; done
+  for _rh_n in $_rh_extra; do
+    _rh_n="$(sed -nE 's/^(.*\.)?([A-Za-z0-9-]+\.[A-Za-z0-9-]+)$/\2/p' <<< "${_rh_n,,}")"
+    [[ -n "$_rh_n" && ! "${_rh_n##*.}" =~ ^(com|org|net|edu|gov|mil|int|io|us|uk|de|info|biz|co|me|dev|app|[0-9]+)$ ]] && _rh_dom+=" $_rh_n"
+  done
   local hosts_body=() hline htok bad_host re_hblank='^[[:space:]]*(#|$)' re_hallow='^(localhost(\.localdomain)?|ip6-.*)$'
   mapfile -t hosts_body < /etc/hosts
   for hline in "${hosts_body[@]}"; do
@@ -7774,6 +7833,7 @@ sec_backdoors() {
     bad_host=0
     for htok in $(printf '%s' "$hline" | awk '{for(i=2;i<=NF;i++) print $i}'); do
       [[ "$htok" == \#* ]] && break
+      if [[ -n "$_rh_dom" && " $_rh_dom " == *" $(awk -F. 'NF > 1 {print tolower($(NF - 1) "." $NF)}' <<< "$htok") "* ]] && { [[ "$hline" =~ ^[[:space:]]*(127\.|::1) ]] || [[ "$own_ips" == *" $(awk '{print $1}' <<< "$hline") "* ]]; }; then continue; fi
       if [[ "${own_names,,}" == *" ${htok,,} "* ]] && { [[ "$hline" =~ ^[[:space:]]*(127\.|::1) ]] || [[ "$own_ips" == *" $(awk '{print $1}' <<< "$hline") "* ]]; }; then continue; fi
       if [[ ! "${htok,,}" =~ $re_hallow && "${htok,,}" != "${HOST_NAME,,}" && "${htok,,}" != "${HOST_FQDN,,}" && " ${_rh_extra,,} " != *" ${htok,,} "* ]]; then
         bad_host=1
@@ -9221,16 +9281,39 @@ EOF
 # -----------------------------------------------------------------------------
 # Runner, Summary & Interactive Menu
 # -----------------------------------------------------------------------------
+# A mistake in one section must not take the other sections with it: the run goes on with the next one
+CUR_SECTION="" DONE_SECTIONS="" ON_PURPOSE=0
+after_crash() {
+  local rc=$? v state
+  [[ -n "$CUR_SECTION" && "$ON_PURPOSE" -eq 0 && $rc -ne 0 && $rc -lt 128 && "$BASHPID" == "$$" ]] || return 0
+  trap - EXIT
+  set +u
+  EDIT_ERR=0
+  finding CRITICAL "Section '$CUR_SECTION' stopped because of a mistake in this script (see the line above). Going on with the next section. Please look at this part by hand."
+  DONE_SECTIONS+=" $CUR_SECTION"
+  state="$WORK_DIR/continue-$RUN_ID"
+  (umask 077; for v in RUN_ID BACKUP_DIR MANIFEST LOG_FILE REPORT_FILE MODE ASSUME_YES NO_COLOR ONLY_SECTIONS APT_UPDATED APT_UPDATE_FAILED REBOOT_NEEDED AUTHORIZED_ADMINS AUTHORIZED_USERS \
+      CRITICAL_SERVICES CRIT_NAMED PROHIBITED_SOFTWARE CUSTOM_GROUPS CUSTOM_GROUP_ADDS FTP_MODE FTP_ANON_ROOT NEW_PASSWORD EXTRA_PORTS README_ARG README_LOADED README_FILE README_TEXT README_USERS_NONE \
+      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS; do
+      printf '%s=%q\n' "$v" "${!v}"; done > "$state")
+  CCP_CONTINUE="$state" exec bash "$0"
+}
+
 run_sections() {
   local entry id title fn
+  trap after_crash EXIT
   for entry in "${SECTIONS[@]}"; do
     IFS='|' read -r id title fn <<< "$entry"
+    in_list "$id" "$DONE_SECTIONS" && continue
     if [[ -n "$ONLY_SECTIONS" ]]; then
       if ! in_list "$id" "$(normalize_list "$ONLY_SECTIONS")"; then
         continue
       fi
     fi
+    CUR_SECTION="$id"
     "$fn"
+    CUR_SECTION=""
+    DONE_SECTIONS+=" $id"
   done
 
   banner "Summary"
@@ -9287,6 +9370,15 @@ show_help() {
 # Main Entrypoint
 # -----------------------------------------------------------------------------
 main() {
+  if [[ -n "${CCP_CONTINUE:-}" && $EUID -eq 0 && -O "$CCP_CONTINUE" && "$CCP_CONTINUE" == "$WORK_DIR"/continue-* ]]; then
+    # shellcheck disable=SC1090
+    source "$CCP_CONTINUE"; rm -f -- "$CCP_CONTINUE"; unset CCP_CONTINUE
+    setup_colors
+    detect_os
+    trap 'echo; echo "Stopped. Undo with: sudo bash $0 --undo $RUN_ID"; exit 130' INT TERM
+    run_sections
+    return
+  fi
   while [[ $# -gt 0 ]]; do
     if [[ "$1" =~ ^--(readme|config|only|undo)$ && $# -lt 2 ]]; then
       echo "$1 needs a value (try --help)" >&2
