@@ -240,7 +240,7 @@ $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-pos
 $diffD = @(Compare-Object $preD $postD)
 Rec 'Harden.ps1' 'Dry run changed nothing' ($diffD.Count -eq 0) (($diffD | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 
-secedit /export /cfg "$env:TEMP\verify.inf" /quiet | Out-Null
+for ($i = 1; $i -le 4 -and -not (Test-Path "$env:TEMP\verify.inf"); $i++) { $so = secedit /export /cfg "$env:TEMP\verify.inf"; if (-not (Test-Path "$env:TEMP\verify.inf")) { Write-Host "secedit export, try ${i}: exit $LASTEXITCODE $(($so | Where-Object { "$_".Trim() }) -join ' ')"; Start-Sleep 15 } }
 $sec = @{}
 foreach ($l in Get-Content "$env:TEMP\verify.inf") { if ($l -match '^\s*([^=\[]+?)\s*=\s*(.*)$') { $sec[$Matches[1]] = $Matches[2].Trim() } }
 Rec 'Harden.ps1' 'Minimum password length 14' ($sec['MinimumPasswordLength'] -eq '14') "is $($sec['MinimumPasswordLength'])"
@@ -500,12 +500,14 @@ if ($ran) {
         Rec 'Harden.ps1' 'IIS refuses double-escaped addresses' ("$((Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath 'IIS:\Sites\CI OldPw').Value)" -eq 'False')
     }
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
-    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
+    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI))' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
     $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
-    $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })
+    # a WMI trigger may not come back: Harden turns on Defender's rule against exactly that. The undo line must still be there.
+    if (Planted 'wmi-persistence') { Rec $K 'UNDO.txt has the line that builds the WMI trigger again' (Has $cu "Set-WmiInstance .*CommandLineEventConsumer .*EvilConsumer.*EvilFilter") }
+    $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^(program|wmi) ' })
     Rec $K 'UNDO.txt puts everything back (except uninstalled software)' ($d.Count -eq 0 -and -not (Has $cu 'UNDO ERROR')) "$(Short $d) $((@($cu | Where-Object { $_ -match 'UNDO ERROR' }) | Select-Object -First 2) -join ' | ')"
 }
 

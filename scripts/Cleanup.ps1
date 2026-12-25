@@ -538,8 +538,8 @@ if (Want 'startup') {
         $c = Get-WmiObject -Namespace $ns -Class $cls | Where-Object { $_.Name -eq $cn } | Select-Object -First 1
         $mine = @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding | Where-Object { "$($_.Consumer)" -like "*$cls.Name=`"$cn`"*" })
         $fn = @($mine | ForEach-Object { if ("$($_.Filter)" -match '__EventFilter\.Name="(.+)"$') { $Matches[1] -replace '\\"', '"' } } | Select-Object -Unique)
-        # the undo line builds the same objects again
-        $props = if ($cls -eq 'CommandLineEventConsumer') { 'CommandLineTemplate', 'ExecutablePath', 'WorkingDirectory', 'RunInteractively' } else { 'ScriptingEngine', 'ScriptText', 'ScriptFileName', 'KillTimeout' }
+        # the undo line builds the same objects again (Defender refuses it while its rule "Block persistence through WMI event subscription" is on, which Harden.ps1 sets)
+        $props = if ($cls -eq 'CommandLineEventConsumer') { 'CommandLineTemplate', 'ExecutablePath', 'WorkingDirectory' } else { 'ScriptingEngine', 'ScriptText', 'ScriptFileName', 'KillTimeout' }
         $u = "`$c = Set-WmiInstance -Namespace $ns -Class $cls -Arguments @{ Name = $(Q $cn)$(foreach ($p in $props) { $v = $c.$p; if ($null -ne $v -and "$v" -ne '') { "; $p = $(if ($v -is [bool]) { "`$$v" } elseif ($v -is [string]) { Q ($v -replace '[\r\n]+', ' ') } else { $v })" } }) }"
         foreach ($f in $fn) { $fo = Get-WmiObject -Namespace $ns -Class __EventFilter | Where-Object { $_.Name -eq $f } | Select-Object -First 1; if ($fo) { $u += "; `$f = Set-WmiInstance -Namespace $ns -Class __EventFilter -Arguments @{ Name = $(Q $f); EventNamespace = $(Q "$($fo.EventNamespace)"); QueryLanguage = 'WQL'; Query = $(Q ("$($fo.Query)" -replace '[\r\n]+', ' ')) }; Set-WmiInstance -Namespace $ns -Class __FilterToConsumerBinding -Arguments @{ Filter = `$f; Consumer = `$c }" } }
         Do-It "deleted the WMI trigger $cn" {
