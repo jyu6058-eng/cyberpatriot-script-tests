@@ -193,15 +193,17 @@ if [ -n "${PULL_PATHS:-}" ]; then
         if [ -n "$src" ]; then sudo cp -r "$src" "$W/pull/" && log "pulled C:\\$(basename "$src") ($(sudo du -sh "$src" | cut -f1))"; else log "not found: C:\\$rel"; fi
     done
     [ -f "$W/scoring.dat" ] && cp "$W/scoring.dat" "$W/pull/extra-scoring.dat"      # the newer scoring file some images need
-    umount_win; nbd_down
+    GO_ON=""; if [ -n "$EVIDENCE" ] || [ "${SOLVE:-}" = yes ]; then GO_ON=1; fi      # one download, both jobs: copy the folder, then start the image too
+    if [ -z "$GO_ON" ]; then umount_win; nbd_down; elif [ "${KEEP_RW:-0}" != 1 ]; then umount_win; fi
     sudo tar -C "$W/pull" -czf "$W/pull.tgz" . || die "tar failed"
     openssl rand -hex 32 > "$W/k.txt"
     openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$W/pull.tgz" -out "$OUT/pull.tgz.enc" -pass file:"$W/k.txt" || die "encrypt failed"
     openssl pkeyutl -encrypt -pubin -inkey "$REPO/images/evidence-key.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k.txt" -out "$OUT/pull.key.enc" || die "key wrap failed"
     shred -u "$W/k.txt" 2>/dev/null || rm -f "$W/k.txt"
     log "pull bundle: $(stat -c %s "$OUT/pull.tgz.enc") bytes (encrypted)"
-    summary "Pulled ${PULL_PATHS} (encrypted bundle, no boot)"
-    exit 0
+    summary "Pulled ${PULL_PATHS} (encrypted bundle$([ -z "$GO_ON" ] && echo ', no boot'))"
+    [ -z "$GO_ON" ] && exit 0
+    sudo rm -rf "$W/pull" "$W/pull.tgz"
 fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
