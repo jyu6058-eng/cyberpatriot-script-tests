@@ -119,7 +119,7 @@ the Telnet client installed so those code paths run.
    right people must still be able to sign in with their keys, and the unknown key must be gone.
 
 `Update.ps1` is no longer the same file as `../scripts/Update.ps1`: this one also ends with an exit code. It is tested by
-`tests/run-update.ps1` in a job of its own.
+`tests/run-update.ps1` in a job of its own, and by `tests/mock-open.ps1` (when does an open Firefox hold back its update?).
 
 ## Practice image test (`images/`)
 

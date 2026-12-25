@@ -23,7 +23,7 @@ function New-World {
         reg = @{}; saveFails = $false; exportFails = $false; regExportFails = $false; isDC = $false
         policy = @('[System Access]','MinimumPasswordAge = 0','MaximumPasswordAge = 42','MinimumPasswordLength = 0','PasswordHistorySize = 0','LockoutBadCount = 0','ResetLockoutCount = 30','LockoutDuration = 30')
         users = @(); services = @(@{ Name='Spooler'; StartName='LocalSystem' }); tasks = @(@{ TaskName='t'; Principal=@{ LogonType='S4U'; UserId='SYSTEM' } }); iis = @{}; expired = @()
-        profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
+        closed = @(); openFails = $false; profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
         active = @('Public'); listeners = @(); rules = @(); svc = @{ MpsSvc='Running'; BFE='Running' }; start = @{}; deps = @{}; missing = @(); sfcWorks = $false
         maxAge = 0; steps = 0; stopAfter = -1; netWorks = $true; watch = @(); lockedOut = @()
     }
@@ -61,7 +61,8 @@ $hardenStandIns = {
     function Remove-ItemProperty { param($LiteralPath, $Name, [switch]$Force, $ErrorAction) $script:events.Add("remove $LiteralPath|$Name"); if ($LiteralPath -like '*\PasswordDays') { Set-Mock $null { $script:world.reg[$LiteralPath].Remove($Name) } } else { $script:world.reg[$LiteralPath].Remove($Name) } }
     function New-Item { param($Path, $ItemType, [switch]$Force, $ErrorAction) if ("$Path" -like 'HK*') { $script:world.reg["$Path"] = @{} } }
     function Test-Path { param($LiteralPath, $ErrorAction)
-        if ("$LiteralPath" -like 'HK*') { return $script:world.reg.ContainsKey("$LiteralPath") }
+        if ("$LiteralPath" -like 'HK*') { return $script:world.reg.ContainsKey("$LiteralPath") -and -not @($script:world.closed | Where-Object { "$LiteralPath" -like "HKLM:\SYSTEM\CurrentControlSet\Services\$_*" }).Count }
+        if ("$LiteralPath" -like '*\bk\key-*') { return [IO.File]::Exists($LiteralPath) }
         if ("$LiteralPath" -like "$env:SystemRoot\*.*" -and "$LiteralPath" -notlike '*audit.csv') { return (Split-Path $LiteralPath -Leaf) -notin $script:world.missing }
         if ("$LiteralPath" -like '*secpol-before.inf') { return $script:world.missing -notcontains 'secedit.exe' }
         if ("$LiteralPath" -like '*firewall-before.wfw') { return -not $script:world.exportFails }
@@ -123,6 +124,10 @@ $hardenStandIns = {
         if ($ClassName -eq 'Win32_Service') { if ($script:world.services -eq 'fail') { throw 'mock: services cannot be read' }; $script:world.services }
         elseif ($ClassName -eq 'Win32_UserAccount') { $script:world.users | ForEach-Object { [pscustomobject]@{ SID=$_.SID.Value; PasswordExpires=(-not $_.PasswordNeverExpires) } } } }
     function Get-ScheduledTask { param($ErrorAction) $script:world.tasks }
+    function Get-ServiceKeyNames { 'MpsSvc', 'BFE', 'mpsdrv' }
+    function Get-KeySddl { param($sub) $script:events.Add("look at $sub"); if ($script:world.closed -contains (Split-Path $sub -Leaf)) { '' } else { 'D:AI(A;ID;KR;;;BU)' } }
+    function Invoke-AsSystem { param($code) $script:events.Add("as SYSTEM: $code"); if ($script:world.saveFails -or $script:world.openFails) { return }
+        $m = [regex]::Match($code, "WriteAllText\('((?:''|[^'])+)', \('([^']+)'"); [IO.File]::WriteAllText($m.Groups[1].Value.Replace("''", "'"), "$($m.Groups[2].Value)`r`nD:PAI(A;CI;KA;;;SY)"); $n = Split-Path $m.Groups[2].Value -Leaf; $script:world.closed = @($script:world.closed | Where-Object { $_ -ne $n }) }
     function Get-IisAccounts { $f = @{}; foreach ($k in $script:world.iis.Keys) { Add-Identity $f $k $script:world.iis[$k] }; $f }
     function Test-PasswordExpired { param($n) $u = $script:world.users | Where-Object { $_.Name -eq $n }; [bool]($script:world.expired -contains $n -or ($u -and (Test-Expired $u))) }
     function Get-AllWebAnswers { @{} }
@@ -151,6 +156,7 @@ function Invoke-Harden([hashtable]$given = @{}, $sections, [string[]]$types = @(
     . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames)))
     . $hardenStandIns
     $script:labStandIns = $hardenNames
+    . ([scriptblock]::Create((Get-LabSection $tree '^\$readRx = ' '^\$readRx = ')))
     $labBound = $given; $script:world.breakItem = $given['BreakItem']
     foreach ($s in 'DryRun','SkipFeatures','SkipUserFlags','KeepServices','KeepWeb','KeepSMB','KeepAutoLogon','KeepUpdates','ReviewedFirewallRisk','AllowDomainChanges','ExploitProtection','ReviewedPasswordAge') { Set-Variable $s ([bool]$given[$s]) }
     $ReviewedRequirements = -not $given['Attended']; $script:canAsk = [bool]$given['Attended']
@@ -294,6 +300,82 @@ Run-Lab 'H3 no old value saved means no change to the firewall service' {
     $script:world.reg[$mps] = & $stockMps; $script:world.reg[$mps].ImagePath = 'i forgot'; $script:world.reg[$mps].DependOnService = @('Sense'); $script:world.reg[$mps].ObjectName = 'ME'
     Invoke-Harden @{} @(,$startPart)
     Assert-Lab ($script:world.reg[$mps].ImagePath -eq 'i forgot' -and -not ($script:events -match "^write $([regex]::Escape($mps))")) 'changed without a saved value'
+}
+Run-Lab 'a closed registry key of the firewall service is opened first, then its settings are repaired' {
+    foreach ($dry in $false, $true) {
+        New-World; $script:world.users = @((New-User console 1000)); $script:world.closed = @('MpsSvc', 'mpsdrv'); $script:world.svc.MpsSvc = 'Stopped'
+        $script:world.reg[$mps] = & $stockMps; $script:world.reg[$mps].ImagePath = 'i forgot'; $script:world.reg["$mps\Parameters"] = @{ ServiceDll = '%SystemRoot%\system32\mpssvc.dll' }
+        Invoke-Harden @{ DryRun = $dry } @($startPart, $policyPart)
+        $ev = [string[]]@($script:events); $txt = $script:out -join "`n"
+        $sys = @($ev -match '^as SYSTEM'); $files = @([IO.Directory]::GetFiles("$script:labDir\bk", 'key-*') | ForEach-Object { Split-Path $_ -Leaf })
+        if ($dry) {
+            Assert-Lab (-not $sys.Count -and -not $files.Count -and $script:world.closed.Count -eq 2 -and -not ($ev -match '^(write|save) ')) "a dry run changed something: $($ev -join ' ## ')"
+            Assert-Lab ($txt -match "would the registry key of the firewall's service MpsSvc was closed" -and $txt -match 'would the registry key .* mpsdrv was closed') 'the dry run does not name the step'
+            continue
+        }
+        Assert-Lab ($sys.Count -eq 2 -and -not $script:world.closed.Count) 'not opened, or a key that is open was changed too'
+        $open = [array]::FindIndex($ev, [Predicate[string]]{ param($x) $x -like 'as SYSTEM*' }); $write = [array]::FindIndex($ev, [Predicate[string]]{ param($x) $x -like "write $mps*" })
+        Assert-Lab ($write -gt $open -and $script:world.reg[$mps].ImagePath -match 'LocalServiceNoNetworkFirewall') 'the settings were not repaired after the key was opened'
+        Assert-Lab (($files -join ',') -eq 'key-mpsdrv-before.txt,key-MpsSvc-before.txt') "the old permissions were not saved: $files"
+        foreach ($s in $sys) {
+            $err = $null; $null = [Management.Automation.Language.Parser]::ParseInput($s.Substring(11), [ref]$null, [ref]$err)
+            Assert-Lab (-not $err -and $s -match "^as SYSTEM: \`$ErrorActionPreference = 'Stop'; .*WriteAllText.*GetAccessControl.*SetAccessControl") 'the old permissions are not saved before the change'
+        }
+        Assert-Lab ($txt -match "MpsSvc was closed: permissions put back" -and $txt -notmatch 'FAILED' -and (& $age)) 'not reported, or the rest did not run'
+    }
+}
+Run-Lab 'a closed key whose permissions cannot be saved or changed costs only that step' {
+    foreach ($c in @('saveFails','could not be saved, so they were not changed'), @('openFails','.*Enable inheritance')) {
+        New-World; $script:world.users = @((New-User console 1000)); $script:world.closed = @('MpsSvc'); $script:world[$c[0]] = $true
+        $script:world.reg[$mps] = & $stockMps; $script:world.reg["$mps\Parameters"] = @{ ServiceDll = '%SystemRoot%\system32\mpssvc.dll' }
+        Invoke-Harden @{} @($startPart, $policyPart)
+        Assert-Lab (($script:out -join "`n") -match "FAILED: the registry key of the firewall's service MpsSvc.* - .*$($c[1])" -and $script:failures -ge 1) "$($c[0]): no reason given"
+        Assert-Lab (& $age) "$($c[0]): the rest did not run"
+    }
+}
+Run-Lab 'undo-registry.ps1 puts the permissions of an opened key back, after the values' {
+    New-World; $script:world.users = @((New-User console 1000)); Invoke-Harden @{} @(,$startPart)
+    $box = [IO.Directory]::CreateDirectory("$script:labDir\undo").FullName; $global:cpDid = @()
+    $global:cpRoot = [pscustomobject]@{} | Add-Member ScriptMethod OpenSubKey { if ("$($args[0])" -like '*gone*') { return $null }; $k = [pscustomobject]@{ P = $args[0] }; $k | Add-Member ScriptMethod DeleteValue { $global:cpDid += "value $($this.P)" }; $k | Add-Member ScriptMethod SetAccessControl { $global:cpDid += "$($this.P) $($args[0].GetSecurityDescriptorSddlForm('Access'))" }; $k | Add-Member ScriptMethod Close { }; $k } -PassThru
+    $text = $script:world['file:undo-registry.ps1'] -replace '\[Microsoft\.Win32\.Registry\]::(LocalMachine|CurrentUser)', '$global:cpRoot'
+    Assert-Lab ($text -notmatch '::(LocalMachine|CurrentUser)') 'BENCH: it would reach the real registry'
+    [IO.File]::WriteAllText("$box\undo-registry.ps1", $text)
+    function Say-Undo { $global:LASTEXITCODE = 0; & "$box\undo-registry.ps1" 6>&1 | ForEach-Object { "$_" } }
+    Assert-Lab ((Say-Undo) -match 'changed no registry value') 'nothing saved, and it does not say so'
+    [IO.File]::WriteAllText("$box\key-MpsSvc-before.txt", "SYSTEM\CurrentControlSet\Services\MpsSvc`r`nD:PAI(A;CI;KA;;;SY)")
+    $said = Say-Undo
+    Assert-Lab (($global:cpDid -join ';') -eq 'SYSTEM\CurrentControlSet\Services\MpsSvc D:PAI(A;CI;KA;;;SY)' -and "$said" -match 'restored the permissions of HKLM:\\SYSTEM') "only permissions saved: $($global:cpDid) $said"
+    $global:cpDid = @(); Microsoft.PowerShell.Utility\Export-Clixml -LiteralPath "$box\registry-before.xml" -InputObject @([pscustomobject]@{ Path='HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'; Name='Start'; Kind=''; Value=$null })
+    $said = Say-Undo
+    Assert-Lab ($global:cpDid.Count -eq 2 -and $global:cpDid[0] -like 'value *' -and $global:cpDid[1] -like '*D:PAI*' -and $global:LASTEXITCODE -eq 0) "wrong order, or something is missing: $($global:cpDid -join ';')"
+    [IO.File]::WriteAllText("$box\key-MpsSvc-before.txt", "SYSTEM\gone`r`nD:PAI(A;CI;KA;;;SY)")
+    $said = Say-Undo
+    Assert-Lab ("$said" -match 'FAILED: the permissions in key-MpsSvc' -and $global:LASTEXITCODE -eq 1) 'a failed undo is not reported'
+    Remove-Variable cpDid, cpRoot -Scope Global
+}
+Run-Lab 'the helper task of Harden is always removed, or named when that fails' {
+    function New-ScheduledTaskAction { 'action' }
+    function Start-Sleep { }
+    function Register-ScheduledTask { param($TaskName, $Action, $User, $RunLevel, [switch]$Force, $ErrorAction) if ($script:t.fail -eq 'register') { throw 'mock: refused' }; $script:t.name = $TaskName; $script:t.there = $true }
+    function Start-ScheduledTask { param($TaskName, $ErrorAction) if ($script:t.fail -eq 'start') { throw 'mock: does not start' }; $script:t.ran = $true }
+    function Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = 0 } }
+    function Get-ScheduledTask { param($TaskName, $ErrorAction) if ($script:t.fail -eq 'look' -and $script:t.ran -and -not $script:t.tries) { throw 'mock: no answer' }; if ($script:t.there) { [pscustomobject]@{ TaskName = $TaskName; State = 'Ready' } } }
+    function Unregister-ScheduledTask { [CmdletBinding()] param($TaskName, [switch]$Confirm)
+        $script:t.tries++
+        if (-not $script:t.there) { $PSCmdlet.ThrowTerminatingError((New-Object Management.Automation.ErrorRecord (New-Object Exception 'mock: no such task'), 'x', 'ObjectNotFound', $null)) }
+        if ($script:t.tries -le $script:t.stuck) { throw 'mock: access denied' }
+        $script:t.there = $false }
+    function Say([string]$text, [string]$c) { $script:t.said += "$text`n" }
+    $tree = Get-Script Harden; $f = @($tree.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-AsSystem' }, $true))[0].Extent.Text
+    . ([scriptblock]::Create($f)); $meSid = 'S-1-5-21-1-2-3-1000'
+    #          what goes wrong, how often the removal is refused, must the caller hear of it, may a task be left
+    foreach ($c in @('',0,$false,$false), @('register',0,$true,$false), @('start',0,$true,$false), @('look',0,$true,$false), @('',2,$false,$false), @('start',99,$true,$true)) {
+        $script:t = @{ fail = $c[0]; stuck = $c[1]; tries = 0; there = $false; said = ''; name = '' }; $threw = $false
+        $ErrorActionPreference = 'Stop'; try { Invoke-AsSystem '1' } catch { $threw = $true }
+        $label = "case '$($c[0])' refused $($c[1]) times"
+        Assert-Lab ($threw -eq $c[2] -and $script:t.there -eq $c[3]) "${label}: threw=$threw, task left=$($script:t.there)"
+        if ($c[3]) { Assert-Lab ($script:t.said -match "FAILED: the helper task $($script:t.name) could not be removed .*taskschd") "${label}: not reported" } else { Assert-Lab (-not $script:t.said) "${label}: $($script:t.said)" }
+    }
 }
 Run-Lab 'H3 the restore command is printed' {
     New-World; $script:world.users = @((New-User console 1000)); $script:world.reg[$mps] = & $stockMps; $script:world.reg["$mps\Parameters"] = @{ ServiceDll = '%SystemRoot%\system32\mpssvc.dll' }

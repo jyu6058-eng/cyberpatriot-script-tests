@@ -227,6 +227,12 @@ Rec 'Harden.ps1' 'Damaged firewall service rebuilt exactly as Windows had it' ((
 function Sort-Sddl([string]$l) { ($l -split '\(', 2)[0] + ((([regex]::Matches($l, '\([^)]*\)') | ForEach-Object { $_.Value }) | Sort-Object) -join '') }
 $es = @(Get-Content out\evkey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $ea = @(Get-Content out\evkey-after.txt | ForEach-Object { Sort-Sddl $_ })
 Rec 'Harden.ps1' 'Event Log registry key opened again exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'Event Log registry key was closed') -and ($es -join '|') -eq ($ea -join '|')) "stock $($es -join ' ## ') after $($ea -join ' ## ')"
+$fs = @(Get-Content out\mpskey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $fa = @(Get-Content out\mpskey-after.txt | ForEach-Object { Sort-Sddl $_ })
+Rec 'Harden.ps1' "Firewall service's registry key opened again exactly as Windows had it" ((Has (Read-Report out\harden-2.txt) "firewall's service MpsSvc was closed") -and $fs.Count -eq 3 -and ($fs -join '|') -eq ($fa -join '|')) "stock $($fs -join ' ## ') after $($fa -join ' ## ')"
+Rec 'No false positive' "Clean registry keys of the firewall's services are left alone" (-not (Has (Read-Report out\harden-dryrun.txt) 'registry key of the firewall.s service') -and -not (Has (Read-Report out\harden-1.txt) 'registry key of the firewall.s service'))
+Rec 'Harden.ps1' 'undo-registry.ps1 puts the old permissions of a key back' ((Has (Read-Report out\undo-key\said.txt) 'restored the permissions of HKLM:\\SYSTEM\\CurrentControlSet\\Services\\MpsSvc') -and (Has (Read-Report out\mpskey-closed.txt) 'still read it: False'))
+$kept = @(Get-Content out\mpskey-saved.txt -ErrorAction SilentlyContinue); $was = @(Get-Content out\undo-key\key-MpsSvc-before.txt)
+Rec 'Harden.ps1' 'The old permissions of the closed key are saved for the undo' ($kept.Count -eq 2 -and $kept[0] -eq $was[0] -and (Sort-Sddl $kept[1]) -eq (Sort-Sddl $was[1])) "$kept"
 Rec 'Harden.ps1' 'Leaves no helper task behind' (-not (Get-ScheduledTask | Where-Object { $_.TaskName -like 'CP-Harden-*' }))
 if (Planted 'site-old-password') {
     Restart-WebAppPool CI_OldPw; Start-Sleep 3

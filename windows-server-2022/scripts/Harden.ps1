@@ -770,6 +770,31 @@ function Get-OldSignIns {
     }
 }
 function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
+function Get-KeySddl([string]$sub) {
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
+          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
+}
+# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
+function Invoke-AsSystem([string]$code) {
+    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
+    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
+    try {
+        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
+    } finally {
+        # The task must never stay behind. Windows answers ObjectNotFound when there is none (any more).
+        foreach ($try in 1..5) {
+            try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop; $left = '' } catch { $left = $_.Exception.Message; if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound') { $left = '' } }
+            if (-not $left -and @(Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue).Count) { $left = 'it is still listed' }
+            if (-not $left) { break }; Start-Sleep 1
+        }
+        if ($left) { Say "  FAILED: the helper task $tn could not be removed ($left). It does not start by itself. Delete it in taskschd.msc." 'Red' }
+    }
+}
+$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
+function Get-ServiceKeyNames { try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services'); $k.GetSubKeyNames(); $k.Close() } catch { } }     # also lists a key that nobody may read
 # The firewall service itself: damaged settings, planted dependencies or sign-in, disabled or stopped. This runs before the
 # preflight and never needs a firewall export, because a service that cannot run cannot be exported.
 $script:fwReboot = $false
@@ -787,6 +812,20 @@ function Repair-FirewallService {
         'DisplayName' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23090'); 'Description' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23091')
     }
     $mpsRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
+    # Planted trick (The New York Times): the firewall service's registry key closed to administrators and to the service itself, which then stops
+    # with "Access is denied". On a clean Windows these keys take their permissions from the Services key above them.
+    $svcNames = @(Get-ServiceKeyNames)
+    foreach ($fk in 'MpsSvc', 'BFE', 'mpsdrv') {
+        $sub = "SYSTEM\CurrentControlSet\Services\$fk"
+        if ($svcNames -notcontains $fk) { continue }
+        if ((Get-KeySddl $sub) -match $readRx) { continue }
+        Run "the registry key of the firewall's service $fk was closed: permissions put back as in a clean Windows - REBOOT, then the firewall can start" {
+            # Only SYSTEM can read the old permissions. It saves them first; undo-registry.ps1 puts them back.
+            $was = "$backup\key-$fk-before.txt"
+            Invoke-AsSystem "`$ErrorActionPreference = 'Stop'; `$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$sub', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); [IO.File]::WriteAllText('$($was -replace "'", "''")', ('$sub' + [Environment]::NewLine + `$k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'))); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetAccessRuleProtection(`$false, `$false); `$k.SetAccessControl(`$a); `$k.Close()"
+            if ((Get-KeySddl $sub) -notmatch $readRx) { throw "$(if (-not (Test-Path -LiteralPath $was)) { 'the old permissions could not be saved, so they were not changed' } else { 'the permissions did not change' }). In regedit: right-click the key $fk > Permissions > Advanced > Enable inheritance" }
+        }
+    }
     if ([int]$osInfo.BuildNumber -eq 20348 -and (Test-Path -LiteralPath $mpsRoot)) {
         $bad = @()
         if ("$(Get-Raw $mpsRoot 'ImagePath')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\svchost\.exe -k LocalServiceNoNetworkFirewall( -p)?\s*$') { $bad += 'ImagePath' }
@@ -949,12 +988,13 @@ if (-not $DryRun) {
     # Back up only the values being written. Bulk exports of unrelated keys can
     # capture credentials and cannot undo additions.
     @'
-# Puts back values changed via Set-Reg and Remove-RegValue in this run. Run it from an elevated PowerShell.
+# Puts back values changed via Set-Reg and Remove-RegValue in this run, and the permissions of a key it opened. Run it from an elevated PowerShell.
 $xml = Join-Path $PSScriptRoot 'registry-before.xml'
-if (-not (Test-Path -LiteralPath $xml)) { Write-Host '  This run changed no registry value'; exit }
+$opened = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'key-*-before.txt')
+if (-not (Test-Path -LiteralPath $xml) -and -not $opened.Count) { Write-Host '  This run changed no registry value'; exit }
 $ErrorActionPreference = 'Stop'
 $failed = 0
-foreach ($e in Import-Clixml -LiteralPath $xml) {
+foreach ($e in $(if (Test-Path -LiteralPath $xml) { Import-Clixml -LiteralPath $xml })) {
     $root = if ($e.Path -like 'HKCU:*') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
     $sub  = $e.Path -replace '^HK\w+:\\', ''
     try {
@@ -975,12 +1015,24 @@ foreach ($e in Import-Clixml -LiteralPath $xml) {
     } catch { $failed++; Write-Host "  FAILED: $($e.Path)\$($e.Name)" -ForegroundColor Red }
     finally { if ($k) { $k.Close() }; $k = $null }
 }
+# Last, because nobody can write into a closed key
+foreach ($f in $opened) {
+    try {
+        $sub, $sddl = [IO.File]::ReadAllLines($f.FullName)
+        $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions')
+        $acl = New-Object Security.AccessControl.RegistrySecurity
+        $acl.SetSecurityDescriptorSddlForm($sddl, 'Access')
+        $k.SetAccessControl($acl)
+        Write-Host "  restored the permissions of HKLM:\$sub" -ForegroundColor Green
+    } catch { $failed++; Write-Host "  FAILED: the permissions in $($f.Name) - $($_.Exception.Message)" -ForegroundColor Red }
+    finally { if ($k) { $k.Close() }; $k = $null }
+}
 if ($failed) { exit 1 }
 '@ | Set-Content -LiteralPath "$backup\undo-registry.ps1" -Encoding ASCII -ErrorAction Stop
     Say "  Backups in $backup. Restore a snapshot for full recovery." 'Green'
     Say '  For local policy restore secpol-undo.inf with secedit /configure using a fresh database. For domain policy use the lab recovery plan.' 'DarkGray'
     Say '  To undo audit policy:    auditpol /restore /file:"<backup>\auditpol-before.csv"' 'DarkGray'
-    Say '  To undo tracked registry values: run undo-registry.ps1 from this backup as the same user. Snapshot required for a full rollback.' 'DarkGray'
+    Say '  To undo tracked registry values and key permissions: run undo-registry.ps1 from this backup as the same user. Snapshot required for a full rollback.' 'DarkGray'
 } else { Say '  (skipped in dry run)' 'Yellow' }
 
 # On a DC, GPOs and AD accounts belong to the whole domain. Without -AllowDomainChanges those steps are left out; this server is still hardened.
@@ -1732,22 +1784,6 @@ Step 'Services that must not be off'
 $evKey = 'SYSTEM\CurrentControlSet\Services\EventLog'
 $evStock = @{ $evKey = 'D:PAI(A;;KR;;;AU)(A;CIIO;GR;;;AU)(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;;KA;;;BA)(A;CIIO;GA;;;BA)(A;CIIO;GR;;;SO)(A;;KR;;;SO)'
               "$evKey\Security" = 'D:PAI(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;CIIO;GA;;;BA)(A;;KA;;;BA)(A;;KR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)(A;CIIO;GR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)' }
-function Get-KeySddl([string]$sub) {
-    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
-          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
-}
-# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
-function Invoke-AsSystem([string]$code) {
-    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
-    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
-    try {
-        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
-        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
-        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
-    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
-}
-$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
 if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) {
     Run 'the Event Log registry key was closed to the Event Log service: permissions put back as in a clean Server 2022' {
         Invoke-AsSystem (@($evKey, "$evKey\Security" | ForEach-Object { "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$_', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetSecurityDescriptorSddlForm('$($evStock[$_])', 'Access'); `$k.SetAccessControl(`$a); `$k.Close()" }) -join "`r`n")
