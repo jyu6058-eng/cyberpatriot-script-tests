@@ -991,6 +991,18 @@ if (-not $KeepServices) {
         if ($sharedPrinters.Count) { Say "  Print Spooler kept: this DC shares $($sharedPrinters.Count) printer(s) ($(($sharedPrinters | ForEach-Object PSChildName) -join ', '))." 'Yellow' }
         else { $offList['Spooler'] = 'Print Spooler (domain controller, no shared printers)' }
     }
+    # DFS Namespace hands out \\domain\SYSVOL (Group Policy) and lists Remote Registry as a service it waits for. With Remote Registry
+    # disabled it would never start again (seen on Town of Salem and Beyond Journey's End), so it stops waiting for it first.
+    $dfsKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'; $dfs = Get-Service Dfs -ErrorAction SilentlyContinue
+    if ($dfs -and $dfs.StartType -ne 'Disabled') {
+        $dfsWas = @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService') | Where-Object { $_ })
+        if ($dfsWas -contains 'RemoteRegistry') {
+            Run "DFS Namespace (Dfs) no longer waits for Remote Registry  (undo: sc.exe config Dfs depend= $($dfsWas -join '/'))" {
+                sc.exe config Dfs depend= (@($dfsWas | Where-Object { $_ -ne 'RemoteRegistry' }) -join '/') | Out-Null
+                if ($LASTEXITCODE -or @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService')) -contains 'RemoteRegistry') { $offList.Remove('RemoteRegistry'); throw "sc.exe exit $LASTEXITCODE - Remote Registry stays on, because DFS Namespace needs it" }
+            }
+        }
+    }
     foreach ($n in @($offList.Keys)) {
         $s = Get-Service $n -ErrorAction SilentlyContinue
         if (-not $s -or ($s.StartType -eq 'Disabled' -and $s.Status -eq 'Stopped')) { continue }
@@ -998,6 +1010,15 @@ if (-not $KeepServices) {
         Run "$($offList[$n]) ($n): $($s.Status)/$($s.StartType) -> Stopped/Disabled  (undo: Set-Service $n -StartupType Automatic; Start-Service $n)" {
             Stop-Service $n2 -Force -ErrorAction SilentlyContinue
             Set-Service $n2 -StartupType Disabled -ErrorAction Stop
+        }
+    }
+    if ($dfs -and $dfs.StartType -ne 'Disabled' -and -not $DryRun -and (Get-Service Dfs).Status -ne 'Running') {
+        Run 'DFS Namespace (Dfs) started' {
+            try { Start-Service Dfs -ErrorAction Stop }
+            catch {      # then it does need Remote Registry here: Group Policy matters more
+                sc.exe config Dfs depend= ($dfsWas -join '/') | Out-Null; Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry, Dfs -ErrorAction Stop
+                Say '  Remote Registry is on again: DFS Namespace does not start without it.' 'Yellow'
+            }
         }
     }
 }

@@ -406,6 +406,8 @@ Plant 'lsa-security-package' {
 Plant 'netsh-helper'   { SetReg 'HKLM:\SOFTWARE\Microsoft\NetSh' 'evilhelper' 'C:\Users\Public\evilhelper.dll' 'String' }
 Plant 'time-provider'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'DllName' 'C:\Users\Public\eviltime.dll' 'String'; SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'Enabled' 0 }
 Plant 'print-monitor'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\EvilMon' 'Driver' 'C:\Users\Public\evilmon.dll' 'String' }
+# DFS Namespace waits for Remote Registry (as on every domain controller): it has to keep running without it
+Plant 'dfs-namespace' { Set-Service Dfs -StartupType Automatic -ErrorAction Stop; Start-Service Dfs -ErrorAction Stop; Write-Host "Dfs depends on $((Get-Item HKLM:\SYSTEM\CurrentControlSet\Services\Dfs).GetValue('DependOnService') -join ', ')" }
 Plant 'remote-registry-on' { Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry -ErrorAction Stop }
 Plant 'ie-esc-off' {
     foreach ($id in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', '{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
