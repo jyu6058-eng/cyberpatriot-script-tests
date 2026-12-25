@@ -1465,7 +1465,8 @@ parse_readme_file() {
   local file="$1"
   [[ -r "$file" ]] || return 1
   README_FILE="$file"
-  README_TEXT="" README_TODO="" README_UNCLEAR="" README_MAYBE=""
+  README_TEXT="" README_TODO="" README_UNCLEAR="" README_MAYBE="" README_ODD="" README_SVC_ODD="" README_SVC_NONE=0 README_USERS_NONE=0
+  README_NEW_USERS="" README_NEW_ADMINS=""
 
   local admins="" users="" services="" prohib=""
 
@@ -1523,7 +1524,7 @@ USER_RE = re.compile(r"^((?=[0-9._-]*[a-zA-Z_])[a-zA-Z0-9_][a-zA-Z0-9._-]{0,31})
 HDR_PRE = r"^(?:(?:list\s+of|the|all|your)\s+)*"
 HDR_END = r"(?:\s+(?:accounts?|users?|list|members?|names?))?(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$"
 HDR_OK = r"(?:authori[sz]ed|approved|allowed|permitted|valid)\s+"
-HDR_KIND = r"(?:(?:standard|normal|regular|ordinary|other|limited|local|system|computer|current|company|non-?\s?admin(?:istrat(?:or|ive))?)\s+)*"
+HDR_KIND = r"(?:(?:standard|normal|regular|ordinary|other|limited|local|system|computer|server|desktop|linux|unix|ubuntu|debian|mint|current|company|non-?\s?admin(?:istrat(?:or|ive))?)\s+)*"
 HDR_ADMIN = r"(?:administrators?|admins?|administrative)"
 HDR_USER = r"(?:users?|employees?|staff|personnel|people)"
 ADMIN_HDR_RE = re.compile(HDR_PRE + HDR_OK + HDR_KIND + HDR_ADMIN + HDR_END, re.I)
@@ -1531,6 +1532,7 @@ USER_HDR_RE = re.compile(HDR_PRE + HDR_OK + HDR_KIND + HDR_USER + HDR_END, re.I)
 # "Users" or "Standard Users:" count only as a heading, not as a line somewhere in the text
 ADMIN_LOOSE_RE = re.compile(HDR_PRE + r"(?:(?:system|computer|local)\s+)?(?:administrators|admins|administrator\s+accounts|administrative\s+(?:users|accounts))(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
 USER_LOOSE_RE = re.compile(HDR_PRE + HDR_KIND + r"(?:users|user\s+accounts|employees|staff(?:\s+members)?|accounts)(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
+NO_ACCOUNT_RE = re.compile(r"\b(?:do|must|should|shall|need|are|is)\s*(?:not|n['\u2019]t)\b|\b(?:mail|e-?mail|web|database|ftp)[\s-]*only\b", re.I)
 PEOPLE_RE = re.compile(r"\b(?:users?|employees?|staff|accounts?|admin\w*|people|personnel|members?|guests?|contractors?|interns?|students?|teachers?|trainers?|trainees?|apprentices?|technicians?|nurses?|doctors?|operators?|assistants?|volunteers?|managers?|team|crew)\b", re.I)
 LEFT_RE = re.compile(r"\b(?:no\s+longer|left|quit|gone|moved\s+(?:away|on)|retired|resigned|dismissed|do\s+not|must\s+not|should\s+not|not\s+any\s*more)\b", re.I)
 GONE_RE = re.compile(r"\b(?:un-?authori[sz]ed|not\s+(?:authori[sz]ed|allowed)|former|fired|terminated|remove\w*|delete\w*|disabled?|prohibited)\b", re.I)
@@ -1913,6 +1915,10 @@ for kind, text in parser.events:
         after_services = False
     if after_services and not section:
         svc_lines.append((text, service_names(text, sentence=True)))
+    if section == "services" and re.fullmatch(r"(?:[\w-]+\s+){0,4}(?:passwords?|credentials|log-?ins?|accounts?)\s*:?", text, re.I):
+        section = ""
+        prose_events.append(("HEADING", text, ""))
+        continue
     if kind == "CONT" and section == "services" and svc_items:
         svc_items[-1][0] += " " + text
         prose_events.append(("LINE", text, section))
@@ -1930,12 +1936,14 @@ for kind, text in parser.events:
     if not m_adm and not m_usr and (kind == "HEADING" or section in ("admins", "users") or people) and (kind == "HEADING" or word_only or not extract_users(text)):
         m_adm = ADMIN_LOOSE_RE.match(text)
         m_usr = USER_LOOSE_RE.match(text)
-        if not m_adm and not m_usr and PEOPLE_RE.search(text) and not PW_LINE_RE.match(text) and not SUBHDR_KEEP_RE.search(text) \
-           and (text.endswith(":") or kind == "HEADING" or len(text.split()) <= 4) and len(text.split()) <= 8 and not text.endswith((".", "!", "?")):
+        # "Mail-Only Users (create mailboxes only, do NOT add as Linux users):" is a heading too: count the words without the remark
+        bare = re.sub(r"\([^)]*\)", " ", text)
+        if not m_adm and not m_usr and PEOPLE_RE.search(bare) and not PW_LINE_RE.match(text) and not SUBHDR_KEEP_RE.search(bare) \
+           and (text.endswith(":") or kind == "HEADING" or len(bare.split()) <= 4) and len(bare.split()) <= 8 and not text.endswith((".", "!", "?")):
             # "Contractors:" ends the list above. Never guess that the names below belong to it
             both = re.search(r"admin\w*.*\busers?\b|\busers?\b.*admin", text, re.I)
             if not both:
-                people = not GONE_RE.search(text)
+                people = not GONE_RE.search(text) and not NO_ACCOUNT_RE.search(text)
                 people_head = text
                 head_gone = not people
                 section = ""
@@ -2030,7 +2038,11 @@ for kind, text in parser.events:
         if PW_LINE_RE.match(text):
             continue
         got = extract_users(text)
-        users.extend(got)
+        # one list for everybody: "kennebec (admin)", "carol - administrator"
+        if len(got) == 1 and re.search(r"(?:\(|\s[-\u2013\u2014:]\s|,)\s*(?:is\s+)?(?:an?\s+)?(?:(?:system|local|sudo)\s+)?admin(?:istrator)?\s*\)?\s*$", text, re.I):
+            admins.extend(got)
+        else:
+            users.extend(got)
         if text.lower().strip("()*- .") == "none":
             users_none = True
         elif not got:
@@ -2214,7 +2226,7 @@ for kind, text, in_sec in prose_events:
             grp = resolve_group(raw_g, last_group, explicit=(raw_g.lower() in explicit_groups_on_line))
             if not grp:
                 continue
-            if idx == 1 and known_users and not is_pure_user_list(u_chunk):
+            if idx == 1 and not is_pure_user_list(u_chunk):      # "bob:secret (you)" is no group "bob"
                 continue
             matched_users = parse_user_list(u_chunk)
             if matched_users:
@@ -2527,18 +2539,76 @@ load_config_file() {
   README_LOADED=1
 }
 
-find_local_readme() {
-  local candidate
-  for candidate in \
-    "/home/${CURRENT_ADMIN}/Desktop/README.html" \
-    "/home/${CURRENT_ADMIN}/Desktop/README.txt" \
-    "/home/${CURRENT_ADMIN}/Desktop/README.desktop" \
-    "/home/${CURRENT_ADMIN}/readme.html" \
-    "/home/${CURRENT_ADMIN}/readme.txt" \
-    /home/*/Desktop/README.html \
-    /home/*/Desktop/README.desktop; do
-    [[ -r "$candidate" ]] && { echo "$candidate"; return; }
+# Every README on a Desktop, real files before links. The scoring engines of practice images put a link there
+# ("ReadMe.desktop") that opens a file: /opt/aeacus/assets/ReadMe.html. The signed-in user comes first, other people last.
+readmes_in() {   # readmes_in DIRECTORY...
+  local d f base links="" target
+  for d in "$@"; do
+    [[ -d "$d" ]] || continue
+    for f in "$d"/*; do
+      base="${f##*/}"
+      [[ "${base,,}" =~ read[\ _-]?me && -f "$f" && -r "$f" ]] || continue
+      case "${base,,}" in
+        *.desktop|*.url|*.webloc) links+="$f"$'\n' ;;
+        *.html|*.htm|*.xhtml|*.txt|*.md|*.pdf|*readme|*read?me) printf '%s\n' "$f" ;;
+      esac
+    done
   done
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if grep -qiE '^(Exec|URL)[^=]*=.*https?://' "$f"; then printf '%s\n' "$f"; continue; fi
+    # "firefox /opt/x/ReadMe.html" and "xdg-open file:///opt/my%20shop/ReadMe.html": try every path that ends in a README
+    target="$(grep -iE '^(Exec|URL)' "$f" | sed -E 's/%20/ /g; s/%[fFuU]//g; s~file://~~g' | grep -oiE '/[^"]*read[ _-]?me[^"/ ]*' | head -n 1)"
+    while [[ "$target" == */* && ! -f "$target" ]]; do
+      [[ "$target" == *[[:space:]]/* ]] || { target=""; break; }
+      target="/${target#*[[:space:]]/}"
+    done
+    [[ -n "$target" && -r "$target" ]] && printf '%s\n' "$target"
+  done <<< "$links"
+}
+
+local_readmes() {
+  local home f
+  home="$(getent passwd "$CURRENT_ADMIN" 2>/dev/null | cut -d: -f6)"
+  [[ "$home" == /?* ]] && readmes_in "$home/Desktop" "$home"
+  for f in /opt/*/assets/ReadMe.html /opt/*/ReadMe.html /opt/*/README.html; do [[ -r "$f" ]] && printf '%s\n' "$f"; done
+  readmes_in /home/*/Desktop /home/*
+  true
+}
+
+readme_as_text() {   # a PDF becomes text, everything else stays what it is
+  local f="$1" out="$WORK_DIR/readme-text-$RUN_ID.txt"
+  if [[ "${f,,}" != *.pdf ]]; then printf '%s\n' "$f"; return 0; fi
+  if command -v pdftotext >/dev/null 2>&1; then pdftotext -layout "$f" - 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out"
+  elif command -v mutool >/dev/null 2>&1; then mutool draw -F txt -o - "$f" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out"; fi
+  [[ -s "$out" ]] && printf '%s\n' "$out"
+}
+
+# Reads the first README that has lists of people. An image can have an old one ("this README is deprecated, use the one on your Desktop")
+read_local_readmes() {
+  local f txt used="" others="" pdf=""
+  while IFS= read -r f; do
+    if [[ -n "$used" ]]; then others+=" $f"; continue; fi
+    if [[ "$f" == *.desktop || "$f" == *.url || "$f" == *.webloc ]]; then read_readme_link "$f" && [[ -n "$AUTHORIZED_ADMINS$AUTHORIZED_USERS" ]] && used="$f"; continue; fi
+    txt="$(readme_as_text "$f")"
+    [[ -n "$txt" ]] || { pdf+=" $f"; continue; }
+    echo "Parsing local README: $f"
+    parse_readme_file "$txt"
+    if [[ -n "$AUTHORIZED_ADMINS$AUTHORIZED_USERS$README_MAYBE" ]]; then used="$f"; else others+=" $f"; fi
+  done < <(local_readmes | awk '!seen[$0]++')
+  [[ -n "$pdf" ]] && finding HIGH "This README is a PDF and cannot be read here (no pdftotext). Open it yourself and type its lists below:$pdf"
+  [[ -n "$used" && -n "$others" ]] && finding WARN "There is more than one README. Used: $used. Read the others yourself:$others"
+  true
+}
+
+read_readme_link() {   # a link to a page on the internet
+  local url ans="y" fetched
+  url="$(grep -iE '^(Exec|URL)[^=]*=' "$1" | grep -oE 'https?://[^"[:space:]]+' | head -n 1 || true)"
+  [[ -n "$url" ]] || return 1
+  echo "Found README shortcut pointing to: $url"
+  if [[ $ASSUME_YES -eq 0 ]]; then read -r -p "Download and parse this README URL? [Y/n]: " ans </dev/tty || true; fi
+  [[ -z "$ans" || "$ans" =~ ^[Yy] ]] || return 1
+  fetched="$(fetch_readme_url "$url")" && parse_readme_file "$fetched"
 }
 
 discover_readme() {
@@ -2547,16 +2617,18 @@ discover_readme() {
     echo "Cannot read this README: $target" >&2
     exit 1
   fi
-  [[ -n "$target" ]] || target="$(find_local_readme)"
   if [[ -n "$CONFIG_FILE" ]]; then
     load_config_file "$CONFIG_FILE"
     # The lists come from the config file, but the README can still say which programs and files are needed
+    [[ -n "$target" ]] || target="$(local_readmes | grep -vE '\.(desktop|url|webloc)$' | head -n 1)"
+    [[ -r "$target" ]] && target="$(readme_as_text "$target")"
     if [[ -r "$target" && "$target" != *.desktop ]]; then
       README_TEXT="$(parse_readme_file "$target" >/dev/null 2>&1; printf '%s' "$README_TEXT")"
       README_FILE="$target"
     fi
     return
   fi
+  [[ -n "$target" ]] || { read_local_readmes; return; }
 
   if [[ -n "$target" ]]; then
     if [[ "$target" =~ ^https?:// ]]; then
@@ -2566,24 +2638,12 @@ discover_readme() {
         parse_readme_file "$fetched"
       fi
     elif [[ "$target" == *.desktop && -r "$target" ]]; then
-      local url
-      url="$(grep -iE '^(Exec|URL)=' "$target" | grep -oE 'https?://[^"[:space:]]+' | head -n 1 || true)"
-      if [[ -n "$url" ]]; then
-        echo "Found README shortcut pointing to: $url"
-        local ans="y"
-        if [[ $ASSUME_YES -eq 0 ]]; then
-          read -r -p "Download and parse this README URL? [Y/n]: " ans || true
-        fi
-        if [[ -z "$ans" || "$ans" =~ ^[Yy] ]]; then
-          local fetched
-          if fetched="$(fetch_readme_url "$url")"; then
-            parse_readme_file "$fetched"
-          fi
-        fi
-      fi
+      read_readme_link "$target" || true
     elif [[ -r "$target" ]]; then
+      local text_file; text_file="$(readme_as_text "$target")"
+      [[ -n "$text_file" ]] || { echo "This PDF cannot be read here (no pdftotext). Save it as text, or answer n below and type its lists." >&2; return; }
       echo "Parsing local README: $target"
-      parse_readme_file "$target"
+      parse_readme_file "$text_file"
     fi
   fi
 }
@@ -7253,7 +7313,7 @@ sec_backdoors() {
   # 7. Token-based /etc/hosts hijack check (catches hijacks on 127.0.1.1 too!)
   # Collect legitimate service hostnames from README if available
   local _rh_src="" _rh_extra=""
-  for _rh_src in "${README_ARG:-}" /opt/aeacus/assets/ReadMe.html /opt/engine/assets/ReadMe.html; do
+  for _rh_src in "${README_ARG:-}" "${README_FILE:-}" /opt/aeacus/assets/ReadMe.html /opt/engine/assets/ReadMe.html; do
     [[ -n "$_rh_src" && -f "$_rh_src" ]] || continue
     _rh_extra+=" $(grep -oE 'https?://[A-Za-z0-9._-]+' "$_rh_src" 2>/dev/null | sed -E 's~^https?://~~' | tr '\n' ' ' || true)"
   done

@@ -903,6 +903,31 @@ corners)  # small things that nobody looks at
   check "an unusual source of accounts is reported" out 'CRITICAL.*unusual source.*evil'; check "a foreign APT key is reported" out 'WARN.*APT trusts key files.*zz.gpg'; check "files in the web folder are reported" out 'WARN.*download this from the web server.*db.bak'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores them" sh -c 'ls /etc/nologin /etc/hosts.equiv /home/bob/.rhosts /usr/lib/systemd/system-sleep/z && test -L /home/bob/.bash_history && grep -q "^umask 000" /etc/profile && grep -q "^system" /etc/needrestart/conf.d/z.conf'
   ;;
+readme-find)   # real practice images: a link "ReadMe.desktop" on the Desktop that opens a local file, old READMEs, PDFs
+  D=/home/alice/Desktop; mkdir -p "$D" /opt/aeacus/assets
+  link() { printf '[Desktop Entry]\nType=Application\nExec=%s\nName=ReadMe\n' "$1" > "$D/ReadMe.desktop"; }
+  lists() { printf '<html><body><h1>Shop README</h1><h2>Critical Services:</h2><ul><li>SSH (openssh-server)</li></ul><h2>Authorized Administrators and Users</h2><pre><b>Authorized Administrators:</b>\nalice (you)\n    password: x\n%s</pre><pre><b>Authorized Users:</b>\nbob\n%s</pre></body></html>' "$1" "$2"; }
+  look() { SUDO_USER=alice timeout 60 bash "$S" --no-color --audit --only users < /dev/null > /tmp/out 2>&1; }
+  got() { grep -qE "Authorized Admins: +$1\$" /tmp/out && grep -qE "Authorized Users: +$2\$" /tmp/out; }
+  lists "" "carol" > /opt/aeacus/assets/ReadMe.html
+  link '/usr/bin/firefox /opt/aeacus/assets/ReadMe.html'; look; check "ReadMe.desktop with a program and a local file" got alice 'bob carol'
+  link 'xdg-open "file:///opt/aeacus/assets/ReadMe.html"'; look; check "...with file://" got alice 'bob carol'
+  mkdir -p "/opt/my shop"; mv /opt/aeacus/assets/ReadMe.html "/opt/my shop/ReadMe.html"; link 'firefox "/opt/my shop/ReadMe.html"'; look; check "...in a folder with a space" got alice 'bob carol'
+  mv "/opt/my shop/ReadMe.html" /opt/aeacus/assets/ReadMe.html; rm "$D/ReadMe.desktop"; look; check "no link at all, only the file of the scoring engine" got alice 'bob carol'
+  link '/usr/bin/firefox /opt/aeacus/assets/ReadMe.html'
+  for f in ReadMe.html readme.txt 'Read Me.html' 'Updated README.html'; do lists "" "dora" > "$D/$f"; look; check "a file on the Desktop comes before the link: $f" got alice 'bob dora'; rm "$D/$f"; done
+  echo '<html><body><h1>README</h1><p>This ReadMe is deprecated. Please use the one on your desktop. SSH was used here.</p></body></html>' > "$D/old-readme.html"; look
+  check "a README without lists is not the last word" got alice 'bob carol'; check "...and the other one is named" out 'more than one README.*old-readme'
+  rm "$D/old-readme.html"; printf '%%PDF-1.4 x' > "$D/README.pdf"
+  printf '#!/bin/sh\nprintf "Shop & more\\n Authorized Administrators:\\n   - alice\\n       password: x\\n Authorized Users:\\n   - bob\\n   - erin\\n\\nCritical Services\\n - OpenSSH Server\\n - Caddy\\nCritical Service Passwords\\n\\n Caddy\\n   - root:secret\\n"\n' > /usr/local/bin/pdftotext; chmod +x /usr/local/bin/pdftotext; look
+  check "a PDF on the Desktop is read" got alice 'bob erin'; check "...'Critical Service Passwords' is no service" no out 'Critical Services: .*Critical( |$)'
+  rm /usr/local/bin/pdftotext; command -v pdftotext >/dev/null || command -v mutool >/dev/null || { look; check "a PDF that cannot be read is named" out 'is a PDF and cannot be read'; }
+  rm "$D/README.pdf"; mkdir -p /home/bob/Desktop; lists "" "mallory" > /home/bob/Desktop/README.html; look; check "the README of another user does not come first" got alice 'bob carol'; rm -r /home/bob/Desktop
+  # one list for everybody, and people who only get a mailbox
+  printf '<html><body><h2>Critical Services:</h2><ul><li>SSH</li></ul><h2>Authorized Users</h2><h3>Linux System Users (Red Team):</h3><ul><li>alice:pw1 (you)</li><li>dave (admin)</li><li>bob</li><li>carol</li></ul><h3>Mail-Only Users (create mailboxes only, do NOT add as Linux users):</h3><h4>Blue Team:</h4><ul><li>zed</li><li>yan</li></ul></body></html>' > /opt/aeacus/assets/ReadMe.html; look
+  check "'dave (admin)' is an administrator, 'alice:pw (you)' a user" got dave 'alice bob carol'; check "'alice:pw (you)' is no group" out 'Custom Groups: +<none>'; check "people with only a mailbox are not authorized here" no grep -qE 'Authorized (Admins|Users):.*(zed|yan)' /tmp/out
+  useradd -m dave; printf '\n' > /root/x; SUDO_USER=alice python3 "$HERE/drive.py" '.' -- bash "$S" --no-color --apply --only users > /tmp/out 2>&1
+  check "...and no account is made for them" no id zed; check "the signed-in user keeps the admin rights" bash -c 'id -nG alice | grep -qw sudo' ;;
 readme)
   # What the README names as critical services: a missed one would be stopped
   load; is() { [[ "$1" == "$2" ]]; }
