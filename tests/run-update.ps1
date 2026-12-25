@@ -6,12 +6,35 @@ $script:bad = 0; $rows = New-Object System.Collections.Generic.List[string]
 function Rec([string]$what, [bool]$ok, [string]$note = '') { if (-not $ok) { $script:bad++ }; $l = "{0,-4}  {1}  {2}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $what, $note; $rows.Add($l); Write-Host $l }
 function Has($text, [string]$rx) { return [bool]@($text | Where-Object { $_ -match $rx }).Count }
 function Ver([string]$dir) { return (Get-Content (Join-Path $dir 'application.ini') | Where-Object { $_ -match '^Version=' } | Select-Object -First 1) -replace '^Version=' }
+# Who runs Firefox or Thunderbird: path, command line, parent and start time. Printed whenever Update.ps1 says one is open.
+function Show-Mozilla {
+    foreach ($q in @(Get-CimInstance Win32_Process -Filter "Name='firefox.exe' OR Name='thunderbird.exe'" -ErrorAction SilentlyContinue)) {
+        $up = Get-CimInstance Win32_Process -Filter "ProcessId=$($q.ParentProcessId)" -ErrorAction SilentlyContinue
+        Write-Host "OPEN  $($q.Name) $($q.ProcessId) since $('{0:HH:mm:ss}' -f $q.CreationDate), now $('{0:HH:mm:ss}' -f (Get-Date))`n      path     $($q.ExecutablePath)`n      command  $($q.CommandLine)`n      parent   $($q.ParentProcessId) $($up.Name)  $($up.CommandLine)"
+    }
+}
 function Update([string]$name, [hashtable]$a, [string]$answer = 'y') {
     $global:cpAnswer = $answer      # global: a $script: variable would be looked up in Update.ps1
     function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> $global:cpAnswer"; $global:cpAnswer }
-    & .\scripts\Update.ps1 @a 6>&1 2>&1 | Tee-Object -FilePath "out\$name.txt" | Out-Host
+    & .\scripts\Update.ps1 @a 6>&1 2>&1 | ForEach-Object { if ("$_" -match ' is open') { Show-Mozilla }; $_ } | Tee-Object -FilePath "out\$name.txt" | Out-Host
     Remove-Item function:global:Read-Host -ErrorAction SilentlyContinue
     return @(Get-Content "out\$name.txt")
+}
+
+# Notes every Firefox and Thunderbird process of the whole test, also one that is gone after a second
+$watch = Start-Job -ArgumentList "$PWD\out\mozilla-processes.txt" -ScriptBlock { param($log)
+    $seen = @{}
+    while ($true) {
+        $now = @{}
+        foreach ($q in @(Get-CimInstance Win32_Process -Filter "Name='firefox.exe' OR Name='thunderbird.exe'" -ErrorAction SilentlyContinue)) {
+            $id = "$($q.ProcessId) $($q.CreationDate.Ticks)"; $now[$id] = $true
+            if ($seen[$id]) { continue }; $seen[$id] = $true
+            $up = Get-CimInstance Win32_Process -Filter "ProcessId=$($q.ParentProcessId)" -ErrorAction SilentlyContinue
+            "{0:HH:mm:ss}  start {1}  {2}  | parent {3} {4}  {5}" -f $q.CreationDate, $q.ProcessId, $q.CommandLine, $q.ParentProcessId, $up.Name, $up.CommandLine | Add-Content $log
+        }
+        foreach ($id in @($seen.Keys)) { if ($seen[$id] -and -not $now[$id]) { "{0:HH:mm:ss}  end   {1}" -f (Get-Date), ($id -split ' ')[0] | Add-Content $log; $seen.Remove($id) } }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 # An old ESR (Town of Salem has 115.0), an old 32-bit German Firefox, and the Thunderbird of System Hardening 9
@@ -96,6 +119,9 @@ $ok = @((U '2026-12 Cumulative Update for Microsoft server operating system vers
     (U 'Windows Malicious Software Removal Tool x64 - v5.138 (KB890830)'), (U '2026-12 Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for Windows Server 2022 for x64 (KB5072000)'), (U 'Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.443.1.0)'), (U 'Update for Windows Server 2022 for x64-based Systems (KB5012170)'))
 Rec 'A new Windows version is left out, every normal update is kept' (@($up | Where-Object { Test-Upgrade $_ }).Count -eq $up.Count -and @($ok | Where-Object { Test-Upgrade $_ }).Count -eq 0) "$($up.Count) upgrades, $($ok.Count) updates"
 
+$watch | Stop-Job; $watch | Remove-Job -Force
+"Firefox and Thunderbird processes during this test:"; Get-Content out\mozilla-processes.txt -ErrorAction SilentlyContinue
+"Scheduled tasks from Mozilla:"; Get-ScheduledTask -TaskPath '\Mozilla\*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TaskName)  $($_.Actions.Execute) $($_.Actions.Arguments)" }
 $rows | Set-Content out\update-verify.txt
 "### Update.ps1 on $((Get-CimInstance Win32_OperatingSystem).Caption)`n`n``````text`n$($rows -join "`n")`n``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 "$($rows.Count - $script:bad) passed, $script:bad failed"
