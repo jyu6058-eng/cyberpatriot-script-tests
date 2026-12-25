@@ -36,13 +36,8 @@ timeout 600 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 -display non
 truncate -s 256M res.img; parted -s res.img mklabel msdos mkpart primary fat32 1MiB 100%; mformat -i res.img@@1M -v RESULT -F ::
 M=$(( ${MEM:-4096} < 4096 ? 4096 : (${MEM:-4096} > 10000 ? 10000 : ${MEM:-4096}) )); id imgvm >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin imgvm; sudo chmod -R a+rwX "$W"; sudo usermod -aG kvm imgvm
 Q=(-machine "pc,accel=kvm,vmport=off" -cpu host -smp 4 -m "$M" -rtc base=utc -vga std -display none -monitor "unix:$W/mon,server,nowait" -serial "file:$W/res/serial.log" -netdev "user,id=n0,ipv6=off" -device "e1000,netdev=n0,mac=00:0c:29:4a:10:01" -device "ahci,id=ah" -drive "file=disk.qcow2,if=none,id=d0,format=qcow2,cache=unsafe" -drive "file=res.img,if=none,id=d1,format=raw" -device "ide-hd,drive=d1,bus=ah.5")
-# FreeBSD calls a disk by its controller (da0, ada0, nda0), and /etc/fstab can name it: use the kind that VMware used
-line=$(grep -iE '^(scsi|sata|nvme|ide)[0-9]+:[0-9]+\.fileName *= *".*\.vmdk"' res/vm.vmx | head -1); ctl=$(sed -nE "s/^$(cut -d: -f1 <<< "$line")\.virtualDev *= *\"(.*)\"/\1/p" res/vm.vmx)
-case "$line" in
-  scsi*) if [ "$ctl" = pvscsi ]; then Q+=(-device "pvscsi,id=sc"); else Q+=(-device "mptsas1068,id=sc"); fi; Q+=(-device "scsi-hd,drive=d0,bus=sc.0,bootindex=1") ;;
-  nvme*) Q+=(-device "nvme,drive=d0,serial=VMWare1,bootindex=1") ;;
-  *) Q+=(-device "ide-hd,drive=d0,bus=ah.0,bootindex=1") ;;
-esac; log "controller: ${line%%:*} ${ctl:-}"
+# On ZFS the name of the disk does not matter, and the BIOS starts reliably from AHCI
+Q+=(-device "ide-hd,drive=d0,bus=ah.0,bootindex=1"); log "controller: ahci"
 if [ "${FW,,}" = efi ]; then cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd; chmod a+rw vars.fd; Q+=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" -drive "if=pflash,format=raw,file=vars.fd"); fi
 python3 "$HERE/mirror.py" > res/network.txt 2>&1 & MP=$!
 for r in "80 3128" "443 3129"; do set -- $r; sudo iptables -t nat -A OUTPUT -m owner --uid-owner imgvm -p tcp --dport "$1" -j REDIRECT --to-ports "$2"; done
