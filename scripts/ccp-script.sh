@@ -693,6 +693,23 @@ started_ok() {
   return 1
 }
 
+running_services() {
+  [[ $HAS_SYSTEMD -eq 1 ]] && systemctl list-units --type=service --state=running --plain --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -vE '^(user|session|getty|serial-getty|autovt)@|^(user-runtime-dir|systemd-|packagekit|fwupd)'
+}
+
+start_lost_services() {
+  # start_lost_services "LIST": an update can stop a service without starting it again (openssh-server changes to ssh.socket)
+  local u
+  for u in $1; do
+    unit_active "$u" && continue
+    [[ "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" == loaded ]] || continue
+    unit_enabled "$u" || is_critical_service "$u" || continue
+    systemctl reset-failed "$u" >/dev/null 2>&1
+    if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u again, which the update had stopped."
+    else finding CRITICAL "$u ran before the update and does not run now: see 'journalctl -u $u'."; fi
+  done
+}
+
 comment_hits() {
   # Usage: comment_hits FILE "N:text lines from grep -n"
   # Comments out exactly the line numbers grep reported. Matching again with awk
@@ -8606,8 +8623,10 @@ EOF
           snap remove "$_sn" --revision="$_sr" >/dev/null 2>&1 || true
         done
       fi
+      local _ran; _ran="$(running_services)"
       apt-get dist-upgrade -y -o DPkg::Lock::Timeout=180 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || _up_rc=$?
       invalidate_owned_db
+      start_lost_services "$_ran"
       apt-get clean >/dev/null 2>&1 || true
       _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
       if command -v snap >/dev/null 2>&1; then

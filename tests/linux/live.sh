@@ -201,6 +201,16 @@ boot)     # what a restart would change, options outside sshd_config, and servic
   check "extra rules are deleted, routed ones too" no grep -qE '4444|FWD' < <(ufw status); undo; check "...and come back with --undo" grep -q 4444 < <(ufw status); mv /root/cp-super/backups/"$(ls /root/cp-super/backups | tail -n1)" /tmp/
   undo; sleep 2; check "UFW does not start at boot again after --undo" no systemctl is-enabled ufw; check "--undo starts the foreign service again" web 127.0.0.1:9001/ 200
   ;;
+lost)     # an update stops a service and does not start it again (openssh-server on Mint 22 and Ubuntu 24.04)
+  only; systemctl start ssh cron; systemctl enable cron; systemctl disable ssh; sleep 1; check "(plant) SSH runs, but only on demand" active ssh
+  cat > /root/lost.sh <<'E'
+source "$SCRIPT"; NO_COLOR=1; setup_colors; init_workdir; set +e; MODE=apply; CRITICAL_SERVICES=ssh; before="$(running_services)"
+systemctl stop ssh cron; systemctl stop "$1"; start_lost_services "$before"
+E
+  systemctl list-unit-files postgresql.service nginx.service --no-legend | awk '{print $1}' | head -n 1 > /root/other; read -r other < /root/other; systemctl start "$other"; systemctl disable "$other"
+  SCRIPT="$S" bash /root/lost.sh "$other" > /root/lost.txt 2>&1; cut -c1-200 /root/lost.txt
+  check "SSH is a critical service and runs again" active ssh; check "...an enabled service too" active cron; check "...one that is neither stays off" no active "$other"
+  ;;
 *) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
 esac
 exit "$FAILED"
