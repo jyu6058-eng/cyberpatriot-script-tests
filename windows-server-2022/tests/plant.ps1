@@ -130,6 +130,12 @@ Plant 'telnet-client' { if ((Get-WindowsOptionalFeature -Online -FeatureName Tel
 
 # ---------- persistence / malware
 Plant 'ifeo-utilman' { SetReg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\utilman.exe' 'Debugger' "$sys32\cmd.exe" 'String' }
+# Town of Salem: every management console (Group Policy, Services, AD tools) starts a planted .bat instead. In a different folder than there.
+Plant 'ifeo-mmc' {
+    New-Item -ItemType Directory -Force 'C:\ProgramData\CPHijack' | Out-Null; Set-Content 'C:\ProgramData\CPHijack\mmchost.bat' 'rem CI test, does nothing'
+    SetReg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\mmc.exe' 'Debugger' 'C:\ProgramData\CPHijack\mmchost.bat' 'String'
+    SetReg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe' 'Debugger' '"C:\Tools\procexp64.exe"' 'String'     # Process Explorer's own setting: no problem
+}
 Plant 'sethc-replaced' {
     takeown /f "$sys32\sethc.exe" | Out-Null
     icacls "$sys32\sethc.exe" /grant '*S-1-5-32-544:F' | Out-Null

@@ -46,6 +46,7 @@ $detect = @(
     ,@('fw-domain-off','Firewall off by Group Policy','turns the firewall OFF for DomainProfile',$true,'b')
     ,@('telnet-client','Telnet client feature on','Optional feature TelnetClient is enabled',$true,'b')
     ,@('ifeo-utilman','IFEO debugger on utilman','IFEO debugger: utilman\.exe',$true,'b')
+    ,@('ifeo-mmc','Management tools hijacked (mmc.exe)','^\[!\] mmc\.exe is HIJACKED: Group Policy, Services',$true,'b')
     ,@('sethc-replaced','Sticky keys replaced by cmd.exe','sethc\.exe is really System32\\cmd\.exe',$true,'b')
     ,@('winlogon-shell','Winlogon Shell changed','Winlogon Shell =',$false,'b')
     ,@('lsa-notification','Password-filter backdoor',"Notification Packages contains 'evilpw'",$false,'b')
@@ -306,6 +307,13 @@ if (Planted 'mpssvc-depends-sense') { Rec 'Harden.ps1' 'Planted MpsSvc dependenc
 Rec 'No false positive' 'Normal service logon accounts not flagged' (-not (Has $before 'Service (BFE|EventLog|WinDefend|Dnscache|wuauserv) logs on as'))
 if (Planted 'tool-missing-taskmgr') { Rec 'Harden.ps1' 'Missing taskmgr.exe restored with sfc' (Test-Path "$env:windir\System32\taskmgr.exe") }
 $ifeoK = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+if (Planted 'ifeo-mmc') {
+    Rec 'Harden.ps1' 'Hijack of mmc.exe removed, Process Explorer left alone' ($null -eq (RegVal "$ifeoK\mmc.exe" 'Debugger') -and (RegVal "$ifeoK\taskmgr.exe" 'Debugger') -like '*procexp64*')
+    $ab = @(Get-Content out\audit-before.txt); $s0 = @($ab | Select-String 'BROKEN TOOLS \(fix' | Select-Object -First 1).LineNumber; $s1 = @($ab | Select-String 'USER AUDITING  \(' | Select-Object -First 1).LineNumber
+    $part = @($ab[($s0)..($s1 - 1)])
+    Rec 'Audit detects' 'Hijacked tool stands in the BROKEN TOOLS part, once, with the planted file' ((Has $part 'mmc\.exe is HIJACKED') -and (Has $part 'CPHijack\\mmchost\.bat stays on the disk') -and -not (Has $part 'taskmgr\.exe is HIJACKED') -and -not (Has $ab '^\[!\] IFEO debugger: mmc') -and (Has $ab 'IFEO debugger: mmc\.exe .*see BROKEN TOOLS'))
+    Rec 'Audit detects' 'After Harden the management tools are no longer reported' (-not (Has @(Get-Content out\audit-after.txt) 'mmc\.exe is HIJACKED'))
+}
 if (Planted 'ifeo-utilman') { Rec 'Harden.ps1' 'IFEO debugger on utilman.exe removed' ($null -eq (RegVal "$ifeoK\utilman.exe" 'Debugger')) }
 if (Planted 'sethc-replaced') { Rec 'Harden.ps1' 'sethc.exe restored by sfc (no longer a copy of cmd.exe)' ((Get-FileHash "$env:windir\System32\sethc.exe").Hash -ne (Get-FileHash "$env:windir\System32\cmd.exe").Hash) }
 if (Planted 'malware-exclusion') {
