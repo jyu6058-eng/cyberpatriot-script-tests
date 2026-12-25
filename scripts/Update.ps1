@@ -89,6 +89,8 @@ function Get-Newest([string]$app, [bool]$esr) {
 }
 function Update-MozillaApp($a, [string]$new) {
     $name = $a.App
+    # Firefox and Thunderbird have a task of their own that starts them for a moment without a window. Wait for that one, but never for a person's window.
+    for ($w = 0; $w -lt 30 -and @(Get-CimInstance Win32_Process -Filter "Name='$name.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--?backgroundtask' }).Count; $w++) { if (-not $w) { Say "    $name is doing a background task, waiting for it" 'DarkGray' }; Start-Sleep 3 }
     if (@(Get-Process $name -ErrorAction SilentlyContinue).Count) { Failed-It "$name is open. Close it and run Update.ps1 again"; return }
     $tmp = Join-Path $env:SystemRoot "Temp\CP-Update-$([guid]::NewGuid().ToString('N'))"
     try {

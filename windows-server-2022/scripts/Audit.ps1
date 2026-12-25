@@ -370,7 +370,8 @@ else {
     $gpScripts = Get-ChildItem "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -ErrorAction SilentlyContinue
     if ($gpScripts) { foreach ($f in $gpScripts) { Check $f.FullName } } else { Info '    none' }
     $pwWords = '(?i)password|passwd|\bpwd\b|/user:|-Credential|ConvertTo-SecureString|net use .*\s/u'
-    foreach ($f in Get-ChildItem "$sysvolRoot\*\scripts", "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -Include *.bat, *.cmd, *.ps1, *.vbs, *.js, *.txt, *.ini, *.kix -ErrorAction SilentlyContinue) {
+    # no -Include here: together with a * in the path it finds nothing in PowerShell 5.1
+    foreach ($f in Get-ChildItem "$sysvolRoot\*\scripts", "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(bat|cmd|ps1|vbs|js|txt|ini|kix)$' }) {
         $hit = Select-String -LiteralPath $f.FullName -Pattern $pwWords -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($hit) { Flag "SYSVOL/NETLOGON script with a password in it (every domain user can read SYSVOL): $($f.FullName) line $($hit.LineNumber): $($hit.Line.Trim())" }
     }
@@ -1466,7 +1467,9 @@ function Get-NoteProblem([string]$path) {
 }
 Info 'Text files with card numbers or passwords in people''s own folders:'
 $noteHits = 0
-foreach ($f in Get-ChildItem 'C:\Users\*\Desktop', 'C:\Users\*\Documents', 'C:\Users\*\Downloads', 'C:\Users\*\Music', 'C:\Users\*\Pictures', 'C:\Users\*\Videos' -Recurse -File -Force -Include *.txt, *.csv, *.log, *.md, *.rtf -ErrorAction SilentlyContinue | Select-Object -First 1500) {
+# (a * in the path together with -Include finds nothing in PowerShell 5.1, so the folders are listed first)
+$noteDirs = @(Get-ChildItem 'C:\Users' -Directory -Force | ForEach-Object { foreach ($n in 'Desktop', 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos') { Join-Path $_.FullName $n } } | Where-Object { Test-Path -LiteralPath $_ })
+foreach ($f in $noteDirs | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Force } | Where-Object { $noteRx.IsMatch($_.FullName) } | Select-Object -First 1500) {
     if ($noteHits -ge 40) { break }
     $np = Get-NoteProblem $f.FullName; if (-not $np) { continue }
     $noteHits++; if ($np -like '*card*') { Flag "$($f.FullName)   ($np)" } else { Check "$($f.FullName)   ($np)" }
