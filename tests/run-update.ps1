@@ -83,7 +83,10 @@ if ($offered.Count -and -not @($offered | Where-Object { $_ -notmatch 'KB2267602
     $w = Update 'update-windows' @{ Apply = $true; SkipApps = $true }
     Rec 'Windows updates are really installed' (@($offered | Where-Object { $_ -match 'KB\d+' -and -not (Has $w "done: .*$($Matches[0])") }).Count -eq 0 -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
     $w2 = Update 'update-windows2' @{ SkipApps = $true }
-    Rec 'They are not offered a second time' (Has $w2 'Windows is up to date')
+    # Microsoft may now offer another update than the ones just installed. Compare number and version, over wrapped lines.
+    $left = "$($w2 -join ' ')" -replace '\s+', ' '
+    $twice = @($offered | ForEach-Object { $_ -replace '\s+', ' ' } | Where-Object { $left.Contains([regex]::Match($_, 'KB\d+( \(Version [\d.]+\))?').Value) })
+    Rec 'They are not offered a second time' (-not $twice.Count -and $left -match 'Windows is up to date|\[!\] .*KB\d+' -and $left -notmatch 'did not answer') "$twice"
 } else { Write-Host "INFO  installing not tested here: $($offered.Count) updates offered" }
 
 $n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
