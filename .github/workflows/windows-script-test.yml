@@ -9,6 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  cleanup:
+    # Cleanup.ps1 is made for Server 2022; with -Force it must also behave on Windows 11.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cleanup.ps1 preview, apply and undo
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\run-cleanup-basic.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cleanup-reports-${{ matrix.os }}
+          path: out/
+
   update:
     # Update.ps1 with old Mozilla programs, on the open internet of a throwaway VM. Of the Windows
     # updates it installs only Defender's own here, because the others need a restart.

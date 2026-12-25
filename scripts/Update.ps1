@@ -165,7 +165,8 @@ if (-not $SkipWindows) {
             if (-not $list.Count) { Say '    Windows is up to date' 'Green' }
             else {
                 $script:old += $list.Count
-                foreach ($x in $list) { Say "  [!] $($x.Title)   (up to $($x.MB) MB)" 'Yellow' }
+                # For the monthly update Windows reports 26 GB, but about 1 GB is downloaded (System Hardening 9)
+                foreach ($x in $list) { Say "  [!] $($x.Title)   ($(if ($x.MB -gt 2000) { 'big, usually about 1 GB' } else { "up to $($x.MB) MB" }))" 'Yellow' }
                 if ($Apply -and (Yes "Install these $($list.Count) Windows updates now?")) {
                     $n = 0
                     foreach ($x in $list) {

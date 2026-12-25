@@ -1,0 +1,10 @@
+Authorized Administrators:
+lantern.lead (you)
+Authorized Users:
+orbit.viewer
+
+Competition Scenario
+The observatory must keep FTP running for its telescope feeds. FTP is not required for staff file transfers.
+Critical Services:
+FTP is not required
+DNS
