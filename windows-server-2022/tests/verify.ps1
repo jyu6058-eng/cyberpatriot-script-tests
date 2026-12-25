@@ -53,8 +53,8 @@ $detect = @(
     ,@('run-key','Run key','Updater = C:\\Users\\Public\\up\.exe',$false,'b')
     ,@('task-updater','Scheduled task','\\Updater\s+\[',$false,'b')
     ,@('task-hidden','Hidden scheduled task (Tarrask)','Hidden task: \\GhostTask',$false,'b')
-    ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','KernelReportingCI .*not signed by Microsoft',$false,'b')
-    ,@('vbs-ms-task','Script in a Microsoft task','SynchronizeCI .*starts a script directly',$false,'b')
+    ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','\[!\] .*KernelReportingCI',$false,'b')
+    ,@('vbs-ms-task','Script in a Microsoft task','\[!\] .*SynchronizeCI',$false,'b')
     ,@('wmi-persistence','WMI event filter',"WMI filter 'EvilFilter'",$false,'b')
     ,@('wmi-persistence','WMI command consumer',"WMI command consumer 'EvilConsumer'",$false,'b')
     ,@('portproxy','Port proxy','portproxy: .*4444',$false,'b')
@@ -329,6 +329,7 @@ if (Planted 'malware-exclusion') {
     Rec 'Harden.ps1' 'Defender exclusions for unsigned rvlkl.exe removed (path and process)' ((@($mpNow.ExclusionPath) -notcontains "$env:windir\System32\rvlkl.exe") -and (@($mpNow.ExclusionProcess) -notcontains "$env:windir\System32\rvlkl.exe")) "path: $($mpNow.ExclusionPath -join '; ') process: $($mpNow.ExclusionProcess -join '; ')"
 }
 if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defender exclusion removed' (@((Get-MpPreference).ExclusionPath) -notcontains 'C:\') }
+if (Planted 'vbs-ms-task') { Rec 'Audit detects' 'Windows'' own script task (GatherNetworkInfo) is not reported' (-not (Has $before 'GatherNetworkInfo')) }
 if (Planted 'dfs-namespace') { Restart-Service Dfs -Force -ErrorAction SilentlyContinue; $df = Get-Service Dfs; Rec 'Harden.ps1' 'DFS Namespace starts without Remote Registry' ($df.Status -eq 'Running' -and $df.StartType -eq 'Automatic' -and (Get-Service RemoteRegistry).Status -eq 'Stopped') "$($df.StartType)/$($df.Status)" }
 if (Planted 'remote-registry-on') { $rr = Get-Service RemoteRegistry; Rec 'Harden.ps1' 'Remote Registry stopped and disabled' ($rr.StartType -eq 'Disabled' -and $rr.Status -eq 'Stopped') "$($rr.StartType)/$($rr.Status)" }
 if (Planted 'ie-esc-off') { Rec 'Harden.ps1' 'IE ESC on for admins and users' (((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1)) }

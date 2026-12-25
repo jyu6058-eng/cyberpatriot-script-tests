@@ -1264,6 +1264,10 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })
 }
 Info 'Tasks inside \Microsoft\ that run a shell, a script or a program from somebody else (Microsoft''s own tasks almost never do - malware hides here):'
 $msFound = $false; $msSigned = @{}
+function Test-FromMicrosoft([string]$path) {      # many tasks share a program, so each file is checked once
+    if (-not $msSigned.ContainsKey($path)) { $s = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue; $msSigned[$path] = [bool]($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft') }
+    return $msSigned[$path]
+}
 foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
     foreach ($a in @($t.Actions | Where-Object { $_.Execute })) {
         $exe = [Environment]::ExpandEnvironmentVariables($a.Execute).Trim('"')
@@ -1273,11 +1277,10 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
         if ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil)(\.exe)?$' -or $exe -match $coreRx -or
             $a.Arguments -match '(?i)\.ps1\b|-enc(odedcommand)?\b|\s-e\s|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression|invoke-webrequest') {
             Flag ("{0}{1}  [{2}]  -> {3} {4}" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
-        } elseif ($exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$') {
+        } elseif ($exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$' -and -not (Test-FromMicrosoft $exe)) {      # Windows has one of its own: gatherNetworkInfo.vbs, which is signed
             Flag ("{0}{1}  [{2}]  -> {3} {4}   (starts a script directly: read that script. System Hardening 9 had two)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
         } elseif ($exe -match '^[A-Za-z]:\\' -and $exe -notmatch '(?i)\\Windows Defender\\' -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-            if (-not $msSigned.ContainsKey($exe)) { $s = Get-AuthenticodeSignature -LiteralPath $exe; $msSigned[$exe] = ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft') }
-            if (-not $msSigned[$exe]) { Flag ("{0}{1}  [{2}]  -> {3} {4}   (this program is not signed by Microsoft. Chocolate Factory hid netcat this way)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true }
+            if (-not (Test-FromMicrosoft $exe)) { Flag ("{0}{1}  [{2}]  -> {3} {4}   (this program is not signed by Microsoft. Chocolate Factory hid netcat this way)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true }
         }
     }
 }
