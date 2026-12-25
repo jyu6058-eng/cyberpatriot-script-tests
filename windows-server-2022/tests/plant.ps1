@@ -560,6 +560,9 @@ Plant 'filezilla' {
     Set-Content "$d\settings.xml" '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', '<filezilla xmlns="https://filezilla-project.org"><logger><enabled_types>15</enabled_types></logger><ftp_server>', "<listener>`n<address>0.0.0.0</address>`n<port>2121</port>`n<tls_mode>0</tls_mode>`n</listener>", '</ftp_server></filezilla>'
 }
 Plant 'loose-miner' { New-Exe 'C:\Program Files\XMRigCI\xmrig.exe' 'return 0;' 'Xmr'; Set-Content 'C:\Program Files\XMRigCI\config.json' '{}' }
+Plant 'loose-john' { New-Exe 'C:\Program Files (x86)\john-ci-win64\run\john-avx.exe' 'return 0;' 'Jn' }      # The New York Times
+# The New York Times: a task for a program in the Windows folder that is not from Microsoft (here the program is already gone)
+Plant 'goose-task' { Register-ScheduledTask -TaskName HealthScanCI -Action (New-ScheduledTaskAction -Execute '"C:\Windows\cigoose\Desktop Goose\Goose.exe"') -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) | Out-Null }
 Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json

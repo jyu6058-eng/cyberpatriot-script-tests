@@ -479,6 +479,8 @@ if ($ran) {
         ,@('ssh-settings', 'sshd_config: Everyone can no longer change it', '^acl sshd_config .*;;;WD\)')
         ,@('filezilla', 'FileZilla: whole drive no longer shared', '^filezilla .*tvfs_path="/sys"')
         ,@('filezilla', 'FileZilla: encryption required', '^filezilla <tls_mode>0')
+        ,@('loose-john', 'John the Ripper folder in Program Files moved', '^file .*john-avx\.exe (?!missing)')
+        ,@('goose-task', 'Task for a foreign program in the Windows folder deleted', '^task \\HealthScanCI$')
         ,@('loose-miner', 'Coin miner folder in Program Files moved', '^file .*XMRigCI\\xmrig\.exe (?!missing)')
         ,@('ssh-settings', 'SSH key removed', '^ssh administrators_authorized_keys .*svc-mgmt')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
@@ -507,6 +509,7 @@ if ($ran) {
     if (Planted 'engine-custom') { Rec $K 'An unknown engine in C:\Scoring is recognised and left alone' ((Has $cp 'leave alone: Scoring Engine .*SCORING ENGINE') -and (Has $c2 '^service Scoring Engine Manual') -and (Has $c2 '^file C:\\Scoring\\points_lose\.mp3 (?!missing)')) }
     if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
     if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
+    if (Planted 'goose-task') { Rec $K 'Task for a foreign program in the Windows folder is [!]' (Has $cp '\[!\] \\HealthScanCI') }
     if (Planted 'filezilla') { Rec $K 'FileZilla: the README folder stays shared' (Has $c2 'filezilla .*tvfs_path="/readme"') }
     if (Planted 'ssh-settings') { Rec $K 'SSH welcome text is neutral now, and comes back with UNDO' ((@($c0 -match 'ci-banner') -join '') -ne (@($c2 -match 'ci-banner') -join '') -and (@($c0 -match 'ci-banner') -join '') -eq (@($c3 -match 'ci-banner') -join '')) }
     if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
@@ -524,7 +527,7 @@ if ($ran) {
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |filezilla |acl sshd_config |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|HealthScanCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |filezilla |acl sshd_config |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     # a WMI trigger may not come back: Harden turns on Defender's rule against exactly that. The undo line must still be there.

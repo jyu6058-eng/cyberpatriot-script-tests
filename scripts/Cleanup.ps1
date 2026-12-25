@@ -328,7 +328,13 @@ function Move-ToBackup([string]$path) {
     $info = New-Object IO.FileInfo $path
     $row = [pscustomobject]@{ MovedTo = $dest; OriginalPath = $path; Bytes = $info.Length; Modified = $info.LastWriteTime
                               SHA256 = $(if ($info.Length -lt 500MB) { (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash } else { 'skipped (large file)' }) }
-    Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
+    try { Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop }
+    catch {
+        # Defender lets nobody copy or move a file it knows as malware, but the file can be deleted (Chocolate Factory: netcat)
+        if ($_.Exception.Message -notmatch 'virus|unwanted software') { throw }
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop; Set-Content -LiteralPath $dest -Value "Deleted, because Windows Defender blocks it as malware: $path" -Encoding UTF8; $row.SHA256 = 'deleted: Defender knows it as malware'
+        Say "    Defender blocks $path as malware, so it is deleted instead of moved" 'Yellow'
+    }
     $script:moved++
     $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8
 }
@@ -375,7 +381,7 @@ function Remove-PickedFiles($picked) {
 }
 if (Want 'files') {
     Step "FILES: searching (stops after $ScanMinutes minutes)"
-    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog|rvlkl|revealer ?keylogger)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^john(the)?(ripper)?[-_ .]?(\d|v\d|the|jumbo|bleeding|ripper)[^\\]*\.(exe|zip|7z|rar|gz)$|^(nmap|zenmap|wireshark|npcap|winpcap|aircrack|ophcrack|nikto|sqlmap|metasploit|burpsuite|angryip|ipscan)[-_ .]?(win|setup|community|ng|framework|v?\d)[^\\]*\.(exe|msi|zip|7z|rar|gz)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
+    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john([-_][^\\]*)?|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog|rvlkl|revealer ?keylogger)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^john(the)?(ripper)?[-_ .]?(\d|v\d|the|jumbo|bleeding|ripper)[^\\]*\.(exe|zip|7z|rar|gz)$|^(nmap|zenmap|wireshark|npcap|winpcap|aircrack|ophcrack|nikto|sqlmap|metasploit|burpsuite|angryip|ipscan)[-_ .]?(win|setup|community|ng|framework|v?\d)[^\\]*\.(exe|msi|zip|7z|rar|gz)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
     $credRx  = [regex]'(?i)^(ntds\.dit|ntds\.jfm|sam|system|security)(\.(save|bak|hiv|hive|old|dmp))?$|\.hiv$|^lsass.*\.dmp$|\.kirbi$|\.ccache$'
     $mediaRx = [regex]'(?i)\.(mp3|mp4|wav|flac|m4a|aac|ogg|wma|avi|mkv|mov|wmv|flv|webm|m4v|mpg|mpeg)$'
     $otherRx = [regex]'(?i)\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|(?<!openpgp-)pass.*\.(txt|csv|xlsx?|docx?)$|(?<!v)cred.*\.(txt|csv|xlsx?)$|secret.*\.(txt|csv|docx?)$|credit.?card'
@@ -540,7 +546,7 @@ if (Want 'tasks') {
             elseif ($inMs -and $exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$' -and -not (Test-Known $exe)) { $why = 'starts a script directly' }      # System Hardening 9: fun.vbs and wun.vbs
             elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
             # New York Times: Desktop Goose. Chocolate Factory: netcat with a Windows-like name, started by a task hidden inside \Microsoft\Windows\
-            elseif ($exe -match '(?i)^C:\\Windows\\' -and (Test-Path -LiteralPath $exe) -and -not $(if ($inMs) { Test-Known $exe } else { Test-Signed $exe 'Microsoft' })) { $why = 'a program in the Windows folder that is not from Microsoft' }
+            elseif ($exe -match '(?i)^C:\\Windows\\' -and -not $(if ($inMs) { (Test-Known $exe) -or -not (Test-Path -LiteralPath $exe) } else { Test-Signed $exe 'Microsoft' })) { $why = 'a program in the Windows folder that is not from Microsoft' }
         }
         if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
         $word = Get-KeepWord @($t.TaskName)
