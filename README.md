@@ -25,6 +25,7 @@ fix more. On Windows 10/11 use the ones in `scripts/`. Cleanup and Update are th
 | `Update.ps1` | Firefox, Thunderbird and Windows updates | Only with `-Apply`, and asks first |
 
 On Windows 10/11, `Cleanup.ps1` needs `-Force`, because it is made for Server 2022.
+The `Harden.ps1` and `Users.ps1` in `scripts/` need `AccountSafety.ps1` next to them, so copy the whole folder.
 
 **Linux and FreeBSD scripts**
 
@@ -47,6 +48,9 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
    and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
 4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
    registry value is what it was before.
+
+`tests/account-safety.ps1` checks the rules of `Users.ps1` and `Harden.ps1` about accounts with stand-ins for the Windows
+commands. It changes nothing, so you can also run it on your own PC.
 
 The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
