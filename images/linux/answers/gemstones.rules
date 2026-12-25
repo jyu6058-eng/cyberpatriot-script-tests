@@ -4,3 +4,4 @@
 =ssh vaultwarden caddy mysql phpmyadmin docker	Critical Services \(write
 n routed traffic
 n automatic login|autologin
+n (Stop and disable|purge).*(docker|containerd|mysql|caddy)

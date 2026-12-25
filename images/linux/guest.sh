@@ -14,7 +14,7 @@ report() {   # $1 = name of the copy
   while IFS= read -r f; do n=$((n + 1)); cp -p "$f" "$O/$1/$n-$(basename "$f")"; echo "$n $f $(stat -c '%y' "$f")" >> "$O/$1/list.txt"; done < <(reports)
   say "$1: $n report file(s)"; cat "$O/$1"/*.html 2>/dev/null | sed 's/<[^>]*>/ /g' | grep -oiE '[0-9.-]+ out of [0-9.-]+ (total )?points?( received)?|[0-9]+ out of [0-9]+ scored security issues|[0-9]+ penalt(y|ies)[^<.]{0,40}' | sort -u | head -5 | while IFS= read -r l; do say "$1 | $l"; done
 }
-state() { { systemctl --failed --no-pager; echo; ss -tulnp; echo; systemctl list-units --type=service --state=running --no-pager --plain; echo; (docker ps -a) 2>&1; ip -br a; } > "$O/$1/state.txt" 2>&1; }
+state() { { systemctl --failed --no-pager; echo; ss -tulnp; echo; systemctl list-units --type=service --state=running --no-pager --plain; echo; (docker ps -a) 2>&1; ip -br a; for u in $(systemctl --failed --plain --no-legend | cut -d" " -f1 | head -6); do echo "#### $u"; systemctl cat "$u" 2>&1 | head -40; journalctl -b -u "$u" --no-pager 2>&1 | tail -15; done; } > "$O/$1/state.txt" 2>&1; }
 say "step $step, user $U, $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r)"
 case "$step" in
 1)
@@ -22,12 +22,13 @@ case "$step" in
   report 1-start; state 1-start; mkdir -p "$O/readme"
   ls -la /opt /home /home/*/Desktop /root > "$O/readme/where.txt" 2>&1
   find /home/*/Desktop /opt -maxdepth 4 -xdev \( -iname '*readme*' -o -iname '*forensic*' \) 2>/dev/null | while IFS= read -r f; do [ -f "$f" ] && cp -L --backup=numbered "$f" "$O/readme/" 2>/dev/null; echo "$f -> $(readlink -f "$f")" >> "$O/readme/where.txt"; done
-  say "read-only scan"; (cd "$D" && SUDO_USER=$U timeout 1500 bash ccp-script.sh --no-color --audit > "$O/audit.txt" 2>&1 < /dev/null); say "scan finished: $?"
+  [ -f "$D/only-look" ] && say "read-only scan" && (cd "$D" && SUDO_USER=$U timeout 1500 bash ccp-script.sh --no-color --audit > "$O/audit.txt" 2>&1 < /dev/null)
   echo 2 > "$D/step"; [ -f "$D/only-look" ] && { say "ALL DONE"; sync; systemctl poweroff; exit; }
   ;&
 2)
   say "the script with answers"; t=$SECONDS
-  (cd "$D" && SUDO_USER=$U DRIVE_LIMIT=4200 python3 answer.py rules.txt "$O/questions.tsv" -- bash ccp-script.sh --no-color --apply > "$O/apply.txt" 2>&1); say "script finished: exit $?, $((SECONDS - t)) s, $(wc -l < "$O/questions.tsv") questions"
+  (while sleep 240; do say "still working: $(wc -l < "$O/questions.tsv" 2>/dev/null) questions, last output: $(tail -c 300 "$O/apply.txt" 2>/dev/null | tr -d "\r" | tail -n 1 | cut -c1-24)..."; sync; done) & W=$!
+  (cd "$D" && SUDO_USER=$U DRIVE_LIMIT=4200 python3 answer.py rules.txt "$O/questions.tsv" -- bash ccp-script.sh --no-color --apply > "$O/apply.txt" 2>&1); r=$?; kill $W 2>/dev/null; say "script finished: exit $r, $((SECONDS - t)) s, $(wc -l < "$O/questions.tsv") questions"
   echo 3 > "$D/step"; sync; sleep 240; report 2-after; state 2-after; cp -r /root/cp-super/*.txt /root/cp-super/*.log "$O/" 2>/dev/null
   sync; systemctl reboot || reboot -f; exit
   ;;

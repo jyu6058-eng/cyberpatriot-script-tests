@@ -4,7 +4,7 @@
 # Only scores go to the public log. README, reports and logs are encrypted with pubkey.pem, so that nobody's practice is spoiled.
 set -uo pipefail
 KEY=${KEY:?}; URL=${URL:?}; HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
-W=${W:-/mnt/img}; OUT=$REPO/out/$KEY; MIN=${VM_MINUTES:-150}
+W=${W:-/mnt/img}; OUT=$REPO/out/$KEY; MIN=${VM_MINUTES:-95}
 only=$(grep -v '^#' "$HERE/only.txt" 2>/dev/null | tr -s ' \n' ' ')
 if [[ -n "${only// /}" && " $only " != *" $KEY "* ]]; then echo "skipped (only: $only)"; exit 0; fi
 sudo mkdir -p "$W" /mnt/root; sudo chown "$USER" "$W"; mkdir -p "$W/res/shots" "$OUT"
@@ -34,7 +34,7 @@ if [ -n "$VMX" ]; then
   grep -qiE '^encryption\.' res/vm.vmx && die "the VM is encrypted"
   FW=$(vget firmware); MEM=$(vget memsize)
   while IFS= read -r l; do f=$(sed -E 's/^[^=]*= *"(.*)".*/\1/' <<< "$l"); f="$(dirname "$VMX")/$(basename "${f//\\//}")"; [ -f "$f" ] && DISKS+=("$f"); done < <(grep -iE '^(scsi|sata|nvme|ide)[0-9]+:[0-9]+\.fileName *= *".*\.vmdk"' res/vm.vmx)
-else while IFS= read -r f; do DISKS+=("$f"); done < <(find ex -name '*.vmdk' | sort); fi
+else grep -qi 'firmware.*efi' $(find ex -name '*.ovf') /dev/null && FW=efi; while IFS= read -r f; do DISKS+=("$f"); done < <(find ex -name '*.vmdk' | sort); fi
 [ ${#DISKS[@]} -gt 0 ] || die "no disk found"
 for i in "${!DISKS[@]}"; do qemu-img info "${DISKS[$i]}" > "res/disk$i.txt" 2>&1; qemu-img create -q -f qcow2 -b "$(realpath "${DISKS[$i]}")" -F vmdk "disk$i.qcow2" || die "overlay"; done
 log "${#DISKS[@]} disk(s), firmware ${FW:-bios}, memory ${MEM:-?}"
@@ -60,15 +60,22 @@ sudo ls -la $R/opt $R/home > res/before.txt 2>&1; sync; down
 
 M=$(( ${MEM:-4096} < 6144 ? 6144 : (${MEM:-4096} > 11000 ? 11000 : ${MEM:-4096}) ))
 Q=(-machine q35,accel=kvm,vmport=off -cpu host -smp 4 -m "$M" -rtc base=utc -vga std -display none -usb -device usb-tablet -monitor "unix:$W/mon,server,nowait" -serial "file:$W/res/serial.log"
-   -netdev user,id=n0,restrict=on -device e1000,netdev=n0,mac=00:0c:29:4a:10:01)
+   -netdev user,id=n0,ipv6=off -device e1000,netdev=n0,mac=00:0c:29:4a:10:01)
 if [ "${FW,,}" = efi ]; then cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd; Q+=(-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive "if=pflash,format=raw,file=vars.fd"); fi
 for i in "${!DISKS[@]}"; do Q+=(-drive "file=disk$i.qcow2,if=none,id=d$i,format=qcow2,cache=unsafe,discard=unmap" -device "ide-hd,drive=d$i,bus=ide.$i"); done
-log "booting ($nic, $M MB), at most $MIN minutes"; qemu-system-x86_64 "${Q[@]}" >> res/qemu.log 2>&1 & P=$!; s=$SECONDS; seen=0; n=0
+# The machine runs as its own user, whose network traffic ends in mirror.py (package servers only). Names are answered, nothing else gets out
+id imgvm >/dev/null 2>&1 || sudo useradd -r -M -s /usr/sbin/nologin imgvm; sudo chmod -R a+rwX "$W"; sudo usermod -aG kvm imgvm
+python3 "$HERE/mirror.py" > res/network.txt 2>&1 & MP=$!
+for r in "80 3128" "443 3129"; do set -- $r; sudo iptables -t nat -A OUTPUT -m owner --uid-owner imgvm -p tcp --dport "$1" -j REDIRECT --to-ports "$2"; done
+sudo iptables -A OUTPUT -m owner --uid-owner imgvm -d 127.0.0.0/8 -p tcp -m multiport --dports 3128,3129,53 -j ACCEPT; sudo iptables -A OUTPUT -m owner --uid-owner imgvm -d 127.0.0.0/8 -p udp --dport 53 -j ACCEPT
+sudo iptables -A OUTPUT -m owner --uid-owner imgvm -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; sudo iptables -A OUTPUT -m owner --uid-owner imgvm -j REJECT; sudo ip6tables -A OUTPUT -m owner --uid-owner imgvm -j REJECT
+sudo -u imgvm curl -s -m 8 -o /dev/null -w 'package server %{http_code}\n' http://deb.debian.org/debian/ | tee -a res/host.log; sudo -u imgvm curl -s -m 8 -o /dev/null http://example.com/ && die "the network filter does not work"; sudo -u imgvm timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/8080' 2>/dev/null && die "the network filter does not work"
+log "booting ($nic, $M MB), at most $MIN minutes"; sudo -u imgvm bash -c 'umask 000; exec qemu-system-x86_64 "$@"' _ "${Q[@]}" >> res/qemu.log 2>&1 & P=$!; s=$SECONDS; seen=0; n=0
 while kill -0 $P 2>/dev/null; do
   sleep 20; n=$((n + 1)); if [ -f res/serial.log ]; then c=$(grep -ac '^cptest' res/serial.log); [ "$c" -gt "$seen" ] && { grep -a '^cptest' res/serial.log | tail -n +$((seen + 1)) | tr -d '\r'; seen=$c; }; fi
   [ $((n % 6)) = 0 ] && { echo "screendump $W/res/shots/$(printf %03d $(((SECONDS - s) / 60))).png -f png" | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1; }
-  [ $((SECONDS - s)) -gt $((MIN * 60)) ] && { log "TIME OVER"; echo quit | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1; sleep 5; kill $P 2>/dev/null; break; }
+  [ $((SECONDS - s)) -gt $((MIN * 60)) ] && { log "TIME OVER"; echo quit | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1; sleep 5; sudo pkill -u imgvm; break; }
 done
-grep -a '^cptest' res/serial.log 2>/dev/null | tail -n +$((seen + 1)); log "machine off after $(((SECONDS - s) / 60)) min"
+grep -a '^cptest' res/serial.log 2>/dev/null | tail -n +$((seen + 1)); kill $MP 2>/dev/null; log "machine off after $(((SECONDS - s) / 60)) min"
 up ro -r || up ro,noload -r || log "cannot read the disk"; sudo cp -r /mnt/root/root/cp-test/out res/guest 2>/dev/null; down
 grep -h '|' res/guest/run.log 2>/dev/null | cut -c1-160; pack

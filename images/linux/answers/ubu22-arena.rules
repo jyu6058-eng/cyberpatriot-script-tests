@@ -5,3 +5,4 @@
 # "Do not configure NGINX at this time; leave it set up as-is."
 n Harden Nginx|nginx\.conf|/etc/nginx|Offer /var/www/html there instead
 n automatic login|autologin
+n (Stop|Disable|purge).*nginx

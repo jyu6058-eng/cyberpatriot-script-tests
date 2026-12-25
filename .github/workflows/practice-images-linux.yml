@@ -22,6 +22,8 @@ jobs:
           - { key: deb11-arena, url: 1Q65-3hOYKSssoMtwZBQND_o5BsiX1bjS }
           - { key: potato, url: 1NPcR_uo73NvqtaC8ebIU19xTrIu4w0eB, user: puhtahto }
           - { key: gemstones, url: 1eQuuvQmBWf8RPz-9qlDe9BlsCtqP9gom, user: amethyst }
+          - { key: nintendo, url: 1YEWwGZPPGMZmhno2HVDOk5To4eSbBYiC }
+          - { key: botforge, url: 'https://downloads.tirefire.org/botforge-practice-v2.ova', user: mford }
     steps:
       - uses: actions/checkout@v4
       - env: { KEY: '${{ matrix.key }}', URL: '${{ matrix.url }}', MAIN_USER: '${{ matrix.user }}' }
