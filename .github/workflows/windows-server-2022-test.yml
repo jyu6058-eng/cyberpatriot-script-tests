@@ -94,7 +94,7 @@ jobs:
 
       - name: Install IIS, FTP, DNS and Telnet client (so those code paths run)
         run: |
-          Install-WindowsFeature Web-Server, Web-Ftp-Server, DNS, Telnet-Client -IncludeManagementTools | Format-Table -AutoSize
+          Install-WindowsFeature Web-Server, Web-Ftp-Server, DNS, Telnet-Client, FS-DFS-Namespace -IncludeManagementTools | Format-Table -AutoSize
           $global:LASTEXITCODE = 0
 
       - name: Plant vulnerabilities

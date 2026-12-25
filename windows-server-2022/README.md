@@ -18,7 +18,7 @@ Read the README on the image, answer the forensics questions and take a snapshot
 | 1 | `.\Audit.ps1` | Lists problems, changes nothing. `[!]` is probably bad, `[?]` means check the README. |
 | 2 | `.\Harden.ps1 -DryRun`, then `.\Harden.ps1` | Security settings. The first one only shows the changes. The second one asks once whether you are ready (on a domain controller: `y` = with the domain, `server` = only this server), then goes on. It asks again only if a step could lock somebody out. If the README names a number, add it, see below. |
 | 3 | restart | Harden asks for it. |
-| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, services, shares, hosts file, firewall, web sites, SSH, FTP. Asks before each change. Put the README's critical services after `-Keep`, and also the names of shares or folders that people must write to. Add `uploads` if the README wants FTP uploads. |
+| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, WMI triggers, services, shares, hosts file, firewall, web sites, SSH, FTP, FileZilla. Asks before each change. Put the README's critical services after `-Keep`, and also the names of shares or folders that people must write to. Add `uploads` if the README wants FTP uploads. |
 | 5 | `.\Update.ps1 -Apply -SkipWindows` | Newest Firefox and Thunderbird. |
 | 6 | `.\Harden.ps1 -SkipFeatures` | Again, because something Cleanup removed may have switched settings back. |
 | 7 | `.\Users.ps1 -ListFile users.txt`, then add `-Apply -ResetPasswords` | Users and administrators. Paste the README's lists into `users.txt` first. The first run only reports. With `-Apply` it asks about each person: for somebody who is not on the list, `y` turns the account off and `delete` removes it, which cannot be undone. `-ResetPasswords` offers everybody else a new password. |
@@ -87,6 +87,7 @@ Without forensics questions, and with a stand-in for a student who picks only th
 
 | Image | Before | After |
 |---|---|---|
+| Chocolate Factory | 0 | 65 (21 of 30 items) |
 | System Hardening 9 | 0 | 46 (26 of 47 items) |
 | Town of Salem | 0 | 45 (28 of 56 items) |
 | Beyond Journey's End | 3 | 30 (19 of 52 items) |
@@ -118,7 +119,9 @@ the Telnet client installed so those code paths run.
 4. `tests/run-ssh.ps1` runs a real OpenSSH server with unsafe settings and an unknown key. After Harden and Cleanup the
    right people must still be able to sign in with their keys, and the unknown key must be gone.
 
-`Update.ps1` is no longer the same file as `../scripts/Update.ps1`: this one also ends with an exit code. It is tested by
+`Cleanup.ps1` and `Update.ps1` here are not the same files as in `../scripts`. This `Cleanup.ps1` finds the same things, and also
+continues after an error in one item, writes each undo line before the change, checks SSH settings with `sshd -t` and ends with
+an exit code. This `Update.ps1` also ends with an exit code. It is tested by
 `tests/run-update.ps1` in a job of its own, and by `tests/mock-open.ps1` (when does an open Firefox hold back its update?).
 
 ## Practice image test (`images/`)

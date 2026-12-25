@@ -7,15 +7,16 @@
   Goes through eleven areas and shows ONE numbered list for each:
     software   installed programs and Store apps
     files      hacking tools, media, archives, password lists, copied databases
-    startup    Run keys, Startup folders, PowerShell profiles, Winlogon Shell / Userinit
+    startup    Run keys, Startup folders, PowerShell profiles, Winlogon Shell / Userinit, WMI triggers
     tasks      scheduled tasks
     services   services that only the README can justify, and suspicious ones
     shares     shared folders, and shares that everyone can write to
     hosts      names the hosts file blocks or sends somewhere else
     firewall   rules somebody added that let other computers in
     web        IIS web sites: folders everyone can write to, HTTPS
-    ssh        OpenSSH keys and unsafe settings
-    ftp        IIS FTP sites: anonymous login, write access, SSL, logging
+    ssh        OpenSSH keys, unsafe settings, welcome text, who may change sshd_config
+    ftp        IIS FTP sites: anonymous login, write access, SSL, logging;
+               FileZilla Server: whole drives shared, sign-ins without encryption
 
   [!] = probably unwanted.   [?] = check it against the README.
   With -Apply you type the numbers to act on (1,3-5), or "flagged" for every [!],
@@ -26,7 +27,9 @@
 
   UNDO: review UNDO.txt in the CP-Cleanup-<time> folder on the Desktop.
   Commands are saved before changes. Review partial failures and undo in reverse
-  order. Uninstalls are irreversible. File removal moves files to this folder.
+  order. File removal moves files to this folder.
+  Two things cannot be undone: uninstalled software, and picked files that
+  Defender blocks as malware (they are deleted, because nobody can move them).
   A task with a saved password is turned off instead of deleted, because its password
   cannot be saved. StrictModes in sshd_config is flagged only when no key file has loose permissions.
   Exit codes: 0 = done, 1 = something FAILED (the rest ran).
@@ -276,6 +279,9 @@ function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMw
     $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
     return ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $who)
 }
+# The same for Windows' own tasks: many of them share a program, so each file is checked once
+$script:known = @{}
+function Test-Known([string]$path) { $k = $path.ToLower(); if (-not $script:known.ContainsKey($k)) { $script:known[$k] = Test-Signed $path 'Microsoft' }; return $script:known[$k] }
 # The programs and scripts named in a command line that exist on disk, without Microsoft's own files
 function Get-CommandFiles([string]$cmd) {
     foreach ($m in [regex]::Matches([Environment]::ExpandEnvironmentVariables($cmd), '(?i)[A-Z]:\\[^"|<>*?]+?\.(exe|com|scr|dll|bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf)(?![\w.])')) {
@@ -362,6 +368,22 @@ if ($Apply) {
 $script:started = $true
 
 # ---------------------------------------------------------------- software
+# A program's whole folder goes to the backup folder, so a wrong pick can be put back
+$script:folderNo = 0
+$sharedDirRx = '(?i)\\(Common Files|Windows[^\\]*|ModifiableWindowsApps|Microsoft[^\\]*|Internet Explorer|VMware|dotnet|PowerShell|Reference Assemblies|MSBuild)$'   # folders of many programs or of Windows: never moved as a whole
+function Test-InFolder([string]$path, [string]$folder) { return "$path".Trim('" ').StartsWith(($folder.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase) }
+function Move-FolderToBackup([string]$path, [string]$what) {
+    $dir = Join-Path $backup 'folders'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+    $script:folderNo++
+    $to = Join-Path $dir ('{0:00} {1}' -f $script:folderNo, (Split-Path $path -Leaf))
+    Do-It $what {
+        foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { Test-InFolder $_.Path $path })) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+        Move-Item -LiteralPath $path -Destination $to -Force -ErrorAction Stop
+    } { -not (Test-Path -LiteralPath $path) -and (Test-Path -LiteralPath $to) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $path)"
+}
+# The services that run a program from this folder
+function Get-FolderServices([string]$folder) { return @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.PathName -and (Test-InFolder (Split-Command $_.PathName).Exe $folder) } | ForEach-Object { $_.Name }) }
 function Get-Programs {
     $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
     $roots += @(Get-UserHiveSids | ForEach-Object { "Registry::HKEY_USERS\$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" })
@@ -369,7 +391,7 @@ function Get-Programs {
         $name = [string]$k.GetValue('DisplayName', '')
         if (-not $name) { continue }
         [pscustomobject]@{ Name = $name; Version = [string]$k.GetValue('DisplayVersion', ''); Publisher = [string]$k.GetValue('Publisher', ''); Key = $k.PSPath; Id = $k.PSChildName
-                           Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
+                           Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Folder = [string]$k.GetValue('InstallLocation', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
     } }
 }
 function Test-Nsis([string]$exe) {
@@ -392,6 +414,7 @@ function Get-UninstallPlan($prog) {
     $c = Split-Command $prog.Uninstall
     if ((Split-Path $c.Exe -Leaf) -match '(?i)^unins\d+\.exe$') { return @{ Exe = $c.Exe; Args = "$($c.Args) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(); Silent = $true } }   # Inno Setup
     if ((Split-Path $c.Exe -Leaf) -ieq 'icarus.exe') { return @{ Exe = $c.Exe; Args = "$($c.Args) /silent".Trim(); Silent = $true; Window = $c.Args } }   # CCleaner 7, Avast, AVG
+    if ((Split-Path $c.Exe -Leaf) -ieq 'AnyDesk.exe') { return @{ Exe = $c.Exe; Args = '--silent --remove'; Silent = $true; Window = $c.Args } }
     if (Test-Nsis $c.Exe) { return @{ Exe = $c.Exe; Args = "$($c.Args) /S".Trim(); Silent = $true; Window = $c.Args } }
     return @{ Exe = $c.Exe; Args = $c.Args; Silent = $false }
 }
@@ -430,8 +453,20 @@ if (Want 'software') {
     }
     foreach ($it in @(Pick $list 'Uninstall')) {
         try {
-            $prog = $it.Data
+            $prog = $it.Data; $before = $script:done
+            $own = "$($prog.Folder)".Trim('" ').TrimEnd('\'); if (-not $own -and $prog.Uninstall -and $prog.Uninstall -notmatch '(?i)msiexec') { try { $own = Split-Path (Split-Command $prog.Uninstall).Exe -Parent } catch { } }
             Do-It "uninstalled $($prog.Name)" { Uninstall-Program $prog } { -not (Test-Path -LiteralPath $prog.Key) } ''
+            # Uninstallers leave files behind (Nmap on System Hardening 9 only counted as removed when its folder was gone too). Only for [!] programs with a folder of their own.
+            if ($script:done -gt $before -and $it.Bad -and $own -match '(?i)^[A-Z]:\\Program Files( \(x86\))?\\[^\\]+$' -and $own -notmatch $sharedDirRx) {
+                for ($w = 0; $w -lt 15 -and (Test-Path -LiteralPath $own); $w++) { Start-Sleep -Seconds 1 }
+                if (Test-Path -LiteralPath $own) {
+                    $usedBy = @(Get-Programs | Where-Object { (Test-InFolder "$($_.Folder)\" $own) -or (Test-InFolder (Split-Command $_.Uninstall).Exe $own) } | ForEach-Object { $_.Name }) + @(Get-FolderServices $own)
+                    $word = Get-KeepWord @($own) -IncludeChildren
+                    if ($word) { Say "    keep: $own  (-Keep $word)" 'DarkGray' }
+                    elseif ($usedBy.Count) { Say "    left alone: $own is still used by $($usedBy -join ', ')" 'Yellow' }
+                    else { Move-FolderToBackup $own "moved what the uninstaller left in $own" }
+                }
+            }
         } catch { Add-Failure "$($it.Text)" $_ }
     }
 
@@ -462,7 +497,16 @@ function Move-ToBackup([string]$path) {
     $info = New-Object IO.FileInfo $path
     $row = [pscustomobject]@{ MovedTo = $dest; OriginalPath = $path; Bytes = $info.Length; Modified = $info.LastWriteTime
                               SHA256 = $(if ($info.Length -lt 500MB) { (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash } else { 'skipped (large file)' }) }
-    Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
+    try { Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop }
+    catch {
+        # Defender lets nobody copy or move a file it knows as malware, but the file can be deleted (Chocolate Factory: netcat). 225 and 226 are Windows' error numbers for that.
+        if ($_.Exception.Message -notmatch 'virus|unwanted software' -and ($_.Exception.HResult -band 0xFFFF) -notin 225, 226) { throw }
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        Set-Content -LiteralPath $dest -Value "Deleted, because Windows Defender blocks it as malware: $path" -Encoding UTF8 -ErrorAction Stop; $row.SHA256 = 'deleted: Defender knows it as malware'
+        Add-Content -LiteralPath $undoFile -Value '# Defender blocks this file as malware, so it was deleted, not moved. The line above only puts a note in its place: skip it.' -Encoding UTF8 -ErrorAction SilentlyContinue
+        Say "    Defender blocks $path as malware, so it is deleted instead of moved" 'Yellow'
+        $script:moved--
+    }
     $script:moved++
     $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8
 }
@@ -485,6 +529,22 @@ function Group-Files([object[]]$hits) {
         New-Entry ("{0,9:N0} KB  {1}\   ALL {2:N0} matching files in this folder, such as {3}{4}" -f ($total / 1KB), $key, $g.Count, $names, $(if (-not $personal) { '   (probably a program: look before you pick it)' })) $personal @($g | ForEach-Object { $_.Path })
     }
 }
+# Text files in people's own folders that hold credit card numbers or a written-down password (System Hardening 9 had both, with harmless names).
+# Card numbers are checked with the sum that every real card number passes, so phone or order numbers do not count.
+$noteRx = [regex]'(?i)^[A-Z]:\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Music|Pictures|Videos)\\.*\.(txt|csv|log|md|rtf)$'
+function Test-Card([string]$digits) {
+    $sum = 0; $twice = $false
+    for ($i = $digits.Length - 1; $i -ge 0; $i--) { $d = [int]$digits[$i] - 48; if ($twice) { $d *= 2; if ($d -gt 9) { $d -= 9 } }; $sum += $d; $twice = -not $twice }
+    return ($sum % 10 -eq 0)
+}
+function Get-NoteProblem([string]$path) {
+    if ($path -match '(?i)forensic|read ?me|\\CP-|scoring') { return '' }
+    try { $len = (New-Object IO.FileInfo $path).Length; if ($len -lt 6 -or $len -gt 2MB) { return '' }; $txt = [IO.File]::ReadAllText($path) } catch { return '' }
+    $cards = @([regex]::Matches($txt, '(?<![\d.-])[3-6]\d{3}(?:[ -]?\d){9,12}(?![\d.-])') | Select-Object -First 200 | ForEach-Object { $_.Value -replace '\D' } | Select-Object -Unique | Where-Object { Test-Card $_ })
+    if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
+    if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
+    return ''
+}
 function Remove-PickedFiles($picked) {
     foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
         try {
@@ -496,7 +556,7 @@ function Remove-PickedFiles($picked) {
 }
 if (Want 'files') {
     Step "FILES: searching (stops after $ScanMinutes minutes)"
-    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog|rvlkl|revealer ?keylogger)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^john(the)?(ripper)?[-_ .]?(\d|v\d|the|jumbo|bleeding|ripper)[^\\]*\.(exe|zip|7z|rar|gz)$|^(nmap|zenmap|wireshark|npcap|winpcap|aircrack|ophcrack|nikto|sqlmap|metasploit|burpsuite|angryip|ipscan)[-_ .]?(win|setup|community|ng|framework|v?\d)[^\\]*\.(exe|msi|zip|7z|rar|gz)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
+    $toolRx  = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark|anydesk|teamviewer.*|john([-_][^\\]*)?|cain|pwdump.*|fgdump.*|xmrig.*)\.exe$|^(netcat|cryptcat|mimikatz|mimidrv|mimilib|lazagne|hashcat|thc-hydra|hydra|sharphound|bloodhound|rubeus|keylog|rvlkl|revealer ?keylogger)[^\\]*\.(exe|dll|sys|ps1|py|bat|zip|7z|rar)$|^john(the)?(ripper)?[-_ .]?(\d|v\d|the|jumbo|bleeding|ripper)[^\\]*\.(exe|zip|7z|rar|gz)$|^(nmap|zenmap|wireshark|npcap|winpcap|aircrack|ophcrack|nikto|sqlmap|metasploit|burpsuite|angryip|ipscan)[-_ .]?(win|setup|community|ng|framework|v?\d)[^\\]*\.(exe|msi|zip|7z|rar|gz)$|^(procdump|psexec)(64)?\.exe$|\.torrent$|(?<!ssh-)keygen[^\\]*\.exe$'
     $credRx  = [regex]'(?i)^(ntds\.dit|ntds\.jfm|sam|system|security)(\.(save|bak|hiv|hive|old|dmp))?$|\.hiv$|^lsass.*\.dmp$|\.kirbi$|\.ccache$'
     $mediaRx = [regex]'(?i)\.(mp3|mp4|wav|flac|m4a|aac|ogg|wma|avi|mkv|mov|wmv|flv|webm|m4v|mpg|mpeg)$'
     $otherRx = [regex]'(?i)\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|(?<!openpgp-)pass.*\.(txt|csv|xlsx?|docx?)$|(?<!v)cred.*\.(txt|csv|xlsx?)$|secret.*\.(txt|csv|docx?)$|credit.?card'
@@ -519,6 +579,7 @@ if (Want 'files') {
                 $scanned++
                 $name = [IO.Path]::GetFileName($f)
                 $kind = if ($toolRx.IsMatch($name)) { 'tool' } elseif ($credRx.IsMatch($name)) { 'cred' } elseif ($mediaRx.IsMatch($name)) { 'media' } elseif ($otherRx.IsMatch($name)) { 'other' } else { '' }
+                $found = ''; if ((-not $kind -or $kind -eq 'other') -and $noteRx.IsMatch($f)) { $found = Get-NoteProblem $f; if ($found) { $kind = 'other' } }
                 if (-not $kind -or $f -match $engineRx -or $neverRx.IsMatch($f)) { continue }
                 $quiet = $quietRx.IsMatch($f)
                 if ($kind -eq 'tool' -and $progRx.IsMatch($f)) { $inPrograms += $f; continue }
@@ -533,7 +594,7 @@ if (Want 'files') {
                               $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $ms); Note = $(if ($ms) { '   (genuine Microsoft Sysinternals tool: does the README allow it?)' } else { '' }) } }
                     'cred'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet); Note = "   (copied database, registry hive or login ticket)$note" } }
                     'media' { $media += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet -and $name -notmatch '(?i)\.(wav|ogg)$'); Note = $note } }   # programs ship .wav and .ogg sounds
-                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = $false; Note = '' } }
+                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = ($found -like '*card*'); Note = $(if ($found) { "   ($found)" } else { '' }) } }
                 }
             }
             if ($dir -eq 'C:\') { continue }
@@ -558,10 +619,29 @@ if (Want 'files') {
     }
     Say ''; Say '  Hacking tools, copied databases, web shells'
     Remove-PickedFiles (Pick @(Group-Files $tools) 'Remove')
-    if ($inPrograms.Count) { Say '    Also in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' }; if ($inPrograms.Count -gt 15) { Say "         ... and $($inPrograms.Count - 15) more" 'Yellow' } }
+    if ($inPrograms.Count) { Say '    Found in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' }; if ($inPrograms.Count -gt 15) { Say "         ... and $($inPrograms.Count - 15) more" 'Yellow' } }
+    # Copied there by hand, so Settings > Apps does not know them (Chocolate Factory: the coin miner XMRig)
+    if ($inPrograms.Count) {
+        $progs = @(Get-Programs); $loose = @()
+        foreach ($d in @($inPrograms | ForEach-Object { if ($_ -match '(?i)^([A-Z]:\\Program Files(?: \(x86\))?\\[^\\]+)\\') { $Matches[1] } } | Select-Object -Unique)) {
+            try {
+                if ($d -match $sharedDirRx) { continue }
+                $leaf = Split-Path $d -Leaf; $dRx = "(?i)$([regex]::Escape($d))(\\|[`"\s]|$)"
+                if (@($progs | Where-Object { "$($_.Folder) $($_.Uninstall) $($_.Quiet)" -match $dRx -or $_.Name -match "(?i)(^|\W)$([regex]::Escape($leaf))(\W|$)" }).Count) { continue }     # an installed program: uninstall it instead
+                $word = Get-KeepWord @($d) @(Get-ToolAliases $leaf) -IncludeChildren
+                if ($word) { Say "    keep: $d  (-Keep $word)" 'DarkGray'; continue }
+                $svcs = @(Get-FolderServices $d); $foreign = @($inPrograms | Where-Object { (Test-InFolder $_ $d) -and -not (Test-Signed $_ 'Microsoft') })
+                $loose += New-Entry "$d\   the whole folder ($(@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', '))$(if ($svcs.Count) { "   a service runs from it: $($svcs -join ', '). Does the README need it?" })$(if (-not $foreign.Count) { '   (genuine Microsoft tool: does the README allow it?)' })" (-not $svcs.Count -and [bool]$foreign.Count) $d
+            } catch { Add-Failure "could not look at $d" $_ }
+        }
+        if ($loose.Count) {
+            Say ''; Say '  Tools in Program Files that no installed program belongs to'
+            foreach ($it in @(Pick $loose 'Remove')) { try { Move-FolderToBackup $it.Data "moved the folder $($it.Data)" } catch { Add-Failure "$($it.Data) was not moved" $_ } }
+        }
+    }
     Say ''; Say '  Music and video'
     Remove-PickedFiles (Pick @(Group-Files $media) 'Remove')
-    Say ''; Say '  Archives, password lists, network captures (open each one before you decide)'
+    Say ''; Say '  Archives, password lists, card numbers, network captures (open each one before you decide)'
     Remove-PickedFiles (Pick @(Group-Files $other) 'Remove')
 }
 
@@ -664,9 +744,11 @@ if (Want 'tasks') {
                 elseif ("$exe $arg" -match '(?i)(^|\\|\s)(shutdown(\.exe)?\s+.*[/-][srplf]\b|logoff(\.exe)?\b|tsdiscon|Stop-Computer|Restart-Computer)') { $why = 'shuts down or signs off the server' }
                 elseif ($exe -match $badDirRx -or $arg -match $badDirRx) { $why = 'runs from a public or temporary folder' }
                 elseif ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$' -or $arg -match '(?i)-enc(odedcommand)?\b|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression') { $why = 'runs a shell or script' }
+                elseif ($inMs -and $exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$' -and -not (Test-Known $exe)) { $why = 'starts a script directly' }      # System Hardening 9: fun.vbs and wun.vbs
                 elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
-                elseif ($inMs -and $exe -match '^[a-z]:\\' -and $exe -notmatch '(?i)^[a-z]:\\Windows\\(System32|SysWOW64|WinSxS)\\' -and -not (Test-Signed $exe 'Microsoft')) { $why = 'review non-Microsoft program in a Microsoft task folder' }
-                elseif (-not $inMs -and $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft')) { $why = 'a program in the Windows folder that is not from Microsoft' }   # New York Times: Desktop Goose
+                elseif ($inMs -and $exe -match '^[a-z]:\\' -and $exe -notmatch '(?i)^[a-z]:\\Windows\\(System32|SysWOW64|WinSxS)\\' -and -not (Test-Known $exe)) { $why = 'review non-Microsoft program in a Microsoft task folder' }
+                # New York Times: Desktop Goose. Chocolate Factory: netcat with a Windows-like name, started by a task hidden inside \Microsoft\Windows\
+                elseif ($exe -match '(?i)^C:\\Windows\\' -and -not (Test-Known $exe) -and -not ($inMs -and -not (Test-Path -LiteralPath $exe))) { $why = 'a program in the Windows folder that is not from Microsoft' }
             }
             if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
             $word = Get-KeepWord @($t.TaskName, "$($t.TaskPath)$($t.TaskName)") -Exact:([bool]$why)
@@ -696,6 +778,60 @@ if (Want 'tasks') {
                   { -not (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $tn -and $_.TaskPath -eq $tp }) } "Register-ScheduledTask -TaskName $(Q $tn) -TaskPath $(Q $tp) -Xml (Get-Content -LiteralPath $(Q $xml) -Raw) -Force"
             if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
         } catch { Add-Failure "task $($it.Data.Task.TaskPath)$($it.Data.Task.TaskName)" $_ }
+    }
+}
+if (Want 'startup') {
+    Step 'WMI: commands Windows runs when something happens (hidden, in no startup list)'
+    # Chocolate Factory: a password stealer that started a few minutes after every restart. A clean Windows has none of these.
+    $ns = 'root\subscription'; $list = @()
+    # A binding names its two ends like this: CommandLineEventConsumer.Name="My \"name\""
+    function Get-WmiEnd([string]$ref, [string]$class) { if ($ref -match "(?:^|:)$class\.Name=`"(.*)`"$") { return ($Matches[1] -replace '\\(.)', '$1') } }
+    function Get-WmiBindings([string]$class, [string]$name) { return @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding -ErrorAction Stop | Where-Object { (Get-WmiEnd "$($_.Consumer)" $class) -eq $name }) }
+    # A value for the undo line. A script keeps its lines.
+    function Get-WmiText($v) {
+        if ($v -is [bool]) { return "`$$v" }
+        if ($v -isnot [string]) { return "$v" }
+        $parts = @([regex]::Split($v, '\r\n|\r|\n') | ForEach-Object { Q $_ })
+        if ($parts.Count -eq 1) { return $parts[0] }
+        return "(@($($parts -join ', ')) -join [Environment]::NewLine)"
+    }
+    foreach ($cls in 'CommandLineEventConsumer', 'ActiveScriptEventConsumer') {
+        $found = @(); try { $found = @(Get-WmiObject -Namespace $ns -Class $cls -ErrorAction Stop) } catch { Add-Failure "could not read the WMI triggers ($cls)" $_ }
+        foreach ($c in $found) {
+            try {
+                $what = if ($cls -eq 'CommandLineEventConsumer') { if ("$($c.CommandLineTemplate)".Trim()) { "$($c.CommandLineTemplate)" } else { "$($c.ExecutablePath)" } } else { "$($c.ScriptingEngine) script $($c.ScriptFileName) $("$($c.ScriptText)" -replace '\s+', ' ')" }
+                $what = $what.Trim(); if ("$($c.Name) $what" -match $engineRx) { continue }
+                $word = Get-KeepWord @($c.Name, $what) -Exact
+                if ($word) { Say "    keep: $($c.Name)  (-Keep $word) [!] review this WMI trigger" 'Yellow'; continue }
+                $show = Get-SafeLine $what; if ($show.Length -gt 200) { $show = $show.Substring(0, 200) + ' ...' }
+                $list += New-Entry "$($c.Name) -> $show$(if (-not @(Get-WmiBindings $cls $c.Name).Count) { '   (not connected to an event)' })" $true @{ Class = $cls; Name = $c.Name; Cmd = $what }
+            } catch { Add-Failure "could not look at the WMI trigger $($c.Name)" $_ }
+        }
+    }
+    foreach ($it in $list) { Show-Script $it.Data.Cmd }
+    foreach ($it in @(Pick $list 'Delete')) {
+        try {
+            $cn = $it.Data.Name; $cls = $it.Data.Class; $before = $script:done
+            $c = Get-WmiObject -Namespace $ns -Class $cls -ErrorAction Stop | Where-Object { $_.Name -eq $cn } | Select-Object -First 1
+            if (-not $c) { throw 'it is not there any more' }
+            $mine = @(Get-WmiBindings $cls $cn)
+            $fn = @($mine | ForEach-Object { Get-WmiEnd "$($_.Filter)" '__EventFilter' } | Where-Object { $_ } | Select-Object -Unique)
+            # the undo line builds the same objects again (Defender refuses it while its rule "Block persistence through WMI event subscription" is on, which Harden.ps1 sets)
+            $props = if ($cls -eq 'CommandLineEventConsumer') { 'CommandLineTemplate', 'ExecutablePath', 'WorkingDirectory' } else { 'ScriptingEngine', 'ScriptText', 'ScriptFileName', 'KillTimeout' }
+            $u = "`$c = Set-WmiInstance -Namespace $ns -Class $cls -Arguments @{ Name = $(Q $cn)$(foreach ($p in $props) { $v = $c.$p; if ($null -ne $v -and "$v" -ne '') { "; $p = $(Get-WmiText $v)" } }) }"
+            foreach ($f in $fn) {
+                $fo = Get-WmiObject -Namespace $ns -Class __EventFilter -ErrorAction Stop | Where-Object { $_.Name -eq $f } | Select-Object -First 1
+                if ($fo) { $u += "; `$f = Set-WmiInstance -Namespace $ns -Class __EventFilter -Arguments @{ Name = $(Q $f)$(if ("$($fo.EventNamespace)") { "; EventNamespace = $(Q "$($fo.EventNamespace)")" }); QueryLanguage = 'WQL'; Query = $(Get-WmiText "$($fo.Query)") }; `$null = Set-WmiInstance -Namespace $ns -Class __FilterToConsumerBinding -Arguments @{ Filter = `$f; Consumer = `$c }" }
+            }
+            Do-It "deleted the WMI trigger $cn" {
+                foreach ($b in $mine) { $b.Delete() }
+                $c.Delete()
+                # an event that nothing else listens to goes too
+                $left = @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding -ErrorAction Stop | ForEach-Object { Get-WmiEnd "$($_.Filter)" '__EventFilter' })
+                foreach ($f in $fn) { if ($left -notcontains $f) { foreach ($fo in @(Get-WmiObject -Namespace $ns -Class __EventFilter -ErrorAction Stop | Where-Object { $_.Name -eq $f })) { $fo.Delete() } } }
+            } { -not (Get-WmiObject -Namespace $ns -Class $cls -ErrorAction Stop | Where-Object { $_.Name -eq $cn }) } $u
+            if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
+        } catch { Add-Failure "the WMI trigger $($it.Data.Name) was not deleted" $_ }
     }
 }
 if ($script:leftover.Count) {
@@ -1235,6 +1371,7 @@ function Get-SshChanges([string]$text, [string]$file, [bool]$config, [string]$ow
     $settings = @{
         PermitRootLogin = @('yes','no'); PermitEmptyPasswords = @('yes','no')
         LogLevel = @('QUIET','INFO'); HostbasedAuthentication = @('yes','no'); StrictModes = @('no','yes')
+        PermitTunnel = @('yes','no'); PermitUserEnvironment = @('yes','no'); GatewayPorts = @('yes','no')
     }
     $lines = [regex]::Split($text, '(?<=\n)')
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -1247,14 +1384,29 @@ function Get-SshChanges([string]$text, [string]$file, [bool]$config, [string]$ow
             continue
         }
         if ($line -match '^(?:Match|Include)(?:\s|=)') { break }   # Never edit conditional settings.
-        if ($line -notmatch '^(\w+)\s+(\w+)$') { continue }
-        $key = $Matches[1]; $value = $Matches[2]
+        if ($line -notmatch '^(\w+)\s+(\S+)$') { continue }
+        $key = $Matches[1]; $value = $Matches[2].Trim('"')
+        if ($key -eq 'PermitUserEnvironment' -and $value -ne 'no') { $value = 'yes' }     # a list of names is as unsafe as yes
         if ($settings.ContainsKey($key) -and $value -eq $settings[$key][0]) {
             $new = "$key $($settings[$key][1])"
             $data.New = $new + ($lines[$i] -replace '^[^\r\n]*','')
             $loose = @(if ($key -eq 'StrictModes') { Get-LooseKeyFiles })
             New-Entry "$line   (will be: $new, restarts a running SSH service)$(if ($loose.Count) { "   FIRST fix the permissions of $($loose -join ', '), or those keys stop working" })" (-not $loose.Count) $data   # also with -Keep ssh: keeping the service does not mean keeping an unsafe setting
         }
+    }
+}
+# The welcome text everybody sees before signing in (Chocolate Factory: it held an administrator's password). Gives the file when it shows sign-in data.
+function Get-LeakyBanner([string]$text) {
+    if ($text -notmatch '(?im)^[ \t]*Banner[ \t]+(\S.*?)\s*$') { return }
+    $bf = $Matches[1].Trim('"') -replace '__PROGRAMDATA__', $env:ProgramData -replace '/', '\'
+    if ($bf -notmatch '^[A-Za-z]:\\' -or $neverRx.IsMatch($bf) -or -not (Test-Path -LiteralPath $bf -PathType Leaf)) { return }
+    if ("$(Get-Content -LiteralPath $bf -Raw -ErrorAction Stop)" -match '(?i)\b(pass(word|wd|phrase)?|pwd)\b|\b(login|user(name)?|credentials?)\s*[:=]') { return $bf }
+}
+# Everyone, Users, Guests, Authenticated Users, INTERACTIVE or anonymous users who may change the file
+function Get-WideWriters([string]$file) {
+    $wide = 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-11', 'S-1-5-4', 'S-1-5-7'
+    foreach ($r in (Get-Item -LiteralPath $file -Force -ErrorAction Stop).GetAccessControl('Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ("$($r.AccessControlType)" -eq 'Allow' -and $wide -contains $r.IdentityReference.Value -and (([int64]$r.FileSystemRights) -band 0x500D0156) -ne 0) { try { $r.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { $r.IdentityReference.Value } }
     }
 }
 function Get-SshReplacement([string]$text, $changes) {
@@ -1314,17 +1466,48 @@ function Set-SshSelection([string]$file, [string]$snapshot, $changes, [string]$s
 }
 if (Want 'ssh') {
     Step 'SSH: review key sign-in and global settings. Keep a local console session open.'
-    $sshCfg = "$env:ProgramData\ssh\sshd_config"; $list = @(); $snapshots = @{}
+    $sshCfg = "$env:ProgramData\ssh\sshd_config"; $list = @(); $snapshots = @{}; $cfgFree = $false
     foreach ($kf in @(Get-Item "$env:ProgramData\ssh\administrators_authorized_keys", 'C:\Users\*\.ssh\authorized_keys', $sshCfg -Force -ErrorAction SilentlyContinue)) {
         $file = $kf.FullName
         $keptParent = @($Keep | Where-Object { $_ -match '\\' -and $file.StartsWith(($_.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase) })
         if ($keptParent.Count -or ($kf.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-KeepWord @($file, $kf.Name) -Exact)) { Say "    Skipping protected file or link $file" 'Yellow'; continue }
         $ownerLabel = if ($file -match '(?i)^C:\\Users\\([^\\]+)\\') { "the user $($Matches[1])" } else { 'ANY administrator' }
+        if ($file -eq $sshCfg) { $cfgFree = $true }
         try { $snapshots[$file] = Read-SshFile $file }
         catch { Say "    Cannot read $file as UTF-8. Review manually." 'Yellow'; continue }
         try { $list += @(Get-SshChanges $snapshots[$file] $file ($file -eq $sshCfg) $ownerLabel) } catch { Add-Failure "could not check $file" $_ }
     }
+    if ($cfgFree) {
+        try {
+            $bf = if ($snapshots.ContainsKey($sshCfg)) { Get-LeakyBanner $snapshots[$sshCfg] }
+            if ($bf) {
+                $word = Get-KeepWord @($bf, (Split-Path $bf -Leaf)) -Exact; if (-not $word) { $word = @($Keep | Where-Object { $_ -match '\\' -and (Test-InFolder $bf $_) })[0] }
+                if ($word) { Say "    keep: $bf  (-Keep $word) [!] this welcome text shows sign-in data" 'Yellow' }
+                else { $list += New-Entry "the welcome text $bf shows sign-in data   (will be a neutral text)" $true @{ Fix = 'banner'; File = $bf } }
+            }
+        } catch { Add-Failure 'could not check the SSH welcome text' $_ }
+        # Who may write to sshd_config controls who can sign in
+        try {
+            $wide = @(Get-WideWriters $sshCfg | Select-Object -Unique)
+            if ($wide.Count) { $list += New-Entry "$($wide -join ', ') may change $sshCfg   (will be: only administrators)" $true @{ Fix = 'acl'; File = $sshCfg } }
+        } catch { Add-Failure "could not check who may change $sshCfg" $_ }
+    }
     $picked = @(Pick $list 'Fix')
+    foreach ($it in @($picked | Where-Object { $_.Data.Fix })) {
+        try {
+            $sf = $it.Data.File
+            if ($it.Data.Fix -eq 'banner') {
+                $keepB = Join-Path $backup 'ssh-banner-before.txt'; Copy-Item -LiteralPath $sf -Destination $keepB -Force -ErrorAction Stop
+                Do-It "SSH welcome text: neutral text in $sf" { [IO.File]::WriteAllLines($sf, [string[]]('This computer is for authorized use only.', 'Activity may be monitored and recorded.')) } `
+                      { "$(Get-Content -LiteralPath $sf -Raw)" -like 'This computer is for authorized use only*' } "Copy-Item -LiteralPath $(Q $keepB) -Destination $(Q $sf) -Force"
+            } else {
+                $was = (Get-Item -LiteralPath $sf -Force -ErrorAction Stop).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $safe = 'D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)'
+                Do-It 'sshd_config: only administrators can change it' { $a = New-Object Security.AccessControl.FileSecurity; $a.SetSecurityDescriptorSddlForm($safe, 'Access'); (Get-Item -LiteralPath $sf -Force -ErrorAction Stop).SetAccessControl($a) } `
+                      { @(Get-WideWriters $sf).Count -eq 0 } "`$a = New-Object Security.AccessControl.FileSecurity; `$a.SetSecurityDescriptorSddlForm($(Q $was), 'Access'); (Get-Item -LiteralPath $(Q $sf) -Force).SetAccessControl(`$a)"
+            }
+        } catch { Add-Failure "$($it.Text)" $_ }
+    }
+    $picked = @($picked | Where-Object { -not $_.Data.Fix })
     $index = 0
     foreach ($file in @($picked | ForEach-Object { $_.Data.File } | Select-Object -Unique)) {
         $index++
@@ -1388,12 +1571,64 @@ if (Want 'ftp') {
     }
 }
 
+if (Want 'ftp') {
+    $fzDir = @("$env:ProgramData\filezilla-server", "$env:windir\System32\config\systemprofile\AppData\Local\filezilla-server") | Where-Object { (Test-Path -LiteralPath "$_\users.xml") -or (Test-Path -LiteralPath "$_\settings.xml") } | Select-Object -First 1
+    if ($fzDir) {
+        Step 'FTP: FileZilla Server'
+        # -Keep ftp or filezilla keeps the server, not an unsafe setting
+        $list = @(); $mountRx = '[ \t]*<mount_point\b(?=[^>]*\b(?:new_)?native_path="[A-Za-z]:(\\|/)?")[^>]*/>\r?\n?'      # a folder that is a whole drive
+        foreach ($n in 'users.xml', 'groups.xml') {
+            $x = "$fzDir\$n"
+            try {
+                if (-not (Test-Path -LiteralPath $x)) { continue }
+                foreach ($m in @([regex]::Matches([IO.File]::ReadAllText($x), $mountRx) | ForEach-Object { $_.Value } | Select-Object -Unique)) {
+                    $drive = [regex]::Match($m, 'native_path="([A-Za-z]:[^"]*)"').Groups[1].Value
+                    $word = @($Keep | Where-Object { $_.TrimEnd('\', '/') -ieq $drive.TrimEnd('\', '/') })[0]
+                    if ($word) { $script:keepUsed[$word] = $true; Say "    keep: $drive stays shared  (-Keep $word)" 'Yellow'; continue }
+                    $list += New-Entry "a whole drive is shared: $drive as $([regex]::Match($m, 'tvfs_path="([^"]*)"').Groups[1].Value)   (will not be shared any more)" $true @{ File = $x; Old = $m; New = ''; What = "the whole drive $drive is no longer shared" }
+                }
+            } catch { Add-Failure "could not check $x" $_ }
+        }
+        $x = "$fzDir\settings.xml"
+        try {
+            if (Test-Path -LiteralPath $x) {
+                $t = [IO.File]::ReadAllText($x)
+                foreach ($m in @([regex]::Matches($t, '(?s)<listener>.*?</listener>') | ForEach-Object { $_.Value } | Select-Object -Unique)) {
+                    if ($m -match '<tls_mode>0</tls_mode>') { $list += New-Entry "port $([regex]::Match($m, '<port>(\d+)').Groups[1].Value) also accepts sign-ins without encryption   (will need encryption; old FTP clients stop working)" $false @{ File = $x; Old = $m; New = $m.Replace('<tls_mode>0</tls_mode>', '<tls_mode>2</tls_mode>'); What = 'encryption required' } }
+                }
+                if ($t -match '<enabled_types>(\d+)</enabled_types>') { Say "    log level: $(switch ([int64]$Matches[1]) { 0 { 'off' } 15 { 'normal' } 31 { 'warning' } 63 { 'info' } 127 { 'debug' } 255 { 'verbose' } default { $_ } })   (Administer FileZilla Server > Server > Configure > Logging, if the README wants another one)" 'DarkGray' }
+            }
+        } catch { Add-Failure "could not check $x" $_ }
+        # Changes one file while the server is stopped, so the server cannot write its old settings over it
+        $setFz = {
+            param([string]$file, [scriptblock]$change, [bool]$run)
+            if ($run -and "$((Get-Service filezilla-server -ErrorAction Stop).Status)" -ne 'Stopped') { Stop-Service filezilla-server -Force -ErrorAction Stop }
+            & $change
+            if ($run) { Start-Service filezilla-server -ErrorAction Stop; Start-Sleep -Seconds 3; if ("$((Get-Service filezilla-server -ErrorAction Stop).Status)" -ne 'Running') { throw 'FileZilla Server does not run any more' } }
+        }
+        $fzNo = 0
+        foreach ($it in @(Pick $list 'Fix')) {
+            try {
+                $ff = $it.Data.File; $old = $it.Data.Old; $nw = $it.Data.New; $fzNo++
+                $keepF = Join-Path $backup "filezilla-$fzNo-$(Split-Path $ff -Leaf)"; Copy-Item -LiteralPath $ff -Destination $keepF -Force -ErrorAction Stop
+                $t = [IO.File]::ReadAllText($ff); if (-not $t.Contains($old)) { throw 'the file changed during the review' }
+                $t2 = $t.Replace($old, $nw); [void][xml]$t2
+                $on = "$((Get-Service filezilla-server -ErrorAction SilentlyContinue).Status)" -eq 'Running'
+                $undo = "Copy-Item -LiteralPath $(Q $keepF) -Destination $(Q $ff) -Force"; if ($on) { $undo = "Stop-Service filezilla-server -Force -ErrorAction SilentlyContinue; $undo; Start-Service filezilla-server" }
+                Do-It "FileZilla Server: $($it.Data.What)" { & $setFz $ff { [IO.File]::WriteAllText($ff, $t2, (New-Object Text.UTF8Encoding $false)) } $on } { -not [IO.File]::ReadAllText($ff).Contains($old) } $undo `
+                      { if ([IO.File]::ReadAllText($ff) -cne $t) { & $setFz $ff { Copy-Item -LiteralPath $keepF -Destination $ff -Force -ErrorAction Stop } $on } elseif ($on) { Start-Service filezilla-server -ErrorAction Stop } }
+            } catch { Add-Failure "FileZilla Server: $($it.Data.What)" $_ }
+        }
+    }
+}
+
 # ---------------------------------------------------------------- done
 Step 'Finish'
 if ($Apply) {
     Say "  $script:done change(s) made, $script:failed failed." 'Cyan'
     Say "  Log, backups and UNDO.txt: $backup" 'Cyan'
     if ($script:moved) { Say "  $script:moved file(s) were moved to $backup\files, not deleted. When the score looks right, delete that folder." 'Yellow' }
+    if ($script:folderNo) { Say "  Whole program folders were moved to $backup\folders." 'Yellow' }
     if ($script:restart) { Say '  Restart this computer: a disabled service is still running until then.' 'Yellow' }
     if ($script:ranThings) { Say '  You removed a task or service that ran by itself. It may have switched settings back (firewall, Defender), so run Harden.ps1 once more.' 'Yellow' }
     Say '  Check the score report now. If points went DOWN, open UNDO.txt and undo the last changes.' 'Cyan'
@@ -1402,6 +1637,6 @@ if ($Apply) {
 }
 $unused = @($Keep | Where-Object { -not $script:keepUsed[$_] -and -not ($_ -match '\\' -and (Test-Path -LiteralPath $_)) })   # a real folder with nothing to protect in it is not a typo
 if ($unused.Count -and $Only.Count -eq 0) { Say "  These -Keep words matched nothing here. Check the spelling: $($unused -join ', ')" 'Yellow' }
-Say '  Still by hand: WMI subscriptions and the rest of the Audit.ps1 report. For Firefox, Thunderbird and Windows updates run Update.ps1.' 'Cyan'
+Say '  Still by hand: the rest of the Audit.ps1 report. For Firefox, Thunderbird and Windows updates run Update.ps1.' 'Cyan'
 if ($script:failed) { exit 1 }
 exit 0

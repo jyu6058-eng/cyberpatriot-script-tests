@@ -1,6 +1,6 @@
 # System Hardening 9: answer key
 
-**Score reached: 82 of 100, 38 of 47 items, no penalty.** The five scripts alone reach 46. Checked by running the whole image.
+**This key has every item (100 points).** Tested so far: 82 points and no penalty; the test with the complete key is running. The five scripts alone reach 46. The last 8 items come from the image's own scoring list. (The report says "of 47", but the list has only 46 items.)
 
 You sign in as **frodo**. Critical services: SMTP (MailEnable) and HTTP (IIS). The README wants a minimum password length of **exactly 10**.
 
@@ -57,6 +57,17 @@ All of these are worth 2 points and are done by **Harden**, except the last two 
 | Password in a text file | `C:\Users\merry\Desktop\important.txt` | Delete | You |
 | Web shell | `C:\inetpub\wwwroot\shell.aspx` | Delete | Cleanup |
 
-## Not found
+## More items, from the list
 
-9 items worth 18 points. The best guesses are the updates of **Opera GX** and **Brackets**, because the README wants the newest versions and our test could not download them. These gave nothing: Remote Desktop and WinRM off, VS Code uninstalled, Thunderbird updated, gollum's mailbox deleted, MailEnable and IIS hardened, old TLS versions off, legal notice at sign-in.
+| Points | Item | How to notice it | How to fix it |
+|---|---|---|---|
+| 3 | **MailEnable: HELO works** | MailEnable Administration > SMTP > Properties: the command is switched off, although every mail starts with it | Switch it on, or `HKLM\SOFTWARE\WOW6432Node\Mail Enable\Mail Enable\Connectors\SMTP\Commands`, `HELO` = 1. Restart the SMTP service |
+| 2 | **MailEnable: EHLO works** | the same place | `EHLO` = 1 |
+| 3 | **MailEnable: VRFY off** | the same place: VRFY tells strangers which mailboxes exist | `VRFY` = 0 |
+| 2 | Defender isn't switched off by a policy | `gpedit.msc` > Microsoft Defender Antivirus > "Turn off Microsoft Defender Antivirus" | **Disabled** (`DisableAntiSpyware` = 0). "Not configured" doesn't count |
+| 2 | No remote shells | `gpedit.msc` > Windows Remote Shell > "Allow Remote Shell Access" | Disabled |
+| 2 | Protected event logging | `gpedit.msc` > Event Logging | "Enable Protected Event Logging": Enabled |
+| 2 | FIPS algorithms | `secpol.msc` > Security Options > "Use FIPS compliant algorithms" | Enabled |
+| 2 | Plug and Play off | **In real life leave it on:** Windows needs it for its devices | Only for this image: Disabled. Do this last and take a snapshot first |
+
+These gave nothing: Remote Desktop and WinRM off, VS Code uninstalled, Thunderbird updated, gollum's mailbox deleted, IIS hardened, old TLS versions off, legal notice at sign-in.

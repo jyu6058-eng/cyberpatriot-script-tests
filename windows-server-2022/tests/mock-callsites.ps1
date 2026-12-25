@@ -642,7 +642,7 @@ $cleanStandIns = {
     function Pick { param($items, $verb) foreach ($i in @($items | Where-Object { $_ })) { $script:offered.Add([pscustomobject]@{ Verb=$verb; Text=$i.Text; Bad=$i.Bad }) } }
     function Do-It { throw 'mock: nothing was picked' }
     function Show-Script { }
-    function Test-Signed { param($path, $who) "$path" -like 'C:\Windows\System32\*' }
+    function Test-Signed { param($path, $who) "$path" -like 'C:\Windows\System32\*' -and "$path" -notin @($script:world.foreign) + $script:world.missing }
     function Get-RegData { param($key, $name) if ($script:world.reg["$key"]) { $script:world.reg["$key"][$name] } }
     function Get-Item { param($LiteralPath, $Path, [switch]$Force, $ErrorAction) if ($LiteralPath -and $script:world.reg["$LiteralPath"]) { [pscustomobject]@{ V=$script:world.reg["$LiteralPath"] } | Add-Member ScriptMethod GetValueNames { @($this.V.Keys) } -PassThru | Add-Member ScriptMethod GetValue { $this.V[$args[0]] } -PassThru } }
     function Get-ChildItem { }
@@ -657,12 +657,13 @@ $cleanStandIns = {
     function Get-Command { param($Name) @{ Parameters = @{ SecurityDescriptor = 1 } } }
     function Remove-PickedFiles { }
     function Get-UserHiveSids { }
+    function Test-Path { param($LiteralPath, $PathType) $script:world.missing -notcontains "$LiteralPath" }
 }
 $cleanNames = @([regex]::Matches("$cleanStandIns", '(?m)^    function ([\w.-]+)') | ForEach-Object { $_.Groups[1].Value })
 # $pick (a pattern) carries out the matching items, with the stand-ins of $actStandIns for the last command.
 function Invoke-Cleanup([string[]]$Keep, [string]$area, [string]$pick = '') {
     $script:journal = New-Object System.Collections.Generic.List[string]; $undoFile = 'mock'; $script:restart = $false; $script:ranThings = $false; $certName = 'mock'; $ScanMinutes = 1
-    $script:offered = New-Object System.Collections.Generic.List[object]; $script:keepUsed = @{}; $script:done = 0; $script:failed = 0
+    $script:offered = New-Object System.Collections.Generic.List[object]; $script:keepUsed = @{}; $script:known = @{}; $script:done = 0; $script:failed = 0
     $tree = Get-Script Cleanup
     . ([scriptblock]::Create((Get-LabFunctions $tree $cleanNames)))
     # The constants the section uses, and the section without the part that carries out picked items
@@ -671,7 +672,7 @@ function Invoke-Cleanup([string[]]$Keep, [string]$area, [string]$pick = '') {
         if ($s.Count) { . ([scriptblock]::Create($s[0].Extent.Text)) } elseif ($v -ne 'neverRx') { throw "constant $v not found in Cleanup.ps1" }
     }
     $section = @($tree.EndBlock.Statements | Where-Object { $_.Extent.Text -match "^if \(Want '$area'\)" })
-    if ($section.Count -ne 1) { throw "section $area not found" }
+    if (-not $section.Count) { throw "section $area not found" }     # the first one: the WMI and FileZilla areas are in mock-found.ps1
     $text = $section[0].Extent.Text; if (-not $pick) { $text = $text -replace '(?s)\n    foreach \(\$it in @\(Pick (\$list ''[^'']+'')\)\) \{.*?\n    \}', "`n    `$null = @(Pick `$1)" }
     . $cleanStandIns
     $script:labStandIns = $cleanNames
@@ -958,6 +959,30 @@ Run-Lab 'Harden: Remote Registry goes off on a domain controller, and DFS Namesp
     }
     Assert-Lab ((Get-Script Audit).Extent.Text -match "mustRun \+= [^\r\n]*'Dfs'") 'Audit does not watch DFS Namespace'
 }
+Run-Lab 'Harden: a dependency list with only Remote Registry in it is emptied, and Remote Registry stays when DFS Namespace is off' {
+    $dk = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'
+    New-World; $w = $script:world; $w.svc.RemoteRegistry = 'Running'; $w.svc.Dfs = 'Running'; $w.deps.RemoteRegistry = @('Dfs'); $w.reg[$dk] = @{ DependOnService = @('RemoteRegistry') }
+    Invoke-Harden @{} @(,$svcPart); Assert-Lab ($script:events -contains 'sc config Dfs depend= /' -and $w.start.RemoteRegistry -eq 'Disabled' -and $w.svc.Dfs -eq 'Running') "on a normal server: $($script:events -join '; ')"
+    New-World; $w = $script:world; $w.svc.RemoteRegistry = 'Running'; $w.svc.Dfs = 'Running'; $w.deps.RemoteRegistry = @('Dfs'); $w.reg[$dk] = @{ DependOnService = @('RemoteRegistry') }
+    Invoke-Harden @{ DryRun = $true } @(,$svcPart); Assert-Lab (-not @($script:events -match '^(sc|stop|start|set-service) ').Count -and ($script:out -join ' ') -match 'would DFS Namespace.*would Remote Registry') "dry run: $($script:events -join '; ') $($script:out -join ' / ')"
+}
+Run-Lab 'Harden: planted Explorer, DSRM, Shadow and Firefox update values get the safe value, missing ones are not invented' {
+    $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; $tsp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'; $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'; $ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
+    $tree = Get-Script Harden
+    $pick = @('PreXPSP2ShellProtocolBehavior|NoDataExecutionPrevention|NoHeapTerminationOnCorruption', "^foreach \(\`$sk in ", "^\`$fv = |^if \(\`$fv ")
+    $text = @($tree.EndBlock.Statements | Where-Object { $x = $_.Extent.Text; @($pick | Where-Object { $x -match $_ }).Count } | ForEach-Object { $_.Extent.Text })
+    $text += $tree.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text -match "^if \(\`$null -ne \(Get-Item[^\r\n]*DsrmAdminLogonBehavior" }, $true).Extent.Text
+    Assert-Lab ($text.Count -eq 7) "found $($text.Count) statements"
+    foreach ($planted in $true, $false) {
+        New-World; . $hardenStandIns; function Step-Error { param($e) throw $e }; $L = $lsa; $script:labStandIns = $hardenNames + 'Step-Error'
+        if ($planted) { $script:world.reg = @{ $lsa = @{ DsrmAdminLogonBehavior = 2 }; $tsp = @{ Shadow = 4 }; "$ts\WinStations\RDP-Tcp" = @{ Shadow = 2 }; $ff = @{ DisableAppUpdate = 1 } } } else { $script:world.reg = @{ $lsa = @{}; $tsp = @{ Shadow = 1 }; "$ts\WinStations\RDP-Tcp" = @{}; $ff = @{} } }
+        Test-Closed ($text -join "`n"); foreach ($s in $text) { . ([scriptblock]::Create($s)) }
+        $ev = $script:events -join '; '
+        foreach ($n in 'PreXPSP2ShellProtocolBehavior','NoDataExecutionPrevention','NoHeapTerminationOnCorruption') { Assert-Lab ($ev -match "\|$n=0") "$n is missing: $ev" }
+        $rest = @('Lsa|DsrmAdminLogonBehavior=0', 'Terminal Services|Shadow=0', 'RDP-Tcp|Shadow=1', 'Firefox|DisableAppUpdate=0' | Where-Object { $ev -like "*\$_*" })
+        Assert-Lab ($rest.Count -eq $(if ($planted) { 4 } else { 0 })) "planted ${planted}: $ev"
+    }
+}
 Run-Lab 'an unexpected error costs only its step, is counted, and gives exit code 1' {
     foreach ($n in 'Harden','Cleanup','Update') {
         $tree = Get-Script $n; $trap = $tree.EndBlock.Traps[0].Extent.Text
@@ -1133,8 +1158,8 @@ $auditStandIns = {
     function Get-NetFirewallAddressFilter { [pscustomobject]@{ RemoteAddress='Any' } }
     function Get-NetUDPEndpoint { 1..30 | ForEach-Object { [pscustomobject]@{ LocalAddress='0.0.0.0'; LocalPort=(5000 + $_); OwningProcess=1 } } }
     function Get-Process { [pscustomobject]@{ ProcessName='p'; Path='C:\p.exe' } }
-    function Test-Path { $true }
-    function Get-AuthenticodeSignature { [pscustomobject]@{ Status='Valid' } }
+    function Test-Path { param($Path, $LiteralPath, $PathType) $script:world.missing -notcontains "$LiteralPath" }
+    function Get-AuthenticodeSignature { param($LiteralPath, $ErrorAction) [pscustomobject]@{ Status=$(if ($script:world.foreign -contains "$LiteralPath") { 'NotSigned' } else { 'Valid' }); SignerCertificate=[pscustomobject]@{ Subject='CN=Microsoft Windows, O=Microsoft Corporation' } } }
     function Get-Service { }
 }
 $auditNames = @([regex]::Matches("$auditStandIns", '(?m)^    function ([\w.-]+)') | ForEach-Object { $_.Groups[1].Value })
@@ -1161,7 +1186,20 @@ Run-Lab 'Audit: a shortened list says how much is left out' {
     New-World
     $r = Invoke-Audit '^Get-NetUDPEndpoint'
     Assert-Lab (@($r -split "`n" | Where-Object { $_ -match '50\d\d' }).Count -eq 25 -and $r -match '5 more like this') "no count: $r"
-    foreach ($l in (Get-Script Audit).Extent.Text -split "`r?`n") { if ($l -match 'Select-Object -First (\d\d+)\b' -and $l -notmatch 'First 8000|-First 12\)') { throw "silent limit: $($l.Trim())" } }
+    foreach ($l in (Get-Script Audit).Extent.Text -split "`r?`n") { if ($l -match 'Select-Object -First (\d\d+)\b' -and $l -notmatch 'First 8000|-First 12\)|-First 200 \| ForEach-Object \{ \$_\.Value') { throw "silent limit: $($l.Trim())" } }
+}
+Run-Lab 'Cleanup and Audit: what a task inside \Microsoft\ may start' {
+    $s = 'C:\Windows\System32'; $task = { param($n, $exe, $arg) [pscustomobject]@{ TaskName=$n; TaskPath='\Microsoft\Windows\A\'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$exe; Arguments=$arg }); Principal=@{ LogonType='S4U' } } }
+    New-World; $script:world.foreign = @("$s\SystemProps.exe", 'C:\Windows\schemas\w.vbs', "$s\own.vbs", 'C:\Program Files\Own\sync.exe'); $script:world.missing = @("$s\notthere.exe")
+    $script:world.tasks = @((& $task 'stock' "$s\good.exe"), (& $task 'stock script' "$s\gatherNetworkInfo.vbs"), (& $task 'stock cmd' "$s\cmd.exe" '/d /c %systemroot%\system32\silcollector.cmd publish'), (& $task 'absent' "$s\notthere.exe"),
+        (& $task 'netcat' "`"$s\SystemProps.exe`"" '-e x'), (& $task 'vbs' 'C:\Windows\schemas\w.vbs'), (& $task 'vbs2' "$s\own.vbs"), (& $task 'program' 'C:\Program Files\Own\sync.exe'))
+    Invoke-Cleanup @() 'tasks'
+    $t = @($script:offered | Where-Object { $_.Bad } | ForEach-Object { ($_.Text -split '\\A\\|  ')[1] } | Sort-Object) -join ','
+    Assert-Lab ($t -eq 'netcat,program,vbs,vbs2' -and $script:offered.Count -eq 4) "Cleanup offers: $t"
+    Invoke-Cleanup @('netcat') 'tasks'; Assert-Lab ($script:offered.Count -eq 3 -and ($script:out -join ' ') -match 'keep: \S*netcat.*\[!\]') 'the exact name does not keep it, or it does not say so'
+    $r = Invoke-Audit '^foreach \(\$t in \$allTasks \| Where-Object \{ \$_\.TaskPath -like' @{ allTasks = $script:world.tasks; msSigned = @{} }
+    foreach ($n in 'netcat','vbs','vbs2','program') { Assert-Lab ($r -match "(?m)^\[!\].*\\$n  ") "Audit misses ${n}: $r" }
+    Assert-Lab ($r -notmatch 'stock|absent') "Audit reports a task of Windows: $r"
 }
 Run-Lab 'Audit: commands of tasks and Run keys are shown, the password in them is not' {
     New-World

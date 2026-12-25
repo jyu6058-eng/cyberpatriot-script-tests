@@ -1454,7 +1454,8 @@ if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RefusePasswordChange' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'FullSecureChannelProtection' 1   # Zerologon enforcement
     Set-Reg $L 'SubmitControl' 0                    # Server Operators may not schedule tasks
-    Remove-RegValue $L 'DsrmAdminLogonBehavior'     # the DSRM administrator logs on only in Directory Services Restore Mode
+    # Planted (Town of Salem): 1 or 2 lets the DSRM administrator sign in on a running domain controller. Not there = safe.
+    if ($null -ne (Get-Item -LiteralPath $L).GetValue('DsrmAdminLogonBehavior', $null)) { Set-Reg $L 'DsrmAdminLogonBehavior' 0 }
     Remove-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'VulnerableChannelAllowList'   # re-opens Zerologon for whoever it lists (King Arthur's Castle: Everyone)
 }
 # Event log sizes (CIS): a small Security log rolls over and loses the evidence
@@ -1672,6 +1673,10 @@ Step 'AutoPlay, SmartScreen, attachments, Remote Assistance, IE ESC, WinRM, hard
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoAutoplayfornonVolume' 1
+# File Explorer keeps its protections: shell protocol protected mode (scored on System Hardening 9), DEP, and it stops when its memory is damaged. All three are "off switches", so 0 is the safe value.
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'PreXPSP2ShellProtocolBehavior' 0
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoDataExecutionPrevention' 0
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoHeapTerminationOnCorruption' 0
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 1
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' 'SaveZoneInformation' 2   # 2 = keep zone info ("Do not preserve zone information" = Disabled)
 Set-Reg 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' 'SaveZoneInformation' 2
@@ -1726,6 +1731,10 @@ Set-Reg $tsp 'fEncryptRPCTraffic' 1
 Set-Reg $tsp 'MinEncryptionLevel' 3      # High (policy copy, so a planted policy cannot lower it)
 Set-Reg $tsp 'UserAuthentication' 1      # NLA (policy copy)
 Set-Reg $tsp 'SecurityLayer' 2
+# Planted (Town of Salem): "Shadow" 2 or 4 lets an administrator control or watch somebody's session without asking
+foreach ($sk in $tsp, "$ts\WinStations\RDP-Tcp") {
+    try { $sv = Get-Item -LiteralPath $sk -ErrorAction SilentlyContinue; if ($sv -and $sv.GetValue('Shadow', $null) -in 2, 4) { Set-Reg $sk 'Shadow' $(if ($sk -eq $tsp) { 0 } else { 1 }) } } catch { Step-Error $_ }
+}
 if ($rdpOn) { Say '  Also decide who may use RDP: Remote Desktop Users group / "Allow log on through Remote Desktop Services".' 'Yellow' }
 
 # ------------------------------------------------------------------ 10. updates
@@ -1863,7 +1872,8 @@ if (-not $KeepServices) {
         $dfsWas = @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService') | Where-Object { $_ })
         if ($dfsWas -contains 'RemoteRegistry') {
             Run "DFS Namespace (Dfs) no longer waits for Remote Registry  (undo: sc.exe config Dfs depend= $($dfsWas -join '/'))" {
-                sc.exe config Dfs depend= (@($dfsWas | Where-Object { $_ -ne 'RemoteRegistry' }) -join '/') | Out-Null
+                $rest = @($dfsWas | Where-Object { $_ -ne 'RemoteRegistry' }) -join '/'
+                sc.exe config Dfs depend= $(if ($rest) { $rest } else { '/' }) | Out-Null      # / = nothing
                 if ($LASTEXITCODE -or @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService')) -contains 'RemoteRegistry') { $offList.Remove('RemoteRegistry'); throw "sc.exe exit $LASTEXITCODE - Remote Registry stays on, because DFS Namespace needs it" }
             }
         }
@@ -1964,6 +1974,18 @@ foreach ($pj in @(Get-Item 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\
         }
     } catch { Step-Error $_ }
 }
+# Planted (Town of Salem): a policy file that switches off Firefox's updates
+foreach ($pf in 'C:\Program Files\Mozilla Firefox\distribution\policies.json', 'C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') {
+    try {
+        if (-not (Test-Path -LiteralPath $pf)) { continue }
+        $pt = [IO.File]::ReadAllText($pf); $pn = [regex]::Replace($pt, '("(?:DisableAppUpdate|DisableSystemAddonUpdate|DisableSafeMode)"\s*:\s*)true', '${1}false', 'IgnoreCase')
+        if ($pn -eq $pt) { continue }
+        $pc = Join-Path $backup "firefox-policies-$(if ($pf -match 'x86') { 'x86' } else { 'x64' }).json"
+        Run "Firefox updates itself again (they were off in $pf; the old file: $pc)" { Copy-Item -LiteralPath $pf $pc -Force -ErrorAction Stop; [IO.File]::WriteAllText($pf, $pn) }
+    } catch { Step-Error $_ }
+}
+$fv = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox' -ErrorAction SilentlyContinue
+if ($fv -and $fv.GetValue('DisableAppUpdate', $null) -eq 1) { Set-Reg 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox' 'DisableAppUpdate' 0 }
 Say '  Firefox: check the other settings inside the browser (Settings > Privacy & Security).' 'DarkGray'
 
 # ------------------------------------------------------------------ 13. accounts

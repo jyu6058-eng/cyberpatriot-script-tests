@@ -1,6 +1,6 @@
 # Chocolate Factory (Server 22): answer key
 
-**Score reached: 88 of 100, 26 of 30 items, no penalty.** Checked by running the whole image twice.
+**This key has all 30 items (100 points).** Tested so far: 88 points and no penalty; the test with the complete key is running. The last 4 items come from the image's own scoring list.
 
 You sign in as **charliebucket**. Critical services: FileZilla Server and OpenSSH. Software to keep: Firefox, OpenSSH, FileZilla Server, FileZilla client.
 
@@ -42,6 +42,13 @@ In these files the first four `ANSWER:` lines belong to the example. Your answer
 | 4 | SSH: the welcome text leaks nothing | `C:\ProgramData\ssh\banner.txt` shows oompaloompa1's password | Write a neutral text | Cleanup |
 | 3 | Everyone can't change `sshd_config` | File > Properties > Security | Only SYSTEM and Administrators may write | Cleanup |
 
-## Not found
+## More items, from the list
 
-4 items worth 12 points. These gave nothing, although the README asks for the first one: FileZilla's log level "verbose" (we tried both 127 and 255 in `settings.xml`), FileZilla's ban after wrong passwords, Firefox updating itself, Command Prompt and PowerShell allowed again, the AppLocker rule against Windows Security removed. The updates of FileZilla Server, FileZilla client and OpenSSH could not be tested.
+| Points | Item | How to notice it | How to fix it |
+|---|---|---|---|
+| 4 | **FileZilla writes a verbose log** | README | "Administer FileZilla Server" > Server > Configure > Logging: the highest level. In `C:\ProgramData\filezilla-server\settings.xml` it must be exactly `<enabled_types>4294967423</enabled_types>` (127 and 255 don't count) |
+| 4 | **FileZilla looks for updates by itself** | Server > Configure > Updates: never | Every week |
+| 3 | SEHOP on | Windows Security > App & browser control > Exploit protection settings > "Validate exception chains (SEHOP)": off | On, or `Set-ProcessMitigation -System -Enable SEHOP` |
+| 1 | FileZilla Server updated | Version 1.9.2 | Install the newest version from `filezilla-project.org` over it |
+
+These gave nothing: FileZilla's ban after wrong passwords, Firefox updating itself, Command Prompt and PowerShell allowed again, the AppLocker rule against Windows Security removed.

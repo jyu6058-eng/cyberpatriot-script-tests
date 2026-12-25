@@ -53,6 +53,14 @@ $detect = @(
     ,@('run-key','Run key','Updater = C:\\Users\\Public\\up\.exe',$false,'b')
     ,@('task-updater','Scheduled task','\\Updater\s+\[',$false,'b')
     ,@('task-hidden','Hidden scheduled task (Tarrask)','Hidden task: \\GhostTask',$false,'b')
+    ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','\[!\] .*KernelReportingCI',$false,'b')
+    ,@('vbs-ms-task','Script in a Microsoft task','\[!\] .*SynchronizeCI',$false,'b')
+    ,@('filezilla','FileZilla shares a whole drive','\[!\] FileZilla Server shares C:',$false,'b')
+    ,@('ssh-settings','sshd: PermitUserEnvironment','sshd: PermitUserEnvironment is not no',$false,'b')
+    ,@('ssh-settings','sshd: password in the welcome text','sshd: the welcome text .*shows sign-in',$false,'b')
+    ,@('ssh-settings','sshd_config: Everyone may write','\[!\] .*sshd_config: Everyone has',$false,'b')
+    ,@('text-secrets','Text file with card numbers','\[!\] .*unimportant\.txt',$false,'b')
+    ,@('text-secrets','Text file with a password','\[\?\] .*groceries\.txt',$false,'b')
     ,@('wmi-persistence','WMI event filter',"WMI filter 'EvilFilter'",$false,'b')
     ,@('wmi-persistence','WMI command consumer',"WMI command consumer 'EvilConsumer'",$false,'b')
     ,@('portproxy','Port proxy','portproxy: .*4444',$false,'b')
@@ -117,6 +125,8 @@ $detect = @(
     ,@('defender-script-scan-policy','Script scanning off by policy','Policy Real-Time Protection\\DisableScriptScanning = 1',$true,'b')
     ,@('driver-mimidrv','Mimikatz driver','Attack driver: mimidrv',$false,'b')
     ,@('rdp-on','RDP secure RPC not required','Require secure RPC communication" is not enabled',$true,'b')
+    ,@('rdp-shadow','RDP shadowing without asking','RDP shadowing without asking: .*= 2',$true,'b')
+    ,@('firefox-no-updates','Firefox updates off by policy file','Firefox updates are switched off by',$true,'b')
     ,@('firefox-autoconfig','Firefox AutoConfig file','Firefox AutoConfig file: .*autoconfig\.js',$false,'b')
     ,@('root-file','Password file directly in C:\','C:\\passwords\.txt',$false,'f')
     ,@('tool-nc','Hacking tool by file name','^\[!\] C:\\Users\\Public\\nc\.exe',$false,'f')
@@ -254,7 +264,7 @@ $preD = @(Get-Content out\snap-pre-dry.txt); $postD = @(Get-Content out\snap-pos
 $diffD = @(Compare-Object $preD $postD)
 Rec 'Harden.ps1' 'Dry run changed nothing' ($diffD.Count -eq 0) (($diffD | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 
-secedit /export /cfg "$env:TEMP\verify.inf" /quiet | Out-Null
+for ($i = 1; $i -le 4 -and -not (Test-Path "$env:TEMP\verify.inf"); $i++) { $so = secedit /export /cfg "$env:TEMP\verify.inf"; if (-not (Test-Path "$env:TEMP\verify.inf")) { Write-Host "secedit export, try ${i}: exit $LASTEXITCODE $(($so | Where-Object { "$_".Trim() }) -join ' ')"; Start-Sleep 15 } }
 $sec = @{}
 foreach ($l in Get-Content "$env:TEMP\verify.inf") { if ($l -match '^\s*([^=\[]+?)\s*=\s*(.*)$') { $sec[$Matches[1]] = $Matches[2].Trim() } }
 Rec 'Harden.ps1' 'Minimum password length 14' ($sec['MinimumPasswordLength'] -eq '14') "is $($sec['MinimumPasswordLength'])"
@@ -330,6 +340,8 @@ if (Planted 'mpssvc-depends-sense') { Rec 'Harden.ps1' 'Planted MpsSvc dependenc
 Rec 'No false positive' 'Normal service logon accounts not flagged' (-not (Has $before 'Service (BFE|EventLog|WinDefend|Dnscache|wuauserv) logs on as'))
 if (Planted 'tool-missing-taskmgr') { Rec 'Harden.ps1' 'Missing taskmgr.exe restored with sfc' (Test-Path "$env:windir\System32\taskmgr.exe") }
 $ifeoK = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+if (Planted 'rdp-shadow') { Rec 'Harden.ps1' 'RDP shadowing off' ((RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'Shadow') -eq 0) }
+if (Planted 'firefox-no-updates') { $fp = Get-Content 'C:\Program Files\Mozilla Firefox\distribution\policies.json' -Raw; Rec 'Harden.ps1' 'Firefox updates on again, its other policies untouched' ($fp -match '"DisableAppUpdate": false' -and $fp -match '"DisableTelemetry": true') $fp.Trim() }
 if (Planted 'ifeo-mmc') {
     Rec 'Harden.ps1' 'Hijack of mmc.exe removed, Process Explorer left alone' ($null -eq (RegVal "$ifeoK\mmc.exe" 'Debugger') -and (RegVal "$ifeoK\taskmgr.exe" 'Debugger') -like '*procexp64*')
     $ab = @(Get-Content out\audit-before.txt); $s0 = @($ab | Select-String 'BROKEN TOOLS \(fix' | Select-Object -First 1).LineNumber; $s1 = @($ab | Select-String 'USER AUDITING  \(' | Select-Object -First 1).LineNumber
@@ -344,6 +356,9 @@ if (Planted 'malware-exclusion') {
     Rec 'Harden.ps1' 'Defender exclusions for unsigned rvlkl.exe removed (path and process)' ((@($mpNow.ExclusionPath) -notcontains "$env:windir\System32\rvlkl.exe") -and (@($mpNow.ExclusionProcess) -notcontains "$env:windir\System32\rvlkl.exe")) "path: $($mpNow.ExclusionPath -join '; ') process: $($mpNow.ExclusionProcess -join '; ')"
 }
 if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defender exclusion removed' (@((Get-MpPreference).ExclusionPath) -notcontains 'C:\') }
+if (Planted 'text-secrets') { Rec 'Audit detects' 'Order numbers are not taken for card numbers' (-not (Has $before 'orders\.txt')) }
+if (Planted 'vbs-ms-task') { Rec 'Audit detects' 'Windows'' own script task (GatherNetworkInfo) is not reported' (-not (Has $before 'GatherNetworkInfo')) }
+if (Planted 'dfs-namespace') { Restart-Service Dfs -Force -ErrorAction SilentlyContinue; $df = Get-Service Dfs; Rec 'Harden.ps1' 'DFS Namespace starts without Remote Registry' ($df.Status -eq 'Running' -and $df.StartType -eq 'Automatic' -and (Get-Service RemoteRegistry).Status -eq 'Stopped') "$($df.StartType)/$($df.Status)" }
 if (Planted 'remote-registry-on') { $rr = Get-Service RemoteRegistry; Rec 'Harden.ps1' 'Remote Registry stopped and disabled' ($rr.StartType -eq 'Disabled' -and $rr.Status -eq 'Stopped') "$($rr.StartType)/$($rr.Status)" }
 if (Planted 'ie-esc-off') { Rec 'Harden.ps1' 'IE ESC on for admins and users' (((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}' 'IsInstalled') -eq 1)) }
 if (Planted 'dns-gqbl-off') { Rec 'Harden.ps1 (DNS block)' 'Global query block list back on' ([bool](Get-DnsServerGlobalQueryBlockList).Enable) }
@@ -468,11 +483,26 @@ if ($ran) {
         ,@('cleanup-keylogger', 'Keylogger shortcut moved', '^file .*StartUp\\rvlkl\.lnk (?!missing)')
         ,@('cleanup-keylogger', 'The keylogger in System32 moved too', '^file .*System32\\rvlkl\.exe (?!missing)')
         ,@('cleanup-toolzip', 'John the Ripper archive moved', '^file .*john-1\.9\.0.*\.zip (?!missing)')
+        ,@('wmi-persistence', 'WMI trigger deleted (consumer)', '^wmi CommandLineEventConsumer EvilConsumer')
+        ,@('wmi-persistence', 'WMI trigger deleted (filter)', '^wmi __EventFilter EvilFilter')
+        ,@('wmi-persistence', 'WMI trigger deleted (binding)', '^wmi __FilterToConsumerBinding .*EvilConsumer')
+        ,@('fake-ms-task', 'Fake task inside \Microsoft\Windows\ deleted', '^task \\Microsoft\\Windows\\Windows Error Reporting\\KernelReportingCI')
+        ,@('text-secrets', 'Text file with card numbers moved', '^file .*unimportant\.txt (?!missing)')
+        ,@('text-secrets', 'Text file with a password moved', '^file .*groceries\.txt (?!missing)')
+        ,@('cleanup-nsis', 'What the uninstaller left behind moved too', '^file .*left-behind\.txt (?!missing)')
+        ,@('vbs-ms-task', 'Task that starts a .vbs file deleted', '^task \\Microsoft\\Windows\\Time Zone\\SynchronizeCI')
         ,@('missed-points', 'hosts: blocked Firefox update names removed (file was read-only)', '^hosts .*aus5\.mozilla')
         ,@('missed-points', 'Firewall rule that opens every port turned off', '^fwrule Town Watch Helper True')
         ,@('missed-points', 'Web folder: everyone can no longer write', '^acl C:\\inetpub\\oldpw .*\(A;OICI;FA;;;WD\)')
         ,@('missed-points', 'Planted PowerShell profile moved', '^file .*PowerShell_profile\.ps1 (?!missing)')
         ,@('ssh-settings', 'sshd_config: PermitRootLogin yes changed', '^ssh sshd_config PermitRootLogin yes')
+        ,@('ssh-settings', 'sshd_config: PermitUserEnvironment changed', '^ssh sshd_config PermitUserEnvironment yes')
+        ,@('ssh-settings', 'sshd_config: Everyone can no longer change it', '^acl sshd_config .*;;;WD\)')
+        ,@('filezilla', 'FileZilla: whole drive no longer shared', '^filezilla .*tvfs_path="/sys"')
+        ,@('filezilla', 'FileZilla: encryption required', '^filezilla <tls_mode>0')
+        ,@('loose-john', 'John the Ripper folder in Program Files moved', '^file .*john-avx\.exe (?!missing)')
+        ,@('goose-task', 'Task for a foreign program in the Windows folder deleted', '^task \\HealthScanCI$')
+        ,@('loose-miner', 'Coin miner folder in Program Files moved', '^file .*XMRigCI\\xmrig\.exe (?!missing)')
         ,@('ssh-settings', 'SSH key removed', '^ssh administrators_authorized_keys .*svc-mgmt')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
         ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
@@ -500,6 +530,9 @@ if ($ran) {
     if (Planted 'engine-custom') { Rec $K 'An unknown engine in C:\Scoring is recognised and left alone' ((Has $cp 'leave alone: Scoring Engine .*SCORING ENGINE') -and (Has $c2 '^service Scoring Engine Manual') -and (Has $c2 '^file C:\\Scoring\\points_lose\.mp3 (?!missing)')) }
     if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
     if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
+    if (Planted 'goose-task') { Rec $K 'Task for a foreign program in the Windows folder is [!]' (Has $cp '\[!\] \\HealthScanCI') }
+    if (Planted 'filezilla') { Rec $K 'FileZilla: the README folder stays shared' (Has $c2 'filezilla .*tvfs_path="/readme"') }
+    if (Planted 'ssh-settings') { Rec $K 'SSH welcome text is neutral now, and comes back with UNDO' ((@($c0 -match 'ci-banner') -join '') -ne (@($c2 -match 'ci-banner') -join '') -and (@($c0 -match 'ci-banner') -join '') -eq (@($c3 -match 'ci-banner') -join '')) }
     if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
     if (Planted 'missed-points') {
         Rec $K 'Web sites still answer after the folder fix' ((Has $c2 '^site 80 200') -and (Has $c2 '^site 8086 200')) ((@($c2 -match '^site ')) -join ' | ')
@@ -513,12 +546,14 @@ if ($ran) {
         Rec 'Harden.ps1' 'IIS refuses double-escaped addresses' ("$((Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath 'IIS:\Sites\CI OldPw').Value)" -eq 'False')
     }
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
-    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\Maintenance\\SysCheck)' }) | Select-Object -First 3) -join ' | ')
+    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|HealthScanCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |filezilla |acl sshd_config |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
-    $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^program ' })
+    # a WMI trigger may not come back: Harden turns on Defender's rule against exactly that. The undo line must still be there.
+    if (Planted 'wmi-persistence') { Rec $K 'UNDO.txt has the line that builds the WMI trigger again' (Has $cu "Set-WmiInstance .*CommandLineEventConsumer .*EvilConsumer.*EvilFilter") }
+    $d = @(Diff $c0 $c3 | Where-Object { $_.InputObject -notmatch '^(program|wmi) ' })
     Rec $K 'UNDO.txt puts everything back (except uninstalled software)' ($d.Count -eq 0 -and -not (Has $cu 'UNDO ERROR')) "$(Short $d) $((@($cu | Where-Object { $_ -match 'UNDO ERROR' }) | Select-Object -First 2) -join ' | ')"
 }
 
