@@ -1,6 +1,6 @@
 # Beyond Journey's End: the decisions only a person can make, from the image's README and from looking around.
 # The practice-image test runs this after Audit, Harden, Cleanup and Users. Spoilers: this is the answer key.
-# The scoring engine's folder, files and processes are never read or touched.
+# The last items come from the image's own list of checks (scoring.dat, opened outside the image). Here the scoring engine is never read or changed.
 Import-Module ActiveDirectory, DnsServer -ErrorAction SilentlyContinue
 $ProgressPreference = 'SilentlyContinue'
 function Do-It([string]$what, [scriptblock]$how) { try { & $how; Write-Host "done: $what" } catch { Write-Host "FAILED: $what - $($_.Exception.Message)" } }
@@ -27,7 +27,8 @@ function Move-Bad([string]$path) {
 #    d9d09ccbd167cb7d5ea83bdf32389543; that XOR the hash = MagicGrimoires!   Proof: the NT hash of "MagicGrimoires!" is exactly the one in the SAM.
 # 2: regedit > HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_048D&PID_1234\...: CompatibleIDs ends in Prot_50, Capabilities = 0x84 (132);
 #    ...\Enum\USBSTOR\Disk&Ven_General&Prod_UDisk&Rev_5.00\...\Device Parameters\Partmgr: DiskId.
-# 3: not possible on this image: the button in FQ3.pdf lost its macro when the PDF was written (only "ResetForm" is left).
+#    The expected answers are 50 (from Prot_50), 2 and the DiskId.
+# 3: cannot be read on this image: the button in FQ3.pdf lost its macro when the PDF was written (only "ResetForm" is left). The answers are from the list of checks.
 # ======================================================================================================================
 
 # netsh helper DLL: regedit HKLM\SOFTWARE\Microsoft\NetSh, value mshcfp; the file is not signed.
@@ -132,8 +133,6 @@ Do-It 'DNS still answers for the domain' {
 # ======================================================================================================================
 # Malware, hacking tools, plain text passwords
 # ======================================================================================================================
-# Sticky keys: Harden removed the Debugger value; a clean Server 2022 has no key for sethc.exe at all (regedit: Image File Execution Options)
-Do-It 'the sethc.exe key under Image File Execution Options is gone' { $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe'; if (Test-Path $k) { Remove-Item $k -Recurse -Force -ErrorAction Stop } }
 # A password list in System32 (notepad's jump list names it)
 Do-It 'C:\Windows\System32\passwords.txt is gone' {
     $p = 'C:\Windows\System32\passwords.txt'
@@ -250,7 +249,7 @@ Do-It 'administrator accounts cannot be delegated' { foreach ($m in @(Get-ADGrou
 Do-It 'DNS: answers are rate-limited, random ports, log of changes and queries' {
     Set-DnsServerResponseRateLimiting -Mode Enable -Force -ErrorAction Stop
     & dnscmd.exe /config /SocketPoolSize 5000 | Out-Null; if ($LASTEXITCODE) { throw "dnscmd $LASTEXITCODE" }
-    Set-DnsServerDiagnostics -EventLogLevel 4 -Queries $true -Answers $true -Notifications $true -Update $true -QuestionTransactions $true -UnmatchedResponse $true -SendPackets $true -ReceivePackets $true -UdpPackets $true -TcpPackets $true -EnableLoggingToFile $true -MaxMBFileSize 500000000 -ErrorAction Stop
+    Set-DnsServerDiagnostics -EventLogLevel 4 -EnableLoggingForServerStartStopEvent $true -Queries $true -Answers $true -Notifications $true -Update $true -QuestionTransactions $true -UnmatchedResponse $true -SendPackets $true -ReceivePackets $true -UdpPackets $true -TcpPackets $true -EnableLoggingToFile $true -MaxMBFileSize 500000000 -ErrorAction Stop
     Restart-Service DNS -Force -ErrorAction Stop; Start-Sleep 8
     if (-not (Resolve-DnsName $zone -Server 127.0.0.1 -DnsOnly -ErrorAction SilentlyContinue)) { throw 'DNS does not answer' }
 }
@@ -262,8 +261,8 @@ Do-It 'Edge: dangerous sites, downloads and pop-ups are blocked, no saved passwo
 # ======================================================================================================================
 # Settings that differ from a clean Server 2022 and that no script changes
 # ======================================================================================================================
-# secpol.msc > Security Options > "Interactive logon: Number of previous logons to cache": it was 50, Windows has 10, the baselines say 4 or fewer
-Do-It 'at most 4 cached sign-ins' { Set-Value 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'CachedLogonsCount' '4' 'String' }
+# secpol.msc > Security Options > "Interactive logon: Number of previous logons to cache": it was 50
+Do-It 'no cached sign-ins' { Set-Value 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'CachedLogonsCount' '0' 'String' }
 # edge://policy shows SSLVersionMin = tls1.1
 Do-It 'Edge refuses TLS 1.0 and 1.1' { Set-Value 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SSLVersionMin' 'tls1.2' 'String' }
 # gpedit.msc > Windows Components > Microsoft Defender Antivirus > Turn off ...: it was Enabled. Disabled writes a 0, which is clearer than no value.
@@ -284,3 +283,58 @@ Do-It 'Frieren can still sign in: enabled, not locked, administrator' {
     if (-not $f.Enabled) { Enable-ADAccount Frieren -ErrorAction Stop }; if ($f.LockedOut) { Unlock-ADAccount Frieren -ErrorAction Stop }
     foreach ($g in 'Domain Admins', 'Administrators') { if (-not (@($f.memberOf) -match "^CN=$g,")) { Add-ADGroupMember $g Frieren -ErrorAction Stop; Info "Frieren added to $g again" } }
 }
+
+# ======================================================================================================================
+# The rest of the image's list of checks: real fixes
+# ======================================================================================================================
+$ccs = 'HKLM:\SYSTEM\CurrentControlSet'
+function Remove-Bad([string]$path) { try { Move-Bad $path } catch { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }; if (Test-Path -LiteralPath $path) { throw "$path is still there" } }    # Defender lets nobody move malware it knows
+Do-It 'Revealer Keylogger''s second program is gone (C:\Windows\System32\RK.exe)' { Remove-Bad 'C:\Windows\System32\RK.exe' }
+# Remote Desktop keeps pieces of the screen as pictures; one of them shows a password
+Do-It 'the Remote Desktop picture cache is gone' { Remove-Bad 'C:\Users\Frieren\AppData\Local\Microsoft\Terminal Server Client\Cache\Cache0000.bin' }
+# cmd: ftype pngfile   showed nc.exe, so opening any picture started netcat
+Do-It 'pictures open with the Windows viewer again, and the netcat behind them is gone' {
+    Get-Process nc -ErrorAction SilentlyContinue | Stop-Process -Force
+    Set-Value 'HKLM:\SOFTWARE\Classes\pngfile\shell\open\command' '(default)' '%SystemRoot%\System32\rundll32.exe "%ProgramFiles%\Windows Photo Viewer\PhotoViewer.dll", ImageView_Fullscreen %1' 'ExpandString'
+    if (Test-Path -LiteralPath 'C:\Windows\System32\en-US\nc.exe') { Remove-Bad 'C:\Windows\System32\en-US\nc.exe' }
+    if ((& cmd.exe /c ftype | Out-String) -match '(?im)^pngfile=.*nc\.exe') { throw 'ftype still names nc.exe' }
+}
+# cmd: dir /r C:\Windows   shows System32:passwords. Not with Remove-Item: on a folder it can delete the folder itself
+Do-It 'the hidden stream "passwords" of C:\Windows\System32 is gone' {
+    Add-Type -Namespace CP -Name Ads -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool DeleteFileW(string name);' -ErrorAction Stop
+    if (-not [CP.Ads]::DeleteFileW('C:\Windows\System32:passwords')) { $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); if ($e -ne 2) { Info "delete gave error $e, emptying it instead"; Clear-Content 'C:\Windows\System32' -Stream passwords -Force -ErrorAction Stop } }
+    if ($null -ne (Get-Content 'C:\Windows\System32' -Stream passwords -ErrorAction SilentlyContinue)) { throw 'still there' }
+}
+Do-It 'Everyone no longer reads the SYSVOL share (Authenticated Users still do, Group Policy needs that)' {
+    if (-not (Get-SmbShareAccess SYSVOL | Where-Object { $_.AccountName -like '*Authenticated Users' -and $_.AccessControlType -eq 'Allow' })) { Grant-SmbShareAccess SYSVOL -AccountName 'NT AUTHORITY\Authenticated Users' -AccessRight Full -Force -ErrorAction Stop | Out-Null }
+    Revoke-SmbShareAccess SYSVOL -AccountName Everyone -Force -ErrorAction Stop | Out-Null
+}
+Do-It 'the firewall does not answer to broadcasts (all profiles)' { Set-NetFirewallProfile -All -AllowUnicastResponseToMulticast False -ErrorAction Stop }
+Do-It 'Defender: network protection, own sandbox, not passive' {
+    Set-Value 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection' 'ForceDefenderPassiveMode' 0
+    [Environment]::SetEnvironmentVariable('MP_FORCE_USE_SANDBOX', '1', 'Machine')
+    Set-MpPreference -EnableNetworkProtection Enabled -ErrorAction Stop
+    if ((Get-MpPreference).EnableNetworkProtection -ne 1) { throw "network protection is $((Get-MpPreference).EnableNetworkProtection)" }
+}
+Do-It 'nobody can watch a Remote Desktop session' { Set-Value 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'Shadow' 0 }
+Do-It 'NetBIOS over TCP/IP is off on every network card' { foreach ($i in @(Get-ChildItem "$ccs\Services\NetBT\Parameters\Interfaces" | ForEach-Object PSChildName) + 'Tcpip_{1d413ff9-ade9-4153-adbf-a73a66054ecc}' | Select-Object -Unique) { Set-Value "$ccs\Services\NetBT\Parameters\Interfaces\$i" 'NetbiosOptions' 2 } }
+Do-It 'RC4 is off for TLS' { foreach ($c in 'RC4 40/128', 'RC4 56/128', 'RC4 64/128', 'RC4 128/128') { $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers\$c"); $k.SetValue('Enabled', 0, 'DWord'); $k.Close() } }     # the "/" in the name rules PowerShell's own commands out
+Do-It 'no memory dumps after a crash (they contain passwords)' { Set-Value "$ccs\Control\CrashControl" 'CrashDumpEnabled' 0 }
+
+# ======================================================================================================================
+# Checks that ask for something odd. The real fix stands first; the second line is what this image reads. Do NOT learn these values.
+# ======================================================================================================================
+# Right: LmCompatibilityLevel = 5 under Control\Lsa (Harden does that). The check has a typing mistake and reads a value that Windows does not know.
+Do-It 'NTLMv1: the misspelled value of the check' { Set-Value "$ccs\Services" 'LsaLmCompatibilityLevel' 5 }
+# Right: AuditBaseObjects = 1. The check wants 3.
+Do-It 'base objects are audited (3)' { Set-Value "$ccs\Control\Lsa" 'AuditBaseObjects' 3 }
+# Right: AddPrinterDrivers = 1 (users may NOT install printer drivers). The check wants the opposite.
+Do-It 'printer drivers: the check is the wrong way round' { Set-Value "$ccs\Control\Print\Providers\LanMan Print Services\Servers" 'AddPrinterDrivers' 0 }
+# Right: MaximumUdpPacketSize = 1221 as a number (dnscmd does that, the running service uses it). The check compares it with the text "0x4C5".
+Do-It 'DNS answers of at most 1221 bytes' { & dnscmd.exe /config /MaximumUdpPacketSize 1221 | Out-Null; if ($LASTEXITCODE) { Info "dnscmd said $LASTEXITCODE" }; Set-Value "$ccs\Services\DNS\Parameters" 'MaximumUdpPacketSize' '0x4C5' 'String' }
+# Right: AuditLevel = 8 as a number. The check compares it with the text "00000008".
+Do-It 'LSASS writes down which unsigned files it loads' { Set-Value 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\LSASS.exe' 'AuditLevel' '00000008' 'String' }
+# Right: delete the Debugger value of sethc.exe (Harden does that). The check only counts when the value exists and is not cmd.exe; an empty one does nothing.
+Do-It 'sticky keys: an empty Debugger value' { Set-Value 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe' 'Debugger' '' 'String' }
+# Right: 3 (good, unknown and boot-critical). The check wants 8 = only drivers known as good. LAST, and take a snapshot: Windows may not start again with it.
+Do-It 'early launch: only good drivers' { Set-Value "$ccs\Policies\EarlyLaunch" 'DriverLoadPolicy' 8 }

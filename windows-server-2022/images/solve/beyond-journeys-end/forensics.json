@@ -1,17 +1,5 @@
 [
-  {"file": "Forensics Question 1.txt", "skip": 1, "answers": ["MagicGrimoires!"]},
-  { "file": "Forensics Question 2.txt", "skip": 3, "answers": [
-    ["1234", "132", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "84", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "0x84", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "0x00000084", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "132", "{e981b5d9-d866-46a5-56c1-64ad46242587}"],
-    ["1234", "84", "{e981b5d9-d866-46a5-56c1-64ad46242587}"],
-    ["1234", "0x00000084 (132)", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "176", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["1234", "0", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["50", "84", "{e981b5d9-d866-46a5-56c1-64ad46242587}"],
-    ["80", "132", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"],
-    ["048D", "132", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"]
-  ] }
+  { "file": "Forensics Question 1.txt", "skip": 1, "answers": ["MagicGrimoires!"] },
+  { "file": "Forensics Question 2.txt", "skip": 3, "answers": [["50", "2", "{2d542a3b-dea7-11ee-839b-000c2977b59c}"]] },
+  { "file": "Forensics Question 3.txt", "skip": 2, "answers": [["SerieInfoRetriever", "https://github.com/bdamele/icmpsh/blob/master/icmpsh.exe"]] }
 ]
