@@ -537,7 +537,7 @@ if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RefusePasswordChange' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'FullSecureChannelProtection' 1   # Zerologon enforcement
     Set-Reg $L 'SubmitControl' 0                    # Server Operators may not schedule tasks
-    Remove-RegValue $L 'DsrmAdminLogonBehavior'     # the DSRM administrator logs on only in Directory Services Restore Mode
+    if ($null -ne (Get-Item $L).GetValue('DsrmAdminLogonBehavior', $null)) { Set-Reg $L 'DsrmAdminLogonBehavior' 0 }     # planted (Town of Salem): the DSRM administrator logs on only in Directory Services Restore Mode
     Remove-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'VulnerableChannelAllowList'   # re-opens Zerologon for whoever it lists (King Arthur's Castle: Everyone)
 }
 # Event log sizes (CIS): a small Security log rolls over and loses the evidence
@@ -872,6 +872,8 @@ Set-Reg $tsp 'fEncryptRPCTraffic' 1
 Set-Reg $tsp 'MinEncryptionLevel' 3      # High (policy copy, so a planted policy cannot lower it)
 Set-Reg $tsp 'UserAuthentication' 1      # NLA (policy copy)
 Set-Reg $tsp 'SecurityLayer' 2
+# Planted (Town of Salem): "Shadow" 2 or 4 lets an administrator control or watch somebody's session without asking
+foreach ($sk in $tsp, "$ts\WinStations\RDP-Tcp") { $sv = Get-Item -LiteralPath $sk -ErrorAction SilentlyContinue; if ($sv -and $sv.GetValue('Shadow', $null) -in 2, 4) { Set-Reg $sk 'Shadow' $(if ($sk -eq $tsp) { 0 } else { 1 }) } }
 if ($rdpOn) { Say '  Also decide who may use RDP: Remote Desktop Users group / "Allow log on through Remote Desktop Services".' 'Yellow' }
 
 # ------------------------------------------------------------------ 10. updates
@@ -1065,6 +1067,13 @@ foreach ($pj in @(Get-Item 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\
         [IO.File]::WriteAllLines($pjf, [string[]]@(Get-Content -LiteralPath $pjf -Encoding UTF8 | Where-Object { $_ -notmatch $ffRx }), (New-Object Text.UTF8Encoding $false))
     }
 }
+# Planted (Town of Salem): a policy file that switches off Firefox's updates
+foreach ($pf in 'C:\Program Files\Mozilla Firefox\distribution\policies.json', 'C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') {
+    if (-not (Test-Path -LiteralPath $pf)) { continue }
+    $pt = [IO.File]::ReadAllText($pf); $pn = [regex]::Replace($pt, '("(?:DisableAppUpdate|DisableSystemAddonUpdate|DisableSafeMode)"\s*:\s*)true', '${1}false', 'IgnoreCase')
+    if ($pn -ne $pt) { Run "Firefox updates itself again (they were off in $pf)" { Copy-Item -LiteralPath $pf (Join-Path $backup "firefox-policies-$(if ($pf -match 'x86') { 'x86' } else { 'x64' }).json") -Force -ErrorAction Stop; [IO.File]::WriteAllText($pf, $pn) } }
+}
+foreach ($fk in 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox') { $fv = Get-Item -LiteralPath $fk -ErrorAction SilentlyContinue; if ($fv -and $fv.GetValue('DisableAppUpdate', $null) -eq 1) { Set-Reg $fk 'DisableAppUpdate' 0 } }
 Say '  Firefox: check the other settings inside the browser (Settings > Privacy & Security).' 'DarkGray'
 
 # ------------------------------------------------------------------ 13. accounts

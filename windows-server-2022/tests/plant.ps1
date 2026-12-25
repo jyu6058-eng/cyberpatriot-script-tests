@@ -323,6 +323,11 @@ Plant 'path-hijack' {
     New-Item -ItemType Directory -Force -Path 'C:\Users\Public\bin' | Out-Null
     Set-ItemProperty -LiteralPath $ek -Name Path -Value ('C:\Users\Public\bin;' + $raw) -Type ExpandString
 }
+Plant 'rdp-shadow' { SetReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'Shadow' 2 'DWord' }     # Town of Salem
+Plant 'firefox-no-updates' {
+    $ff = 'C:\Program Files\Mozilla Firefox'; if (-not (Test-Path "$ff\firefox.exe")) { throw 'Firefox not installed on this runner' }
+    New-Item -ItemType Directory -Force "$ff\distribution" | Out-Null; Set-Content "$ff\distribution\policies.json" '{ "policies": { "DisableTelemetry": true, "DisableAppUpdate": true } }'
+}
 Plant 'firefox-autoconfig' {
     $ff = 'C:\Program Files\Mozilla Firefox'
     if (-not (Test-Path "$ff\firefox.exe")) { throw 'Firefox not installed on this runner' }

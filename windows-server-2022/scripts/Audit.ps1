@@ -301,6 +301,7 @@ else {
         }
         if (@($u.SIDHistory).Count)              { Flag "AD user '$sam' has SID history $(@($u.SIDHistory) -join ', ') (gives it the rights of another account: Set-ADUser $sam -Remove @{sidHistory='...'})" }
         if ($isPriv -and @($u.ServicePrincipalName).Count) { Flag "Admin account '$sam' has an SPN ($(@($u.ServicePrincipalName) -join ', ')): anyone can request a ticket and crack its password offline (Kerberoasting)" }
+        if (-not $isPriv -and $sam -ne 'krbtgt' -and @($u.ServicePrincipalName).Count) { Check "AD user '$sam' has a service name (SPN $(@($u.ServicePrincipalName) -join ', ')): any domain user can request a ticket and guess its password offline (Kerberoasting). If no service runs as $sam, remove it: Set-ADUser $sam -ServicePrincipalNames @{Remove='...'}" }
         if ($u.Enabled -and $u.PasswordNeverExpires) { Check "AD user '$sam' password never expires" }
         if ($u.Enabled -and $u.CannotChangePassword) { Check "AD user '$sam' cannot change their password" }
         if ($rid -eq 501 -and $u.Enabled) { Flag "AD Guest account ('$sam') is enabled" }
@@ -333,6 +334,7 @@ else {
         $gRid = [int]($grp.SID.Value -split '-')[-1]
         $names += @($adUsers | Where-Object { [int]$_.PrimaryGroupID -eq $gRid -and $gRid -ne 513 } | ForEach-Object { "$($_.SamAccountName) (hidden: primary group)" })
         if ($names) { if ($g -eq 'Protected Users') { Info ("{0,-35} {1}" -f $g, ($names -join ', ')) } else { Check ("{0,-35} {1}" -f $g, ($names -join ', ')) } }
+        if ($g -eq 'Remote Desktop Users' -and ($names -contains 'Domain Users' -or $names -contains 'S-1-1-0' -or $names -contains 'S-1-5-11')) { Flag 'EVERY domain user may sign in to this domain controller with Remote Desktop (Domain Users in Remote Desktop Users). Keep only the people the README names' }
         if ($g -eq 'Pre-Windows 2000 Compatible Access' -and ($names -contains 'S-1-1-0' -or $names -contains 'S-1-5-7')) {
             Flag 'Everyone/Anonymous is in Pre-Windows 2000 Compatible Access'
         }
@@ -486,7 +488,7 @@ else {
     if ($dnsSrv.Count -and -not @($dnsSrv | Where-Object { $_ -match '^(127\.|::1$)' -or $myIps -contains $_ }).Count) { Check "This DC's DNS client uses $($dnsSrv -join ', '), not itself (127.0.0.1 or its own address): AD lookups may fail. Unless the README says otherwise, put its own address first." }
     if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType') -eq 2) { Check 'NetBIOS P-node (NetBT NodeType = 2): with no WINS server, a DC that cannot find itself in DNS cannot find itself at all' }
     $dsrm = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'DsrmAdminLogonBehavior'
-    if ($dsrm -in 1, 2) { Flag "DsrmAdminLogonBehavior = ${dsrm}: the DSRM (directory restore) administrator can log on $(if ($dsrm -eq 2) {'over the network at any time'} else {'while AD is stopped'}) - a known DC backdoor. Delete the value (Harden.ps1 does)" }
+    if ($dsrm -in 1, 2) { Flag "DsrmAdminLogonBehavior = ${dsrm}: the DSRM (directory restore) administrator can log on $(if ($dsrm -eq 2) {'over the network at any time'} else {'while AD is stopped'}) - a known DC backdoor. Set it to 0 (Harden.ps1 does)" }
     if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SubmitControl') -eq 1) { Flag 'Domain controller: Allow server operators to schedule tasks = Enabled (Lsa\SubmitControl = 1; want 0)' }
 
     Out-Line ''
@@ -956,6 +958,7 @@ if ($rdpOff -eq 0) {
     if ((Get-RegValue $tsp 'MinEncryptionLevel') -lt 3) { Check 'RDP: client connection encryption level is not High (Terminal Services\MinEncryptionLevel = 3)' }
 } else { Check 'Remote Desktop is OFF. If the README lists RDP as a critical service, turn it on (System Properties > Remote). Harden.ps1 applies the secure RDP settings either way.' }
 $tsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+foreach ($sk in $tsPol, 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp') { $sh = Get-RegValue $sk 'Shadow'; if ($sh -in 2, 4) { Flag "RDP shadowing without asking: $sk\Shadow = $sh lets an administrator $(if ($sh -eq 2) { 'control' } else { 'watch' }) a session and the user is not asked (Harden.ps1 fixes it)" } }
 if ((Get-RegValue $tsPol 'UserAuthentication') -eq 0) { Flag 'Group Policy turns OFF RDP Network Level Authentication (Terminal Services\UserAuthentication = 0)' }
 if ((Get-RegValue $tsPol 'fDenyTSConnections') -eq 0) { Check 'Group Policy forces Remote Desktop ON (Terminal Services\fDenyTSConnections = 0)' }
 $wrm = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM'
@@ -1623,7 +1626,7 @@ if ($cpol) {
 if ((Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe') -or (Test-Path 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')) {
     if (-not $cpol -or $cpol.GetValue('AdsSettingForIntrusiveAdsSites', $null) -ne 2) { Check 'Chrome does not block intrusive ads by policy (AdsSettingForIntrusiveAdsSites=2 was scored)' }
 }
-foreach ($pj in 'C:\Program Files\Mozilla Firefox\distribution\policies.json','C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') { if (Test-Path $pj) { Check "Firefox policies.json present - read it: $pj" } }
+foreach ($pj in 'C:\Program Files\Mozilla Firefox\distribution\policies.json','C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') { if (Test-Path $pj) { Check "Firefox policies.json present - read it: $pj"; if ((Get-Content -LiteralPath $pj -Raw) -match '"DisableAppUpdate"\s*:\s*true') { Flag "Firefox updates are switched off by $pj (Harden.ps1 fixes it)" } } }
 foreach ($ffDir in 'C:\Program Files\Mozilla Firefox','C:\Program Files (x86)\Mozilla Firefox') {
     if (-not (Test-Path "$ffDir\firefox.exe")) { continue }
     # AutoConfig can lock bad prefs or crash Firefox on start (mozilla.cfg + a defaults\pref\*.js that points at it)
@@ -1664,6 +1667,8 @@ if ($isDC -or (Get-Service DNS)) {
     foreach ($z in Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' }) {
         if ($z.SecureSecondaries -eq 'TransferAnyServer') { Flag "Zone $($z.ZoneName) allows zone transfers to ANY server" }
         if ($z.DynamicUpdate -eq 'NonsecureAndSecure') { Flag "Zone $($z.ZoneName) allows NON-secure dynamic updates" }
+        # A name in the domain's own zone that points outside (Town of Salem: salem-updates -> 45.13.66.66)
+        foreach ($rr in Get-DnsServerResourceRecord -ZoneName $z.ZoneName -RRType A -ErrorAction SilentlyContinue) { $ip = "$($rr.RecordData.IPv4Address)"; if ($ip -and $ip -notmatch '^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)') { Check "DNS name '$($rr.HostName)' in $($z.ZoneName) points outside your network: $ip. If the README does not explain it: Remove-DnsServerResourceRecord -ZoneName $($z.ZoneName) -Name $($rr.HostName) -RRType A" } }
         Info ("{0,-30} type {1,-10} AD {2,-5} updates {3,-18} transfers {4}" -f $z.ZoneName, $z.ZoneType, $z.IsDsIntegrated, $z.DynamicUpdate, $z.SecureSecondaries)
     }
     $cache = Get-DnsServerCache

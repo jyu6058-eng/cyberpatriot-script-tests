@@ -299,11 +299,41 @@ function Close-UpdateNet {
 }
 function Show-Updates([string]$tag) { Get-Content "$out\$tag.console.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s+(done|FAILED): |^  \[!\]|up to date|^PREVIEW|^RESTART' } | Select-Object -First 40 | ForEach-Object { Log "  $($_.Trim())" } }
 
+# The answer key (images/solve/<image>): enters each forensics answer, waits for the scoring engine, and tries the next wording if a question
+# was not counted. A player sees the same in the scoring report.
+function Get-ScoreLines {
+    $all = foreach ($f in Get-ScoreCandidates) { if ($f -match '\.html?$' -and (Test-Path -LiteralPath $f -PathType Leaf)) { ([regex]::Replace((Get-Content -LiteralPath $f -Raw), '<[^>]+>', "`n")) -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } } }
+    return @($all)
+}
+function Enter-Answers {
+    $list = ConvertFrom-Json (Get-Content "$base\solve\forensics.json" -Raw); $desk = "C:\Users\$((Get-Content "$base\mainuser.txt" -Raw).Trim())\Desktop"
+    $open = @($list | ForEach-Object { [pscustomobject]@{ File = $_.file; Answers = @($_.answers); Next = 0; Rx = $(if ($_.rx) { $_.rx } else { "(?i)(forensics?|question|FQ)\D{0,15}0*$(([regex]'\d+').Match((Split-Path $_.file -Leaf)).Value)(\D|$)" }) } })
+    $most = ($open | ForEach-Object { $_.Answers.Count } | Measure-Object -Maximum).Maximum
+    for ($round = 1; $round -le $most -and $open.Count; $round++) {
+        foreach ($q in $open) {
+            if ($q.Next -ge $q.Answers.Count) { continue }
+            $f = if ($q.File -match '^[A-Za-z]:') { $q.File } else { Join-Path $desk $q.File }
+            if (-not (Test-Path -LiteralPath $f)) { Log "  $($q.File) not found"; $q.Next = 99; continue }
+            $sr = New-Object IO.StreamReader($f, $true); $t = $sr.ReadToEnd(); $enc = $sr.CurrentEncoding; $sr.Close()
+            if ([IO.File]::ReadAllBytes($f)[0] -lt 0xEF) { $enc = New-Object Text.UTF8Encoding($false) }     # the file had no byte order mark, so it keeps none
+            $given = @($q.Answers[$q.Next]); $q.Next++; $script:ai = 0
+            # one ANSWER: line per part when the question has several
+            $t2 = [regex]::Replace($t, '(?m)^([ \t]*ANSWER:)[^\r\n]*', { param($m) $a = if ($script:ai -lt $given.Count) { $given[$script:ai] } else { '' }; $script:ai++; "$($m.Groups[1].Value) $a" })
+            [IO.File]::WriteAllText($f, $t2, $enc)
+        }
+        Start-Sleep 150
+        $lines = Get-ScoreLines; $left = @()
+        foreach ($q in $open) { if (@($lines | Where-Object { $_ -match $q.Rx }).Count) { Log "  $($q.File): counted with wording $($q.Next)" } elseif ($q.Next -lt $q.Answers.Count) { $left += $q } else { Log "  $($q.File): not counted after $($q.Answers.Count) wording(s)" } }
+        $open = $left
+    }
+}
+
 $steps = @(
     @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot'; Probe 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
+    @{ n = 'forensics';     a = { Enter-Answers; Snap 'after-forensics' } }
     @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
     @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
     @{ n = 'reboot';        a = { Log 'rebooting (Harden asks for a reboot)'; $script:rebooting = $true } }
@@ -316,8 +346,9 @@ $steps = @(
     @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
     @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
+    @{ n = 'solve';         a = { Run-Script 'solve' 'solve\solve.ps1' '' 20; Get-Content "$out\solve.console.txt" | Where-Object { $_ -match '^FAILED' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-solve' } }
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
-    @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' '-Apply -Minutes 110' 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
+    @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' $(if (Test-Path "$base\solve") { '-Apply -SkipWindows' } else { '-Apply -Minutes 110' }) 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
     @{ n = 'reboot-updates'; a = { Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
     @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
@@ -332,6 +363,9 @@ $updMode = if (Test-Path "$base\updates.txt") { (Get-Content "$base\updates.txt"
 $updSteps = 'updates', 'snap-updates', 'reboot-updates', 'updates-check'
 if ($updMode -eq 'only') { $steps = @($steps | Where-Object { $_.n -in (@('snap-boot', 'finish') + $updSteps) }) }
 elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $updSteps }) }
+
+if (-not (Test-Path "$base\solve\forensics.json")) { $steps = @($steps | Where-Object { $_.n -ne 'forensics' }) }
+if (-not (Test-Path "$base\solve\solve.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'solve' }) }
 
 # Look only: collect what a player reads, change nothing, stop
 $lookOnly = Test-Path "$base\evidence.txt"

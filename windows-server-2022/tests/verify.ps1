@@ -117,6 +117,8 @@ $detect = @(
     ,@('defender-script-scan-policy','Script scanning off by policy','Policy Real-Time Protection\\DisableScriptScanning = 1',$true,'b')
     ,@('driver-mimidrv','Mimikatz driver','Attack driver: mimidrv',$false,'b')
     ,@('rdp-on','RDP secure RPC not required','Require secure RPC communication" is not enabled',$true,'b')
+    ,@('rdp-shadow','RDP shadowing without asking','RDP shadowing without asking: .*= 2',$true,'b')
+    ,@('firefox-no-updates','Firefox updates off by policy file','Firefox updates are switched off by',$true,'b')
     ,@('firefox-autoconfig','Firefox AutoConfig file','Firefox AutoConfig file: .*autoconfig\.js',$false,'b')
     ,@('root-file','Password file directly in C:\','C:\\passwords\.txt',$false,'f')
     ,@('tool-nc','Hacking tool by file name','^\[!\] C:\\Users\\Public\\nc\.exe',$false,'f')
@@ -309,6 +311,8 @@ if (Planted 'mpssvc-depends-sense') { Rec 'Harden.ps1' 'Planted MpsSvc dependenc
 Rec 'No false positive' 'Normal service logon accounts not flagged' (-not (Has $before 'Service (BFE|EventLog|WinDefend|Dnscache|wuauserv) logs on as'))
 if (Planted 'tool-missing-taskmgr') { Rec 'Harden.ps1' 'Missing taskmgr.exe restored with sfc' (Test-Path "$env:windir\System32\taskmgr.exe") }
 $ifeoK = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+if (Planted 'rdp-shadow') { Rec 'Harden.ps1' 'RDP shadowing off' ((RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'Shadow') -eq 0) }
+if (Planted 'firefox-no-updates') { $fp = Get-Content 'C:\Program Files\Mozilla Firefox\distribution\policies.json' -Raw; Rec 'Harden.ps1' 'Firefox updates on again, its other policies untouched' ($fp -match '"DisableAppUpdate": false' -and $fp -match '"DisableTelemetry": true') $fp.Trim() }
 if (Planted 'ifeo-mmc') {
     Rec 'Harden.ps1' 'Hijack of mmc.exe removed, Process Explorer left alone' ($null -eq (RegVal "$ifeoK\mmc.exe" 'Debugger') -and (RegVal "$ifeoK\taskmgr.exe" 'Debugger') -like '*procexp64*')
     $ab = @(Get-Content out\audit-before.txt); $s0 = @($ab | Select-String 'BROKEN TOOLS \(fix' | Select-Object -First 1).LineNumber; $s1 = @($ab | Select-String 'USER AUDITING  \(' | Select-Object -First 1).LineNumber

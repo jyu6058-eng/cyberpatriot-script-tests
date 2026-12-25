@@ -375,6 +375,9 @@ os.makedirs(dst, exist_ok=True)
 for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1', 'Update.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+solve = os.path.join(REPO, 'images', 'solve', os.environ.get('KEY', ''))
+if os.environ.get('SOLVE') == 'yes' and os.environ.get('KEY') and os.path.isdir(solve):
+    shutil.copytree(solve, os.path.join(dst, 'solve'), dirs_exist_ok=True)
 if os.environ.get('EVIDENCE') == '1':
     shutil.copy2(os.path.join(REPO, 'images', 'guest', 'evidence.ps1'), dst)
     open(os.path.join(dst, 'evidence.txt'), 'w').write('look only')

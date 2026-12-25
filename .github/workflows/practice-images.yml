@@ -15,6 +15,11 @@ on:
         type: choice
         options: ['yes', 'no', 'only', 'evidence']
         default: 'yes'
+      solve:
+        description: 'yes = also enter the forensics answers and the README decisions from images/solve/<key>, and update only the apps'
+        type: choice
+        options: ['no', 'yes']
+        default: 'no'
       pull:
         description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'
         required: false
@@ -163,6 +168,7 @@ jobs:
           USER_LIST: ${{ matrix.user_list }}
           CONTROL: ${{ matrix.control }}
           UPDATES: ${{ inputs.updates || 'yes' }}
+          SOLVE: ${{ inputs.solve }}
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
         run: bash windows-server-2022/images/run-image.sh
