@@ -23,6 +23,8 @@ foreach ($def in Select-Definitions $caller @('Has','Test-UpdateCall')) { . ([sc
 Assert-Result (Test-UpdateCall update-preview 0 @('PREVIEW ONLY: 1 available')) 'healthy preview'
 Assert-Result (Test-UpdateCall update-policy 1 @('PREVIEW ONLY: could not check 1')) 'deliberately blocked preview'
 Assert-Result (Test-UpdateCall update-preview 1 @('the service BITS is Disabled','PREVIEW ONLY: could not check 1')) 'disabled service fixture'
+Assert-Result (Test-UpdateCall update-preview 1 @('  [!] the policy DisableWindowsUpdateAccess blocks Windows Update','PREVIEW ONLY: could not check 1')) 'blocking policy fixture'
+Assert-Result (-not (Test-UpdateCall update-preview 1 @('PREVIEW ONLY: could not check 1'))) 'a failed check without a reason is not expected'
 Assert-Result (-not (Test-UpdateCall update-policy 0 @('PREVIEW ONLY: 0 available'))) 'blocked fixture must fail closed'
 Assert-Result (Test-UpdateCall update-no 0 @('DONE: 0 updated, 0 failed. 1 declined')) 'declined'
 Assert-Result (Test-UpdateCall update-again 0 @('DONE: 0 updated, 0 failed. Windows checks skipped')) 'explicit skip'

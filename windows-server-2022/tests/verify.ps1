@@ -186,7 +186,7 @@ if (Planted 'user-mailenable') {
 }
 $ur = Read-Report out\users-roles.txt
 Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
-Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
+Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' (("$($ur -join ' ')" -match 'NOT offered\s+for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
 $ua = Read-Report out\users-apply.txt
 Rec 'Users.ps1' 'Every change was checked, none FAILED' ((Has $ua '[1-9]\d* change\(s\) made\. ') -and -not (Has $ua 'FAILED')) ((@($ua | Where-Object { $_ -match 'FAILED' }) | Select-Object -First 2) -join ' | ')
 Rec 'Users.ps1' 'README comment lines not created as users' (-not (Get-LocalUser | Where-Object { $_.Name -match '[()?]|Ian' }))

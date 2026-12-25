@@ -9,7 +9,7 @@ function Ver([string]$dir) { return (Get-Content (Join-Path $dir 'application.in
 function Test-UpdateCall([string]$name, $code, $output) {
     if ($null -eq $code -or $code -notin 0,1) { return $false }
     $blocked = $name -eq 'update-policy' -or ($name -eq 'update-preview' -and
-        (Has $output 'the service (wuauserv|BITS|UsoSvc) is Disabled'))
+        (Has $output 'the service (wuauserv|BITS|UsoSvc) is Disabled|\[!\] the policy \w+ blocks'))     # GitHub's VM can have both
     if ($blocked) { return ($code -eq 1 -and (Has $output 'PREVIEW ONLY:.*could not check')) }
     if ($name -eq 'update-apply') { return ($code -eq 1 -and (Has $output '^DONE: \d+ updated, 1 failed')) }     # Thunderbird is open there, and that must show in the exit code
     return ($code -eq 0 -and (Has $output '^(PREVIEW ONLY|DONE):'))
@@ -69,7 +69,7 @@ Rec 'Windows Update answers although a policy points to another server' ((Has $p
 $offered = @([regex]::Matches(($p -join ' '), '\[!\] ([^\[]*?)\((?:up to \d+ MB|big, usually)') | ForEach-Object { $_.Groups[1].Value })
 if ($offered.Count -and -not @($offered | Where-Object { $_ -notmatch 'KB2267602|KB4052623' }).Count) {
     $w = Update 'update-windows' @{ Apply = $true; SkipApps = $true }
-    Rec 'Windows updates are really installed' ((Has $w 'done: .*KB2267602') -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
+    Rec 'Windows updates are really installed' ((Has $w 'done: .*(KB2267602|KB4052623)') -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
     $w2 = Update 'update-windows2' @{ SkipApps = $true }
     Rec 'They are not offered a second time' (Has $w2 'Windows is up to date')
 } else { Write-Host "INFO  installing not tested here: $($offered.Count) updates offered" }

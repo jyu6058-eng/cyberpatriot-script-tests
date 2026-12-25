@@ -98,7 +98,7 @@ $hardenStandIns = {
     function Get-Content { param($LiteralPath, $ErrorAction) if ("$LiteralPath" -like '*secpol-before.inf') { $script:world.policy } }
     function Restore-WindowsFile { param($file) $n = Split-Path $file -Leaf; $script:events.Add("sfc $n"); if ($script:world.sfcWorks) { $script:world.missing = @($script:world.missing | Where-Object { $_ -ne $n }) } }
     function secedit { if ($script:world.missing -contains 'secedit.exe') { throw "mock: The term 'secedit' is not recognized" }; $script:events.Add("secedit $args"); $global:LASTEXITCODE = 0 }
-    function auditpol { if ($script:world.missing -contains 'auditpol.exe') { throw "mock: The term 'auditpol' is not recognized" }; $script:events.Add("auditpol $args"); $global:LASTEXITCODE = 0 }
+    function auditpol { if ($script:world.missing -contains 'auditpol.exe') { throw "mock: The term 'auditpol' is not recognized" }; if ($script:world.missing -contains 'audit backup' -and $args -contains '/backup') { throw 'mock: no copy of the audit policy' }; $script:events.Add("auditpol $args"); $global:LASTEXITCODE = 0 }
     function gpupdate { $script:events.Add('gpupdate'); $global:LASTEXITCODE = 0 }
     function netsh { $global:LASTEXITCODE = [int]$script:world.exportFails; $script:events.Add("netsh $args") }
     function reg.exe { $global:LASTEXITCODE = [int]$script:world.regExportFails; $script:events.Add("reg $args") }
@@ -708,7 +708,7 @@ Run-Lab 'Harden: a missing secedit.exe is restored first, and without it only th
     }
 }
 Run-Lab 'Harden: without a copy of the audit policy only that policy stays as it is' {
-    New-World; $script:world.users = @((New-User console 1000)); $script:world.missing = @('auditpol.exe')
+    New-World; $script:world.users = @((New-User console 1000)); $script:world.missing = @('audit backup')
     Invoke-Harden @{} @($startPart, $policyPart, @('^Step ''Audit policy''', 'auditing on every subcategory'))
     Assert-Lab (-not $script:exit -and (& $age) -and $script:held -match 'audit policy' -and -not ($script:events -match '^auditpol /set')) "exit $($script:exit), held $($script:held -join '; ')"
 }
@@ -734,6 +734,11 @@ Run-Lab 'Harden: on a domain controller you also get an expiry date after -Revie
         . ([scriptblock]::Create($loop[0].Extent.Text))
         $want = if (-not $reviewed) { '' } elseif ($fails) { 'set-aduser never=False;set-aduser never=True' } else { 'set-aduser never=False;set-aduser pwdLastSet=0;set-aduser pwdLastSet=-1' }
         Assert-Lab ((@($script:events) -join ';') -eq $want -and [bool]$script:failures -eq ($reviewed -and $fails)) "reviewed $reviewed, fails ${fails}: $($script:events -join ';')"
+        if ($reviewed -and -not $fails) {   # an odd account costs only itself
+            $odd = New-User odd 1001 1; $odd | Add-Member NoteProperty userAccountControl 'no number' -Force; $script:world.users = @($odd, $u); $script:events.Clear(); $script:failures = 0
+            . ([scriptblock]::Create($loop[0].Extent.Text))
+            Assert-Lab ((@($script:events) -join ';') -eq $want -and $script:failures -eq 1) "after an odd account: $($script:events -join ';'), failed $($script:failures)"
+        }
     } }
 }
 $svcPart = @('^if \(-not \$KeepServices\)', '^if \(-not \$KeepServices\)')

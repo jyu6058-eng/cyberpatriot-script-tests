@@ -1875,25 +1875,27 @@ if (-not $isDC) {
         }
         foreach ($u in Get-ADUser -Filter * -Properties PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, PasswordLastSet, ServicePrincipalName,
                        TrustedForDelegation, CannotChangePassword, userAccountControl, AccountNotDelegated, MemberOf, PrimaryGroupID, Enabled) {
-            if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -match $engineUserRx) { continue }   # never touch a scoring engine's account
-            if ($u.SID.Value -match '-50[12]$') { continue }   # Guest (blank password and PASSWD_NOTREQD are normal while it is disabled), krbtgt
-            # Accounts in use get the same repairs, because none of them changes a password or stops a sign-in. Two are left out for them:
-            # expiry (nobody would renew the password) and, for services, "may change password".
-            $use = $usedAccounts[$u.SamAccountName]; $sam = $u.SamAccountName; $service = $use -and $use -notin 'you','the main user'
-            $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
-            if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop
-                                                            if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
-            if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
-            if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-            if ($u.PasswordNeverExpires -and $use -and ($service -or ($old -and -not $ReviewedPasswordAge))) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
-            elseif ($u.PasswordNeverExpires -and $use -and $old) { Run "AD ${sam}: password expires, and its $($targets.MaximumPasswordAge) days start today" { Start-PasswordDays $sam } }
-            elseif ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
-            elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
-            if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation$(if ($service) { "  ($use; undo if a README service then fails: Set-ADAccountControl '$sam' -TrustedForDelegation `$true)" })" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
-            if ([int]$u.userAccountControl -band 0x200000) { Run "AD $($u.SamAccountName): stop using DES-only Kerberos keys" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
-            if ($u.Enabled -and $u.CannotChangePassword -and -not $service) { Run "AD $($u.SamAccountName): user may change password" { Set-ADUser $u -CannotChangePassword $false -ErrorAction Stop } }
-            $isPriv = $privDn.Count -and (@($u.MemberOf | Where-Object { $privDn -contains $_ }).Count -or [int]$u.PrimaryGroupID -in 512, 518, 519)
-            if ($u.Enabled -and $isPriv -and -not $u.AccountNotDelegated) { Run "AD admin $($u.SamAccountName): 'Account is sensitive and cannot be delegated'" { Set-ADAccountControl $u -AccountNotDelegated $true -ErrorAction Stop } }
+            try {
+                if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -match $engineUserRx) { continue }   # never touch a scoring engine's account
+                if ($u.SID.Value -match '-50[12]$') { continue }   # Guest (blank password and PASSWD_NOTREQD are normal while it is disabled), krbtgt
+                # Accounts in use get the same repairs, because none of them changes a password or stops a sign-in. Two are left out for them:
+                # expiry (nobody would renew the password) and, for services, "may change password".
+                $use = $usedAccounts[$u.SamAccountName]; $sam = $u.SamAccountName; $service = $use -and $use -notin 'you','the main user'
+                $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
+                if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop
+                                                                if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
+                if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
+                if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
+                if ($u.PasswordNeverExpires -and $use -and ($service -or ($old -and -not $ReviewedPasswordAge))) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
+                elseif ($u.PasswordNeverExpires -and $use -and $old) { Run "AD ${sam}: password expires, and its $($targets.MaximumPasswordAge) days start today" { Start-PasswordDays $sam } }
+                elseif ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
+                elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
+                if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation$(if ($service) { "  ($use; undo if a README service then fails: Set-ADAccountControl '$sam' -TrustedForDelegation `$true)" })" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
+                if ([int]$u.userAccountControl -band 0x200000) { Run "AD $($u.SamAccountName): stop using DES-only Kerberos keys" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
+                if ($u.Enabled -and $u.CannotChangePassword -and -not $service) { Run "AD $($u.SamAccountName): user may change password" { Set-ADUser $u -CannotChangePassword $false -ErrorAction Stop } }
+                $isPriv = $privDn.Count -and (@($u.MemberOf | Where-Object { $privDn -contains $_ }).Count -or [int]$u.PrimaryGroupID -in 512, 518, 519)
+                if ($u.Enabled -and $isPriv -and -not $u.AccountNotDelegated) { Run "AD admin $($u.SamAccountName): 'Account is sensitive and cannot be delegated'" { Set-ADAccountControl $u -AccountNotDelegated $true -ErrorAction Stop } }
+            } catch { Step-Error $_ "AD $($u.SamAccountName): not all settings were checked" }
         }
         # Unconstrained delegation on a computer that is not a DC: whoever controls it collects the TGT of everyone who connects.
         foreach ($c in Get-ADComputer -Filter 'TrustedForDelegation -eq $true' -Properties TrustedForDelegation, PrimaryGroupID -ErrorAction SilentlyContinue) {
