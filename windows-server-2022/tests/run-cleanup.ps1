@@ -71,6 +71,8 @@ Save-State out\clean-0-before.txt
 Set-Content out\cleanup-preview-asked.txt $global:CiAsked
 Save-State out\clean-1-preview.txt
 & $script -Apply -Keep $keep -ScanMinutes 5 6>&1 | Tee-Object -FilePath out\cleanup-apply.txt
+$cleanupCode = $LASTEXITCODE
+Add-Content out\codes.txt "cleanup $cleanupCode"
 Save-State out\clean-2-apply.txt
 $undo = Get-ChildItem $desk -Filter 'CP-Cleanup-*' -Directory | Sort-Object Name | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
 $cmds = @(Get-Content -LiteralPath $undo -Encoding UTF8 | Where-Object { $_.Trim() -and $_ -notmatch '^#' })

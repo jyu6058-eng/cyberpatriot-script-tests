@@ -1,4 +1,5 @@
 # A real OpenSSH server before and after Harden and Cleanup: people the README allows must still be able to sign in.
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable hosted test only.' }
 # Stands in for Town of Salem, where SSH is a critical service.
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 New-Item -ItemType Directory -Force out | Out-Null
@@ -38,12 +39,14 @@ $acl0 = (Get-Acl $cfg).Sddl; $aclK0 = (Get-Acl $adminKeys).Sddl
 $rule0 = @(Get-NetFirewallRule -Name '*ssh*' -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'True' }).Count
 
 # ------------------------------------------------ Harden, then Cleanup as a student would: every [!], and the key nobody knows
-& .\scripts\Harden.ps1 -SkipFeatures 6>&1 | Out-File out\ssh-harden.txt
+& .\scripts\Harden.ps1 -ReviewedRequirements -ReviewedFirewallRisk -ReviewedPasswordAge -SkipFeatures 6>&1 | Out-File out\ssh-harden.txt
+Rec 'Harden ends with exit code 0' ($LASTEXITCODE -eq 0)
 Rec 'After Harden: both people can sign in' ((Login $me) -and (Login 'sshstudent')) (Banner)
 function global:Read-Host { param([string]$Prompt)
     $a = if ($Prompt -match 'which\? Numbers') { (0..($items.Count - 1) | Where-Object { $items[$_].Bad -or $items[$_].Text -match 'svc-mgmt@salem' } | ForEach-Object { $_ + 1 }) -join ',' } elseif ($Prompt -match '\[y/N\]' -or $Prompt -like 'Have you answered*') { 'y' } else { '' }
     Write-Host "$Prompt -> $a"; $a }
 & .\scripts\Cleanup.ps1 -Apply -Only services, firewall, ssh -Keep 'active directory', dns, rdp, ssh 6>&1 | Tee-Object -FilePath out\ssh-cleanup.txt | Out-Host
+Rec 'Cleanup ends with exit code 0' ($LASTEXITCODE -eq 0)
 Remove-Item function:global:Read-Host -ErrorAction SilentlyContinue
 
 $now = @(Get-Content $cfg); $keys = @(Get-Content $adminKeys)

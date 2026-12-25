@@ -196,32 +196,39 @@ if (Planted 'user-mailenable') {
 }
 $ur = Read-Report out\users-roles.txt
 Rec 'Users.ps1' 'name:password lines understood, "Competition Guidelines" is not a person' (Has $ur 'README: 2 admins, 0 standard users')
-Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' ((Has $ur 'NOT offered for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
+Rec 'Users.ps1' 'README without user names: explains, and offers nobody for deletion' (("$($ur -join ' ')" -match 'NOT offered\s+for deletion') -and (Has $ur '\[!\] hacker ') -and -not (Has $ur 'ASKED: .*Delete')) ((@($ur | Where-Object { $_ -match 'ASKED: .*Delete' }) | Select-Object -First 2) -join ' | ')
 $ua = Read-Report out\users-apply.txt
 Rec 'Users.ps1' 'Every change was checked, none FAILED' ((Has $ua '[1-9]\d* change\(s\) made\. ') -and -not (Has $ua 'FAILED')) ((@($ua | Where-Object { $_ -match 'FAILED' }) | Select-Object -First 2) -join ' | ')
 Rec 'Users.ps1' 'README comment lines not created as users' (-not (Get-LocalUser | Where-Object { $_.Name -match '[()?]|Ian' }))
 Rec 'Users.ps1' 'carol (name followed by a comment) kept and enabled' ([bool](U 'carol') -and (U 'carol').Enabled)
 if (Planted 'user-hacker-admin')   { Rec 'Users.ps1' 'Unauthorized admin "hacker" deleted' (-not (U 'hacker')) }
 if (Planted 'user-svc$-hidden')    { Rec 'Users.ps1' 'Hidden user "svc$" deleted' (-not (U 'svc$')) }
+$rec = @(Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-Accounts-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName })
+if (Planted 'user-hacker-admin')   { Rec 'Users.ps1' 'Name, SID and groups of "hacker" written down first' ((Has $rec 'Name\s+: hacker') -and (Has $rec 'SID\s+: S-1-5-21-') -and (Has $rec 'Groups\s+: .*Admin')) }
 if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" kept but no longer an admin' ((U 'akim') -and ($admins -notcontains 'akim')) }
 if (Planted 'user-akim-admin')     { Rec 'Users.ps1' '"akim" (was only in Administrators) is in Users now' ([bool](Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.Name -like '*\akim' })) }
 if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made an admin' ($admins -contains 'mlee') }
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
 Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
-$pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($pwFile) {
-    $names = @(Get-Content $pwFile.FullName | ForEach-Object { ($_ -split "`t")[0] })
-    $okNames = ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and (@($names | Where-Object { $_ -eq 'bwong' }).Count -eq 1) -and ($names -notcontains $env:USERNAME)
-    Rec 'Users.ps1' 'Password file: each user once, current user excluded' $okNames ($names -join ', ')
-} else { Rec 'Users.ps1' 'Password file written to Desktop' $false }
+$pwFolder = Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Filter 'CP-Recovery-*' -Directory | Sort-Object CreationTime -Descending | Select-Object -First 1
+if ($pwFolder) {
+    $names = @(Get-ChildItem -LiteralPath $pwFolder.FullName -Filter '*.xml' | ForEach-Object {
+        $record = Import-Clixml -LiteralPath $_.FullName -ErrorAction Stop
+        if ($record -isnot [Management.Automation.PSCredential] -or $record.Password.Length -lt 20) { throw 'Bad encrypted recovery record' }
+        $record.UserName
+    })
+    Rec 'Users.ps1' 'Encrypted recovery records read back, current user excluded' ($names.Count -eq 4 -and ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and ($names -contains 'bwong') -and ($names -notcontains $env:USERNAME))
+} else { Rec 'Users.ps1' 'Private recovery folder available' $false }
 $preU = @(Get-Content out\snap-pre-users.txt); $postU = @(Get-Content out\snap-post-users.txt)
 $diffU = @(Compare-Object $preU $postU)
 Rec 'Users.ps1' 'Dry run changed nothing' ($diffU.Count -eq 0) (($diffU | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
 
 # ---------------------------------------------------------------- 3. Harden.ps1 real state
+$codes = @(Get-Content out\codes.txt -ErrorAction SilentlyContinue)
+foreach ($c in @('Harden.ps1', 'harden-1'), @('Harden.ps1', 'harden-2'), @('Cleanup.ps1', 'cleanup')) { Rec $c[0] "Exit code 0 ($($c[1]))" ($codes -contains "$($c[1]) 0") ((@($codes -match "^$($c[1]) ")) -join ', ') }
 Rec 'Audit detects' 'Shows what the web site answers' (Has $after "\[ok\] Site 'Default Web Site' answers http://localhost:80/: 200")
-Rec 'Harden.ps1' 'Web site checked before and after, and still works' ((Has (Read-Report out\harden-1.txt) 'web site Default Web Site http://localhost:80/: 200 before, 200 now') -and -not (Has (Read-Report out\harden-1.txt) 'WARNING: the web site'))
+Rec 'Harden.ps1' 'Web site checked before and after, and still works' ((Has (Read-Report out\harden-1.txt) 'web site Default Web Site http://localhost:80/ returned 200 before, 200 now') -and -not (Has (Read-Report out\harden-1.txt) 'FAILED:.*after recycle'))
 # only the service's own values: Windows itself changes the subkeys while the firewall runs
 function Top-Key([string]$f) { $on = $false; foreach ($l in Get-Content $f) { if ($l -like '`[*') { if ($on) { break }; $on = $true }; if ($on) { $l } } }
 $ms = @(Top-Key out\mpssvc-stock.reg); $ma = @(Top-Key out\mpssvc-after.reg); $md = @(Compare-Object $ms $ma)
@@ -232,15 +239,24 @@ $es = @(Get-Content out\evkey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $ea 
 Rec 'Harden.ps1' 'Event Log registry key opened again exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'Event Log registry key was closed') -and ($es -join '|') -eq ($ea -join '|')) "stock $($es -join ' ## ') after $($ea -join ' ## ')"
 $fs = @(Get-Content out\mpskey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $fa = @(Get-Content out\mpskey-after.txt | ForEach-Object { Sort-Sddl $_ })
 Rec 'Harden.ps1' "Firewall service's registry key opened again exactly as Windows had it" ((Has (Read-Report out\harden-2.txt) "firewall's service MpsSvc was closed") -and $fs.Count -eq 3 -and ($fs -join '|') -eq ($fa -join '|')) "stock $($fs -join ' ## ') after $($fa -join ' ## ')"
+Rec 'No false positive' "Clean registry keys of the firewall's services are left alone" (-not (Has (Read-Report out\harden-dryrun.txt) 'registry key of the firewall.s service') -and -not (Has (Read-Report out\harden-1.txt) 'registry key of the firewall.s service'))
+Rec 'Harden.ps1' 'undo-registry.ps1 puts the old permissions of a key back' ((Has (Read-Report out\undo-key\said.txt) 'restored the permissions of HKLM:\\SYSTEM\\CurrentControlSet\\Services\\MpsSvc') -and (Has (Read-Report out\mpskey-closed.txt) 'still read it: False'))
+$kept = @(Get-Content out\mpskey-saved.txt -ErrorAction SilentlyContinue); $was = @(Get-Content out\undo-key\key-MpsSvc-before.txt)
+Rec 'Harden.ps1' 'The old permissions of the closed key are saved for the undo' ($kept.Count -eq 2 -and $kept[0] -eq $was[0] -and (Sort-Sddl $kept[1]) -eq (Sort-Sddl $was[1])) "$kept"
 Rec 'Harden.ps1' 'Leaves no helper task behind' (-not (Get-ScheduledTask | Where-Object { $_.TaskName -like 'CP-Harden-*' }))
 if (Planted 'site-old-password') {
     Restart-WebAppPool CI_OldPw; Start-Sleep 3
     $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
     Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
-    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    $wu = U 'webuser'; $wuFlag = (Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='webuser'").PasswordExpires
+    Rec 'Harden.ps1' 'The old password really has a new date, and can expire again' ($wu.PasswordLastSet -gt (Get-Date).AddDays(-1) -and $wuFlag) "date $($wu.PasswordLastSet), can expire: $wuFlag"
+    Rec 'Harden.ps1' 'Says that the 60 days of the old password start today' ("$((Read-Report out\harden-1.txt) -join ' ')" -match 'webuser \(the web site CI OldPw\): the password was older than the new\s+60-day\s+limit, so its 60\s+days\s+start\s+today')
+    $h0 = Read-Report out\harden-held.txt; $held = Get-Content out\held.json -Raw | ConvertFrom-Json
+    Rec 'Harden.ps1' 'Without -ReviewedPasswordAge: only the maximum age is held back, and webuser is named' ($held.Exit -eq 2 -and (Has $h0 'webuser \(the web site CI OldPw\)') -and (Has $h0 'HELD BACK: maximum password age') -and @($h0 | Where-Object { $_ -match 'HELD BACK: ' }).Count -eq 1) "exit $($held.Exit)"
+    Rec 'Harden.ps1' 'Without -ReviewedPasswordAge: the rest of the policy is set, the password untouched' ($held.MinLength -eq 14 -and $held.MaxAge -eq $held.MaxAgeBefore -and $held.PasswordAge -eq $held.PasswordAgeBefore) "$($held | ConvertTo-Json -Compress)"
     Rec 'Harden.ps1' 'Ordinary old passwords are not given a new start' (-not (Has (Read-Report out\harden-1.txt) '(akim|carol|mlee|bwong|IME_USER) \(.*its 60 days start today'))
     Rec 'Audit detects' 'Web site signs visitors in as a normal user' (Has $before "\[!\] Site 'CI OldPw' signs every visitor in as the account 'webuser'")
-    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
+    Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser is used by the web site CI OldPw') -and [bool](U 'webuser'))
 }
 Rec 'Harden.ps1' '-MinPasswordLength 10 is used' (Has (Read-Report out\harden-dryrun.txt) 'length 10, history')
 if (Planted 'user-blankpw') { Rec 'Harden.ps1' 'User with a blank password: password now expires' ([bool](Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='blankpw'").PasswordExpires) }
@@ -259,8 +275,13 @@ Rec 'Harden.ps1' 'Reversible encryption off' ($sec['ClearTextPassword'] -eq '0')
 Rec 'Harden.ps1' 'Act as part of the OS: nobody' (-not $sec.ContainsKey('SeTcbPrivilege')) "$($sec['SeTcbPrivilege'])"
 Rec 'Harden.ps1' 'Debug programs: Administrators only' ($sec['SeDebugPrivilege'] -eq '*S-1-5-32-544') "is $($sec['SeDebugPrivilege'])"
 Rec 'Harden.ps1' 'Guests denied network logon' ($sec['SeDenyNetworkLogonRight'] -match 'S-1-5-32-546') "is $($sec['SeDenyNetworkLogonRight'])"
-$noAud = @(auditpol /get /category:* | Where-Object { $_ -match '\s{2,}No Auditing\s*$' })
-Rec 'Harden.ps1' 'Every audit subcategory audits Success and Failure' ($noAud.Count -eq 0) "$($noAud.Count) with No Auditing"
+$auditCheck = Join-Path $env:TEMP "verify-audit-$([guid]::NewGuid()).csv"
+auditpol /backup /file:$auditCheck | Out-Null
+$exportOk = $LASTEXITCODE -eq 0
+$allAudit = @(Get-Content -LiteralPath $auditCheck | Where-Object { $_ -match '^[^,]*,(?!S-1-)[^,]*,.*\{[\da-f-]{36}\},.*,[0123]\s*$' })
+$noAud = @($allAudit | Where-Object { $_ -notmatch ',3\s*$' })
+Rec 'Harden.ps1' 'Every audit subcategory audits Success and Failure' ($exportOk -and $allAudit.Count -gt 0 -and $noAud.Count -eq 0) "$($noAud.Count) incomplete"
+Remove-Item -LiteralPath $auditCheck -Force -ErrorAction SilentlyContinue
 
 function RegVal([string]$p, [string]$n) { $k = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if ($k) { $k.GetValue($n, $null) } }
 Rec 'Harden.ps1' 'Kerberos: AES only' ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Kerberos\Parameters' 'SupportedEncryptionTypes') -eq 2147483640)

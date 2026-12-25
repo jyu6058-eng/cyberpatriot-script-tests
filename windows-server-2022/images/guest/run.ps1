@@ -27,8 +27,14 @@ Log "=== boot at $($os.LastBootUpTime) | $($os.Caption) build $($os.BuildNumber)
 $bugcheck = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -MaxEvents 3 -ErrorAction SilentlyContinue
 foreach ($b in $bugcheck) { Log "  earlier BLUE SCREEN: $($b.TimeCreated) $($b.Message -replace '\s+', ' ' | Select-Object -First 1)" }
 
+# SYSTEM has no Desktop folder, so the scripts would put their reports and backups in AppData. Make both folders,
+# only for the SYSTEM account's own profile, so that everything lands in one place that collect.py reads.
+$sysProfile = Join-Path $env:SystemRoot 'System32\config\systemprofile'
+foreach ($d in 'Desktop', 'AppData\Local') { New-Item -ItemType Directory -Path (Join-Path $sysProfile $d) -Force | Out-Null }
 $sysDesk = [Environment]::GetFolderPath('Desktop')
-if (-not $sysDesk -or -not (Test-Path $sysDesk)) { $sysDesk = Join-Path $env:PUBLIC 'Desktop' }   # same fallback the scripts use as SYSTEM
+if (-not $sysDesk -or -not (Test-Path $sysDesk)) { $sysDesk = Join-Path $sysProfile 'AppData\Local' }   # same fallback the scripts use
+Log "reports and backups go to $sysDesk"
+$results = Join-Path $out 'exitcodes.txt'      # tag|exit code|allowed codes|ok, REFUSED or UNEXPECTED|script (images/check.py reads it)
 $empty = Join-Path $base 'empty.txt'
 if (-not (Test-Path $empty)) { Set-Content -Path $empty -Value '' }
 
@@ -216,9 +222,18 @@ function Probe([string]$tag) {
     $L | Where-Object { $_ -match '^http|^Invoke|^ports that|^ssh settings' } | ForEach-Object { Log "  [$tag] $_" }
 }
 
-function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '') {
-    $code = "$prelude & ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
-    $enc  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+# Compares an exit code with the codes that are normal for this step and writes the result down for the host
+function Save-Result([string]$tag, [string]$code, [int[]]$allowed, [string]$script) {
+    $refusal = @{ 'Audit.ps1' = 1; 'Harden.ps1' = 3; 'Users.ps1' = 1; 'Cleanup.ps1' = 1 }[$script]
+    $verdict = if ($os.ProductType -eq 1 -and $refusal) { if ($code -eq "$refusal") { 'REFUSED' } else { 'UNEXPECTED' } }   # these scripts are for servers and stop on Windows 10/11
+               elseif (@($allowed | ForEach-Object { "$_" }) -contains $code) { 'ok' } else { 'UNEXPECTED' }
+    Add-Content -Path $results -Value "$tag|$code|$($allowed -join ',')|$verdict|$script" -Encoding ASCII
+    if ($verdict -ne 'ok') { Log "  $verdict exit code $code from $tag (normal: $($allowed -join ', '))" }
+}
+
+function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$minutes, [string]$prelude = '', [int[]]$allowed = @(0)) {
+    $command = "$prelude & ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $scriptArgs"
+    $enc  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $t0 = Get-Date
     Log "running $script $scriptArgs (limit $minutes min)"
     # Same executable as this process: cptest-powershell.exe when the image hijacks powershell.exe with an IFEO debugger
@@ -227,12 +242,15 @@ function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$mi
         -RedirectStandardOutput "$out\$tag.console.txt" -RedirectStandardError "$out\$tag.err.txt" `
         -RedirectStandardInput $empty -NoNewWindow -PassThru
     $null = $p.Handle
-    if (-not $p.WaitForExit($minutes * 60000)) {
+    $timedOut = -not $p.WaitForExit($minutes * 60000)
+    if ($timedOut) {
         Log "$tag TIMED OUT after $minutes min - killing"
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     }
-    Log ('{0} finished in {1:n1} min, exit code {2}' -f $tag, ((Get-Date) - $t0).TotalMinutes, $p.ExitCode)
-    if ($p.ExitCode -ne 0) {
+    $code = if ($timedOut) { 'timeout' } else { "$($p.ExitCode)" }
+    Log ('{0} finished in {1:n1} min, exit code {2}' -f $tag, ((Get-Date) - $t0).TotalMinutes, $code)
+    Save-Result $tag $code $allowed $script
+    if ($code -ne '0') {
         # A script that stops with no error text was probably killed. Defender is the usual suspect once Harden turns it on.
         Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1116, 1117, 1121; StartTime = $t0 } -MaxEvents 6 -ErrorAction SilentlyContinue |
             ForEach-Object { Log ("  Defender event {0} at {1:T}: {2}" -f $_.Id, $_.TimeCreated, (($_.Message -split "`r?`n" | Where-Object { $_ -match 'Name:|Path:|Process Name:|Action:' }) -join ' ' -replace '\s+', ' ')) }
@@ -244,11 +262,11 @@ function Run-Script([string]$tag, [string]$script, [string]$scriptArgs, [int]$mi
         Set-Content "$out\$tag.err.txt" ($errs -join "`r`n")
     }
     Get-Content "$out\$tag.err.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -match '\S' } | Select-Object -First 3 | ForEach-Object { Log "  stderr: $_" }
-    Select-String -Path "$out\$tag.console.txt" -Pattern 'DONE:|README:' -ErrorAction SilentlyContinue | Select-Object -Last 2 | ForEach-Object { Log "  $($_.Line.Trim())" }
+    Select-String -Path "$out\$tag.console.txt" -Pattern 'DONE:|README:|HELD BACK|STOPPED' -ErrorAction SilentlyContinue | Select-Object -Last 12 | ForEach-Object { Log "  $($_.Line.Trim())" }
 }
 
 function Save-Audit([string]$name) {
-    $r = Get-ChildItem $sysDesk, "$env:PUBLIC\Desktop", "$env:SystemRoot\System32" -Filter 'CP-Audit-*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+    $r = Get-ChildItem $sysDesk, "$sysProfile\AppData\Local", "$env:PUBLIC\Desktop", "$env:SystemRoot\System32" -Filter 'CP-Audit-*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($r) { Move-Item $r.FullName "$out\$name.txt" -Force; Log "saved $name.txt" }
     else { Copy-Item "$out\$name.console.txt" "$out\$name.txt" -ErrorAction SilentlyContinue; Log "report file not found - using the console output as $name.txt" }
 }
@@ -260,8 +278,8 @@ function Save-Services([string]$tag) {
 
 # A simple stand-in for a student: picks every [!] item in Cleanup's lists and nothing marked [?], and confirms.
 $flaggedOnly = 'function global:Read-Host { param([string]$Prompt) $a = if ($Prompt -match "which\? Numbers") { "flagged" } elseif ($Prompt -match "\[y/N\]") { "y" } else { "" }; Write-Host "$Prompt -> $a"; $a };'
-# Users.ps1 asks before each change; this says yes to everything it proposes from the README list
-$yesToAll    = 'function global:Read-Host { param([string]$Prompt) Write-Host "$Prompt -> y"; "y" };'
+# Users.ps1 asks before each change; this says yes to everything it proposes from the README list, and deletes the users that are not on it
+$yesToAll    = 'function global:Read-Host { param([string]$Prompt) $a = if ($Prompt -match "delete = remove") { "delete" } else { "y" }; Write-Host "$Prompt -> $a"; $a };'
 function Get-KeepArg {
     $words = if (Test-Path "$base\keep.txt") { @((Get-Content "$base\keep.txt" -Raw) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() }
     $words = @($words) + 'CPTestRunner' + 'C:\cptest\'   # this test's own service and folder
@@ -297,13 +315,25 @@ function Close-UpdateNet {
     Log '  update proxy off'
 }
 function Show-Updates([string]$tag) { Get-Content "$out\$tag.console.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s+(done|FAILED): |^  \[!\]|up to date|^PREVIEW|^RESTART' } | Select-Object -First 40 | ForEach-Object { Log "  $($_.Trim())" } }
+# Numbers the README gives for the password and lockout policy, as Harden parameters ("at least 10" is not an exact number and is left out)
+function Get-ReadmeNumbers([string]$text) {
+    $a = ''
+    foreach ($r in @('MinPasswordLength', 'minimum password length', 8, 14), @('MaxPasswordAge', 'maximum password age', 1, 999), @('MinPasswordAge', 'minimum password age', 0, 998), @('PasswordHistory', '(?:enforce )?password history', 1, 24),
+                   @('LockoutThreshold', '(?:account )?lockout threshold', 1, 999), @('LockoutDuration', '(?:account )?lockout duration', 0, 99999), @('LockoutReset', 'reset (?:account )?lockout counter(?: after)?', 1, 99999)) {
+        $m = [regex]::Match($text, "(?i)\b$($r[1])\s*(?:(?:must|should|needs to)\s+)?(?:be\s+)?(?:set\s+)?(?:to|is|=|:|of)?\s*(?:exactly\s+)?(\d{1,5})\b")
+        if ($m.Success -and [int]$m.Groups[1].Value -ge $r[2] -and [int]$m.Groups[1].Value -le $r[3]) { $a += " -$($r[0]) $($m.Groups[1].Value)" }
+    }
+    return $a
+}
+# This is a throwaway copy of a practice image and the console is always reachable, so every question Harden would ask is answered yes.
+$hardenArgs = '-ReviewedRequirements -ReviewedFirewallRisk -ReviewedPasswordAge -AllowDomainChanges' + (Get-ReadmeNumbers "$(Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue)")
 
 $steps = @(
     @{ n = 'snap-boot';     a = { Save-Services 'boot'; Snap 'boot'; Probe 'boot' } }
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
-    @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
+    @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' $hardenArgs 30 -allowed 0, 2; Save-Services 'after-harden' } }
     @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
     @{ n = 'reboot';        a = { Log 'rebooting (Harden asks for a reboot)'; $script:rebooting = $true } }
     @{ n = 'snap-reboot';   a = { Save-Services 'after-reboot'; Snap 'after-reboot'; Probe 'after-reboot' } }
@@ -311,16 +341,16 @@ $steps = @(
     @{ n = 'cleanup';       a = { Run-Script 'cleanup' 'Cleanup.ps1' "-Apply -ScanMinutes 12 $(Get-KeepArg)" 50 $flaggedOnly } }
     @{ n = 'snap-cleanup';  a = { Start-Sleep 300; Save-Services 'after-cleanup'; Snap 'after-cleanup' } }
     # A second Harden, because a planted task that ran until Cleanup may have switched settings back
-    @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "-SkipFeatures$(if ((Get-Content "$base\readme.txt" -Raw -ErrorAction SilentlyContinue) -match '(?i)minimum password length to exactly (\d+)') { " -MinPasswordLength $($Matches[1])" })" 30 } }
+    @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "$hardenArgs -SkipFeatures" 30 -allowed 0, 2 } }
     @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
-    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
+    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords -AllowDomainChanges" 15 $yesToAll -allowed 0, 2 } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' '-Apply -Minutes 110' 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
     @{ n = 'reboot-updates'; a = { Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
     @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
-    @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
+    @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true; Add-Content -Path $results -Value 'finished|0|0|ok|' -Encoding ASCII } }
 )
 
 # Control run: the same image, restarted without running any script, to tell our effects from the image's own
@@ -336,7 +366,7 @@ elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $up
 $idx = 0; $tries = 0
 if (Test-Path $state) { $p = (Get-Content $state -Raw).Trim() -split '\s+'; $idx = [int]$p[0]; $tries = [int]$p[1] }
 if ($idx -ge $steps.Count) { Log 'state says finished; removing hook'; & sc.exe delete CPTestRunner | Out-Null; Stop-Computer -Force; exit }
-if ($tries -ge 2) { Log "step $($steps[$idx].n) was interrupted twice - skipping it"; $idx++; $tries = 0 }
+if ($tries -ge 2) { Log "step $($steps[$idx].n) was interrupted twice - skipping it"; Add-Content -Path $results -Value "$($steps[$idx].n)|interrupted||UNEXPECTED|" -Encoding ASCII; $idx++; $tries = 0 }
 if ($idx -gt 0 -and $tries -gt 0) { Log "resuming: step $($steps[$idx].n) was interrupted (crash or reboot), retrying" }
 
 Mount-UserHive

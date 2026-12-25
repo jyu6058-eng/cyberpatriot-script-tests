@@ -1,17 +1,60 @@
 name: Windows Server 2022 scripts test
 
-# The Server 2022 set in windows-server-2022/. The general Windows scripts have their own test (windows-script-test.yml),
-# which also tests Update.ps1.
+# The Server 2022 set in windows-server-2022/. The general Windows scripts have their own test (windows-script-test.yml).
 on:
   push:
     branches: [main]
-    paths: ['windows-server-2022/**', 'scripts/Update.ps1', '.github/workflows/windows-server-2022-test.yml']
+    paths: ['windows-server-2022/**', '.github/workflows/windows-server-2022-test.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  offline:
+    # Runs functions and whole sections of the scripts against stand-ins, so also what needs a domain controller. Changes nothing.
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+        working-directory: windows-server-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline tests in Windows PowerShell 5.1
+        run: |
+          $bad = @()
+          foreach ($t in Get-ChildItem tests\mock-*.ps1 | Sort-Object Name) {
+            "== $($t.Name)"
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $t.FullName
+            if ($LASTEXITCODE) { $bad += "$($t.Name) (exit code $LASTEXITCODE)" }
+          }
+          if ($bad.Count) { throw "failed: $($bad -join ', ')" }
+      - name: Result check of the practice image test
+        run: |
+          python tests\test_images.py
+          if ($LASTEXITCODE) { throw 'images/check.py or images/verdict.py is wrong' }
+
+  update:
+    # Update.ps1 with old Mozilla programs, on the open internet of a throwaway VM
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows-server-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update.ps1 preview, apply, and again
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\run-update.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update-reports
+          path: windows-server-2022/out/
+
   ssh:
     # A real SSH server must still let the right people in after Harden and Cleanup.
     runs-on: windows-2022
@@ -21,10 +64,6 @@ jobs:
         working-directory: windows-server-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Update.ps1 must be the same file as in scripts/
-        shell: powershell
-        run: |
-          if ((Get-FileHash scripts\Update.ps1).Hash -ne (Get-FileHash ..\scripts\Update.ps1).Hash) { throw 'The two Update.ps1 files differ. Copy the newer one over the other.' }
       - name: Sign in over SSH before and after the scripts
         shell: powershell
         run: |
@@ -103,10 +142,25 @@ jobs:
           .\tests\run-users.ps1 -Apply 6>&1 | Tee-Object -FilePath out\users-apply.txt
           $global:LASTEXITCODE = 0
 
+      - name: Harden.ps1 holds back only the maximum password age while a web site has an old password
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          function Policy([string]$name) {
+            $f = Join-Path $env:TEMP "$([guid]::NewGuid()).inf"; secedit /export /cfg $f /areas SECURITYPOLICY /quiet | Out-Null
+            $m = [regex]::Match((Get-Content $f -Raw), "(?m)^$name\s*=\s*(-?\d+)"); Remove-Item $f; [int]$m.Groups[1].Value
+          }
+          function Age { "$((Get-LocalUser webuser -ErrorAction SilentlyContinue).PasswordLastSet)" }
+          $r = [ordered]@{ MaxAgeBefore = Policy 'MaximumPasswordAge'; PasswordAgeBefore = Age }
+          & .\scripts\Harden.ps1 -ReviewedRequirements -ReviewedFirewallRisk 6>&1 | Tee-Object -FilePath out\harden-held.txt
+          $r.Exit = $LASTEXITCODE; $r.MaxAge = Policy 'MaximumPasswordAge'; $r.MinLength = Policy 'MinimumPasswordLength'; $r.PasswordAge = Age
+          $r | ConvertTo-Json | Set-Content out\held.json
+          $global:LASTEXITCODE = 0
+
       - name: Harden.ps1
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
-          & .\scripts\Harden.ps1 6>&1 | Tee-Object -FilePath out\harden-1.txt
+          & .\scripts\Harden.ps1 -ReviewedRequirements -ReviewedFirewallRisk -ReviewedPasswordAge 6>&1 | Tee-Object -FilePath out\harden-1.txt
+          Add-Content out\codes.txt "harden-1 $LASTEXITCODE"
           $global:LASTEXITCODE = 0
 
       - name: Harden.ps1 again with -ExploitProtection (should not redo work)
@@ -118,14 +172,18 @@ jobs:
           # ... and the Event Log's registry key closed to everyone but SYSTEM
           $ev = 'SYSTEM\CurrentControlSet\Services\EventLog'
           "$((Get-Acl "HKLM:\$ev").Sddl)`r`n$((Get-Acl "HKLM:\$ev\Security").Sddl)`r`n$((Get-Acl "HKLM:\$ev\System").Sddl)" | Set-Content out\evkey-stock.txt
-          # ... and the firewall service's key, the same way as on that image
+          # ... and the firewall service's key, the same way as on that image. The undo script of the last run closes it, so that is tested too.
           "$((Get-Acl $m).Sddl)`r`n$((Get-Acl "$m\Parameters").Sddl)`r`n$((Get-Acl "$m\Security").Sddl)" | Set-Content out\mpskey-stock.txt
-          $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\MpsSvc', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions')
-          $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm('D:PAI(A;CIIO;KA;;;CO)(A;CI;KA;;;SY)(A;CI;KR;;;AC)', 'Access'); $k.SetAccessControl($acl); $k.Close()
-          "an administrator may still read it: $([bool](Get-Item $m -ErrorAction SilentlyContinue))"
+          function Newest { (Get-ChildItem "$([Environment]::GetFolderPath('Desktop'))\CP-Backup-*" | Sort-Object Name | Select-Object -Last 1).FullName }
+          New-Item -ItemType Directory -Force out\undo-key | Out-Null; Copy-Item "$(Newest)\undo-registry.ps1" out\undo-key
+          "SYSTEM\CurrentControlSet\Services\MpsSvc`r`nD:PAI(A;CIIO;KA;;;CO)(A;CI;KA;;;SY)(A;CI;KR;;;AC)" | Set-Content out\undo-key\key-MpsSvc-before.txt
+          .\out\undo-key\undo-registry.ps1 6>&1 | Tee-Object -FilePath out\undo-key\said.txt
+          "an administrator may still read it: $([bool](Get-Item $m -ErrorAction SilentlyContinue))" | Tee-Object -FilePath out\mpskey-closed.txt
           $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ev, 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions')
           $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm('D:PAI(A;CI;KA;;;SY)', 'Access'); $k.SetAccessControl($acl); $k.Close()
-          & .\scripts\Harden.ps1 -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
+          & .\scripts\Harden.ps1 -ReviewedRequirements -ReviewedFirewallRisk -ReviewedPasswordAge -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
+          Add-Content out\codes.txt "harden-2 $LASTEXITCODE"
+          Copy-Item "$(Newest)\key-MpsSvc-before.txt" out\mpskey-saved.txt -ErrorAction SilentlyContinue
           $global:LASTEXITCODE = 0
 
       - name: Audit.ps1 after (-Quick)

@@ -88,6 +88,13 @@ jobs:
             size: 9629505769
             extra_scoring: ''
             keep: active directory,dns,rdp,ssh
+          - key: chocolate-factory
+            row: 24
+            title: CHOCOLATE FACTORY (Server 2022)
+            drive_id: 1N87xlGHyOJjFCIElEP6Bh089k7nuzrJW
+            size: 8064984793
+            extra_scoring: ''
+            keep: filezilla,ftp,ssh,openssh
           # Windows images recommended in akshayrohatgi.com "How To Win CyberPatriot"
           - key: my-little-pony
             row: blog
@@ -160,3 +167,25 @@ jobs:
           name: image-${{ matrix.key }}
           path: windows-server-2022/out/${{ matrix.key }}
           if-no-files-found: warn
+
+      - name: Upload the one-line result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.key }}
+          path: windows-server-2022/out/${{ matrix.key }}/result.txt
+          if-no-files-found: warn
+
+  verdict:
+    # A skipped image is a green job. This one fails when no image was tested at all.
+    name: was anything tested?
+    needs: image
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+      - run: mkdir -p results && python3 windows-server-2022/images/verdict.py results

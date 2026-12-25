@@ -72,7 +72,7 @@ README's critical services after `-Keep`:
     .\Cleanup.ps1                      # preview, start here
     .\Cleanup.ps1 -Apply -Keep rdp,ssh
 
-It is the same file as in `windows-server-2022/`. `tests/run-cleanup-basic.ps1` tests it here on Server 2022 and Windows 11.
+The version in `windows-server-2022/` differs: it has more safeguards for servers. `tests/run-cleanup-basic.ps1` tests this one on Server 2022 and Windows 11.
 
 `tests/run-update.ps1` tests `Update.ps1` on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
 Windows updates it installs only Defender's own, because the others need a restart. `tests/update-open.ps1` checks offline
