@@ -187,7 +187,7 @@ if ($pwFile) {
         } catch { $ok = $false }
     }
     $lines = [regex]::Match((((Get-Help .\scripts\Users.ps1).description | ForEach-Object { $_.Text }) -join "`n"),'(?s)\$name = ''akim''.*?\$secret\)\.Password').Value
-    $shown = try { @(& ([scriptblock]::Create($lines))) } catch { @() }
+    $shown = @(try { & ([scriptblock]::Create($lines)) } catch { })
     Rec 'Users.ps1' 'The lines in the help show the new password of akim' ($shown.Count -eq 1 -and "$($shown[0])".Length -eq 24)
     Rec 'Users.ps1' 'No empty recovery file stays behind' (-not (Get-ChildItem ([Environment]::GetFolderPath('LocalApplicationData')) -Filter 'CP-account-recovery-*.jsonl' | Where-Object { $_.Length -eq 0 }))
     Rec 'Users.ps1' 'Each verified password has a recoverable protected record' ($ok -and $names.Count -gt 0)
