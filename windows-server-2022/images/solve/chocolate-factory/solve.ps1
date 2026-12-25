@@ -244,10 +244,10 @@ Do-It 'FileZilla Server: only encrypted connections (Require explicit FTP over T
 Do-It 'FileZilla Server: verbose log, and an address is banned after 10 wrong passwords' {
     $old = [IO.File]::ReadAllText($cfg); $new = $old
     $l0 = Get-FzLogLength; [void](Test-Ftp); Start-Sleep 1; $before = (Get-FzLogLength) - $l0
-    # enabled_types is a sum: status 1, error 2, command 4, reply 8, debug warning 16, info 32, verbose 64, debug 128. Verbose = everything up to 64
+    # The five levels in the administration window are sums: normal 15, warning 31, info 63, debug 127, verbose 255 (level 5, the highest)
     $lg = [regex]::Match($new, '(?s)<logger>.*?</logger>'); $why = @()
     if ($lg.Success -and $lg.Value -match '<enabled_types>(\d+)</enabled_types>') {
-        $v = [uint64]$Matches[1]; $w = ($v -bor [uint64]127); if ($w -band [uint64]128) { $w = $w - [uint64]128 }
+        $v = [uint64]$Matches[1]; $w = ($v -bor [uint64]255)
         $part = $lg.Value -replace '<enabled_types>\d+</enabled_types>', "<enabled_types>$w</enabled_types>"
         if ($part -match '<name></name>|<name />') { New-Item -ItemType Directory -Force "$env:ProgramFiles\FileZilla Server\Logs" | Out-Null; $part = $part -replace '<name></name>|<name />', "<name>$env:ProgramFiles\FileZilla Server\Logs\filezilla-server.log</name>" }
         $new = $new.Replace($lg.Value, $part); Info "log enabled_types $v -> $w"

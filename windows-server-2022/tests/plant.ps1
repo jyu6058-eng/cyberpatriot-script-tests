@@ -548,9 +548,18 @@ Plant 'missed-points' {
 Plant 'ssh-settings' {
     $d = "$env:ProgramData\ssh"; if (Test-Path "$d\sshd_config") { throw 'this machine has its own sshd_config' }
     New-Item -ItemType Directory -Force $d | Out-Null
-    Set-Content "$d\sshd_config" '#LogLevel INFO', 'Port 223', 'PermitRootLogin yes', 'Subsystem sftp sftp-server.exe'
+    Set-Content "$d\sshd_config" '#LogLevel INFO', 'Port 223', 'PermitRootLogin yes', 'PermitUserEnvironment yes', 'Banner __PROGRAMDATA__/ssh/ci-banner.txt', 'Subsystem sftp sftp-server.exe'      # Chocolate Factory: the last two, and Everyone may write
+    Set-Content "$d\ci-banner.txt" 'Welcome! New here? Sign in as guide, password: Wonka-Test-1'
+    icacls.exe "$d\sshd_config" /grant '*S-1-1-0:F' | Out-Null
     Set-Content "$d\administrators_authorized_keys" 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICItestonly svc-mgmt@salem'
 }
+Plant 'filezilla' {
+    # Chocolate Factory: FileZilla Server shared the whole drive next to the README's folder. Only the settings files, not the program.
+    $d = "$env:ProgramData\filezilla-server"; New-Item -ItemType Directory -Force $d | Out-Null
+    Set-Content "$d\users.xml" '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', '<filezilla xmlns="https://filezilla-project.org">', "`t<user name=`"&lt;system user>`" enabled=`"true`">", "`t`t<mount_point tvfs_path=`"/readme`" access=`"0`" native_path=`"`" new_native_path=`"C:\Shares\Training`" recursive=`"1`" flags=`"0`" />", "`t`t<mount_point tvfs_path=`"/sys`" access=`"1`" native_path=`"`" new_native_path=`"C:\`" recursive=`"2`" flags=`"0`" />", "`t</user>", '</filezilla>'
+    Set-Content "$d\settings.xml" '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', '<filezilla xmlns="https://filezilla-project.org"><logger><enabled_types>15</enabled_types></logger><ftp_server>', "<listener>`n<address>0.0.0.0</address>`n<port>2121</port>`n<tls_mode>0</tls_mode>`n</listener>", '</ftp_server></filezilla>'
+}
+Plant 'loose-miner' { New-Exe 'C:\Program Files\XMRigCI\xmrig.exe' 'return 0;' 'Xmr'; Set-Content 'C:\Program Files\XMRigCI\config.json' '{}' }
 Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json

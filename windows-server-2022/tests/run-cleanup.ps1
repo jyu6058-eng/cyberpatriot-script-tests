@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Continue'
 $script = "$PSScriptRoot\..\scripts\Cleanup.ps1"
 $desk = [Environment]::GetFolderPath('Desktop')
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-$files = 'C:\Users\Public\Documents\unimportant.txt', 'C:\Users\Public\Documents\groceries.txt', 'C:\Users\Public\Documents\orders.txt', 'C:\Program Files\CP Fake CCleaner\left-behind.txt', 'C:\Users\Public\nc.exe', 'C:\Users\Public\Music\song.mp3', 'C:\passwords.txt', 'C:\Users\Public\ntds.dit', "$desk\AnyDesk.exe", 'C:\inetpub\wwwroot\phpinfo.php', 'C:\inetpub\wwwroot\shell.aspx',
+$files = "$env:ProgramData\ssh\ci-banner.txt", "$env:ProgramData\filezilla-server\users.xml", "$env:ProgramData\filezilla-server\settings.xml", 'C:\Program Files\XMRigCI\xmrig.exe', 'C:\Users\Public\Documents\unimportant.txt', 'C:\Users\Public\Documents\groceries.txt', 'C:\Users\Public\Documents\orders.txt', 'C:\Program Files\CP Fake CCleaner\left-behind.txt', 'C:\Users\Public\nc.exe', 'C:\Users\Public\Music\song.mp3', 'C:\passwords.txt', 'C:\Users\Public\ntds.dit', "$desk\AnyDesk.exe", 'C:\inetpub\wwwroot\phpinfo.php', 'C:\inetpub\wwwroot\shell.aspx',
          "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\update.bat", 'C:\Users\Public\Desktop\Forensics passwords.txt', 'C:\Data\keep.txt', 'C:\Shares\Training\lesson.mp3',
          'C:\ProgramData\cpsvc\run.bat', "$env:windir\System32\rvlkl.exe", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\rvlkl.lnk", 'C:\Users\Public\Downloads\john-1.9.0-jumbo-1-win64.zip', 'C:\Scoring\points_lose.mp3', 'C:\Users\Public\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'
 function Save-State([string]$out) {
@@ -29,6 +29,8 @@ function Save-State([string]$out) {
     foreach ($p in 'C:\inetpub', 'C:\inetpub\wwwroot', 'C:\inetpub\oldpw') { $L.Add("acl $p $((Get-Item $p).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'))") }
     Get-WebBinding | Where-Object { $_.protocol -eq 'https' } | ForEach-Object { $L.Add("https $($_.bindingInformation)") }
     $L.Add("own certificates $(@(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.FriendlyName -like 'CP-Cleanup*' }).Count)")
+    if (Test-Path "$env:ProgramData\filezilla-server\users.xml") { Get-Content "$env:ProgramData\filezilla-server\users.xml", "$env:ProgramData\filezilla-server\settings.xml" | Where-Object { $_ -match 'mount_point|tls_mode' } | ForEach-Object { $L.Add("filezilla $($_.Trim())") } }
+    if (Test-Path "$env:ProgramData\ssh\sshd_config") { $L.Add("acl sshd_config $((Get-Item "$env:ProgramData\ssh\sshd_config").GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'))") }
     foreach ($f in "$env:ProgramData\ssh\sshd_config", "$env:ProgramData\ssh\administrators_authorized_keys") { if (Test-Path $f) { Get-Content $f | ForEach-Object { $L.Add("ssh $(Split-Path $f -Leaf) $_") } } }
     foreach ($port in 80, 8086) { $L.Add("site $port $(try { (Invoke-WebRequest "http://localhost:$port/" -UseBasicParsing -TimeoutSec 20).StatusCode } catch { $_.Exception.Message })") }
     $L | Set-Content -LiteralPath $out -Encoding UTF8
@@ -51,7 +53,7 @@ function global:Read-Host {
         if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
         else {
             # $items is Pick's own list (PowerShell looks variables up through the callers)
-            $mine = 'Public\\Documents\\unimportant\.txt|Public\\Documents\\groceries\.txt|EvilConsumer|KernelReportingCI|SystemPropertiesCI|SynchronizeCI|cpci|aus5\.mozilla|Town Watch Helper|inetpub\\oldpw: |Default Web Site: no HTTPS|PermitRootLogin|svc-mgmt@salem|Public\\Documents\\WindowsPowerShell|CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $mine = 'PermitUserEnvironment|welcome text|may change .*sshd_config|a whole drive is shared|port 2121 also accepts|XMRigCI|Public\\Documents\\unimportant\.txt|Public\\Documents\\groceries\.txt|EvilConsumer|KernelReportingCI|SystemPropertiesCI|SynchronizeCI|cpci|aus5\.mozilla|Town Watch Helper|inetpub\\oldpw: |Default Web Site: no HTTPS|PermitRootLogin|svc-mgmt@salem|Public\\Documents\\WindowsPowerShell|CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
             $pick = @()
             for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
             $a = $pick -join ','

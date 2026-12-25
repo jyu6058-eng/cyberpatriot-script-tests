@@ -1564,6 +1564,13 @@ if (Test-Path $sshd) {
     foreach ($l in $cfg) { Info "    $l" }
     if ($cfg -match '^\s*PermitEmptyPasswords\s+yes') { Flag 'sshd: PermitEmptyPasswords yes' }
     if ($cfg -match '^\s*StrictModes\s+no') { Flag 'sshd: StrictModes no' }
+    if ($cfg -match '^\s*PermitUserEnvironment\s+(?!no\s*$)\S') { Flag 'sshd: PermitUserEnvironment is not no (a user can change how the server runs programs)' }
+    $bl = @($cfg | Where-Object { $_ -match '^\s*Banner\s+\S' } | Select-Object -First 1)
+    if ($bl.Count) {
+        $bf = ($bl[0] -replace '^\s*Banner\s+', '').Trim().Trim('"') -replace '__PROGRAMDATA__', $env:ProgramData -replace '/', '\'
+        if ($bf -ne 'none' -and (Test-Path -LiteralPath $bf)) { $bt = "$(Get-Content -LiteralPath $bf -Raw)"; if ($bt -match '(?i)\b(pass(word|wd|phrase)?|pwd)\b|\b(login|user(name)?|credentials?)\s*[:=]') { Flag "sshd: the welcome text $bf shows sign-in data to everybody: $(($bt -replace '\s+', ' ').Trim())" } else { Info "    welcome text ${bf}: $(($bt -replace '\s+', ' ').Trim())" } }
+    }
+    Show-WriteAces $sshd ''
     if (-not ($cfg -match '^\s*(AllowUsers|AllowGroups)\s')) { Check 'sshd: no AllowUsers/AllowGroups line, so every account can try to log in' }
     if ($cfg -match '^\s*PasswordAuthentication\s+yes') { Check 'sshd: password logins allowed (fine unless the README wants keys only)' }
     if ($cfg -match '^\s*(AllowTcpForwarding|GatewayPorts|PermitTunnel)\s+yes') { Check 'sshd: forwarding/tunnelling allowed' }
@@ -1574,6 +1581,16 @@ foreach ($kf in $keyFiles) {
     if (-not (Test-Path -LiteralPath $kf)) { continue }
     $keys = @(Get-Content -LiteralPath $kf | Where-Object { $_ -match '^\s*(ssh-|ecdsa-|sk-)' })
     Check ("SSH keys that can log in: {0} ({1} key(s): {2})" -f $kf, $keys.Count, (($keys | ForEach-Object { ($_ -split '\s+')[-1] }) -join ', '))
+}
+
+foreach ($x in 'users.xml', 'groups.xml') {
+    foreach ($fd in "$env:ProgramData\filezilla-server", "$env:windir\System32\config\systemprofile\AppData\Local\filezilla-server") {
+        if (-not (Test-Path -LiteralPath "$fd\$x")) { continue }
+        foreach ($m in [regex]::Matches([IO.File]::ReadAllText("$fd\$x"), '<mount_point\b[^>]*>')) {
+            $mp = [regex]::Match($m.Value, 'native_path="([^"]+)"').Groups[1].Value; $ml = "FileZilla Server shares $mp as $([regex]::Match($m.Value, 'tvfs_path="([^"]*)"').Groups[1].Value)"
+            if ($mp -match '^[A-Za-z]:[\\/]?$') { Flag "$ml   (a whole drive! Chocolate Factory had this)" } else { Check "$ml   (does the README want this folder?)" }
+        }
+    }
 }
 
 if (Get-Service W3SVC) {

@@ -55,6 +55,10 @@ $detect = @(
     ,@('task-hidden','Hidden scheduled task (Tarrask)','Hidden task: \\GhostTask',$false,'b')
     ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','\[!\] .*KernelReportingCI',$false,'b')
     ,@('vbs-ms-task','Script in a Microsoft task','\[!\] .*SynchronizeCI',$false,'b')
+    ,@('filezilla','FileZilla shares a whole drive','\[!\] FileZilla Server shares C:',$false,'b')
+    ,@('ssh-settings','sshd: PermitUserEnvironment','sshd: PermitUserEnvironment is not no',$false,'b')
+    ,@('ssh-settings','sshd: password in the welcome text','sshd: the welcome text .*shows sign-in',$false,'b')
+    ,@('ssh-settings','sshd_config: Everyone may write','\[!\] .*sshd_config: Everyone has',$false,'b')
     ,@('text-secrets','Text file with card numbers','\[!\] .*unimportant\.txt',$false,'b')
     ,@('text-secrets','Text file with a password','\[\?\] .*groceries\.txt',$false,'b')
     ,@('wmi-persistence','WMI event filter',"WMI filter 'EvilFilter'",$false,'b')
@@ -471,6 +475,11 @@ if ($ran) {
         ,@('missed-points', 'Web folder: everyone can no longer write', '^acl C:\\inetpub\\oldpw .*\(A;OICI;FA;;;WD\)')
         ,@('missed-points', 'Planted PowerShell profile moved', '^file .*PowerShell_profile\.ps1 (?!missing)')
         ,@('ssh-settings', 'sshd_config: PermitRootLogin yes changed', '^ssh sshd_config PermitRootLogin yes')
+        ,@('ssh-settings', 'sshd_config: PermitUserEnvironment changed', '^ssh sshd_config PermitUserEnvironment yes')
+        ,@('ssh-settings', 'sshd_config: Everyone can no longer change it', '^acl sshd_config .*;;;WD\)')
+        ,@('filezilla', 'FileZilla: whole drive no longer shared', '^filezilla .*tvfs_path="/sys"')
+        ,@('filezilla', 'FileZilla: encryption required', '^filezilla <tls_mode>0')
+        ,@('loose-miner', 'Coin miner folder in Program Files moved', '^file .*XMRigCI\\xmrig\.exe (?!missing)')
         ,@('ssh-settings', 'SSH key removed', '^ssh administrators_authorized_keys .*svc-mgmt')
         ,@('ftp-anonymous', 'FTP anonymous login off', '^ftp anonymous True')
         ,@('ftp-anyone-write', 'FTP: everyone can no longer write', '^ftp rule Allow \* .*Write')
@@ -498,6 +507,8 @@ if ($ran) {
     if (Planted 'engine-custom') { Rec $K 'An unknown engine in C:\Scoring is recognised and left alone' ((Has $cp 'leave alone: Scoring Engine .*SCORING ENGINE') -and (Has $c2 '^service Scoring Engine Manual') -and (Has $c2 '^file C:\\Scoring\\points_lose\.mp3 (?!missing)')) }
     if (Planted 'cleanup-keylogger') { Rec $K 'Keylogger, tool archive and web shell are flagged [!], not just [?]' ((Has $cp '\[!\] .*rvlkl\.lnk') -and (Has $cp '\[!\] .*john-1\.9') -and (Has $cp '\[!\] .*shell\.aspx')) }
     if (Planted 'cleanup-leftover') { Rec $K 'Shows what the hidden script does before asking' (Has $cp 'cp-leftover-marker') }
+    if (Planted 'filezilla') { Rec $K 'FileZilla: the README folder stays shared' (Has $c2 'filezilla .*tvfs_path="/readme"') }
+    if (Planted 'ssh-settings') { Rec $K 'SSH welcome text is neutral now, and comes back with UNDO' ((@($c0 -match 'ci-banner') -join '') -ne (@($c2 -match 'ci-banner') -join '') -and (@($c0 -match 'ci-banner') -join '') -eq (@($c3 -match 'ci-banner') -join '')) }
     if (Planted 'cleanup-nsis') { Rec $K 'NSIS uninstall never opened a window to click' (-not (Has $ca 'CP Fake CCleaner (opened its own|did not finish)')) }
     if (Planted 'missed-points') {
         Rec $K 'Web sites still answer after the folder fix' ((Has $c2 '^site 80 200') -and (Has $c2 '^site 8086 200')) ((@($c2 -match '^site ')) -join ' | ')
@@ -513,7 +524,7 @@ if ($ran) {
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
     Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |filezilla |acl sshd_config |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     # a WMI trigger may not come back: Harden turns on Defender's rule against exactly that. The undo line must still be there.

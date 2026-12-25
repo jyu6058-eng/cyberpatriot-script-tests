@@ -245,6 +245,7 @@ function Get-UninstallPlan($prog) {
     $c = Split-Command $prog.Uninstall
     if ((Split-Path $c.Exe -Leaf) -match '(?i)^unins\d+\.exe$') { return @{ Exe = $c.Exe; Args = "$($c.Args) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim(); Silent = $true } }   # Inno Setup
     if ((Split-Path $c.Exe -Leaf) -ieq 'icarus.exe') { return @{ Exe = $c.Exe; Args = "$($c.Args) /silent".Trim(); Silent = $true; Window = $c.Args } }   # CCleaner 7, Avast, AVG
+    if ((Split-Path $c.Exe -Leaf) -ieq 'AnyDesk.exe') { return @{ Exe = $c.Exe; Args = '--silent --remove'; Silent = $true; Window = $c.Args } }
     if (Test-Nsis $c.Exe) { return @{ Exe = $c.Exe; Args = "$($c.Args) /S".Trim(); Silent = $true; Window = $c.Args } }
     return @{ Exe = $c.Exe; Args = $c.Args; Silent = $false }
 }
@@ -288,10 +289,7 @@ if (Want 'software') {
             for ($w = 0; $w -lt 15 -and (Test-Path -LiteralPath $home2); $w++) { Start-Sleep -Seconds 1 }
             $shared = @(Get-Programs | Where-Object { "$($_.Folder) $($_.Uninstall)" -like "*$home2\*" })
             if ((Test-Path -LiteralPath $home2) -and -not $shared.Count) {
-                if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
-                $to = Join-Path "$backup\folders" "$(Split-Path $home2 -Leaf) $(Get-Date -Format HHmmss)"
-                Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$home2\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-                Do-It "moved what the uninstaller left in $home2" { Move-Item -LiteralPath $home2 -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $home2) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $home2)"
+                Move-FolderToBackup $home2 "moved what the uninstaller left in $home2"
             }
         }
     }
@@ -361,6 +359,13 @@ function Get-NoteProblem([string]$path) {
     if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
     if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
     return ''
+}
+# A program's whole folder goes to the backup folder, so a wrong pick can be put back
+function Move-FolderToBackup([string]$path, [string]$what) {
+    if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
+    $to = Join-Path "$backup\folders" "$(Split-Path $path -Leaf) $(Get-Date -Format HHmmss)"
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$path\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Do-It $what { Move-Item -LiteralPath $path -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $path) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $path)"
 }
 function Remove-PickedFiles($picked) {
     foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
@@ -433,7 +438,14 @@ if (Want 'files') {
     }
     Say ''; Say '  Hacking tools, copied databases, web shells'
     Remove-PickedFiles (Pick @(Group-Files $tools) 'Remove')
-    if ($inPrograms.Count) { Say '    Also in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
+    if ($inPrograms.Count) { Say '    Found in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
+    # Copied there by hand, so Settings > Apps does not know them (Chocolate Factory: the coin miner XMRig)
+    $owned = @(Get-Programs | ForEach-Object { "$($_.Folder) $($_.Uninstall) $($_.Quiet)" })
+    $loose = @($inPrograms | ForEach-Object { if ($_ -match '(?i)^([A-Z]:\\Program Files(?: \(x86\))?\\[^\\]+)\\') { $Matches[1] } } | Select-Object -Unique | Where-Object { $d = $_; -not @($owned | Where-Object { $_ -like "*$d\*" -or $_ -like "*$d *" }).Count -and -not (Get-KeepWord @($d)) })
+    if ($loose.Count) {
+        Say ''; Say '  Tools in Program Files that no installed program belongs to'
+        foreach ($it in @(Pick @($loose | ForEach-Object { New-Entry "$_\   the whole folder ($((@(Get-ChildItem -LiteralPath $_ -Force -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object Name)) -join ', '))" $true $_ }) 'Remove')) { Move-FolderToBackup $it.Data "moved the folder $($it.Data)" }
+    }
     Say ''; Say '  Music and video'
     Remove-PickedFiles (Pick @(Group-Files $media) 'Remove')
     Say ''; Say '  Archives, password lists, card numbers, network captures (open each one before you decide)'
@@ -863,15 +875,30 @@ if (Want 'ssh') {
         }
     }
     if (Test-Path -LiteralPath $sshCfg) {
-        foreach ($rule in @('PermitRootLogin', 'yes', 'no'), @('PermitEmptyPasswords', 'yes', 'no'), @('StrictModes', 'no', 'yes'), @('LogLevel', 'QUIET', 'INFO'), @('HostbasedAuthentication', 'yes', 'no')) {
+        foreach ($rule in @('PermitRootLogin', 'yes', 'no'), @('PermitEmptyPasswords', 'yes', 'no'), @('StrictModes', 'no', 'yes'), @('LogLevel', 'QUIET', 'INFO'), @('HostbasedAuthentication', 'yes', 'no'), @('PermitUserEnvironment', '(?!no\s*$)\S+', 'no'), @('PermitTunnel', 'yes', 'no'), @('GatewayPorts', 'yes', 'no')) {
             foreach ($line in @(Get-Content -LiteralPath $sshCfg | Where-Object { $_ -match "^\s*$($rule[0])\s+$($rule[1])\s*$" } | Select-Object -Unique)) { $list += New-Entry "$($line.Trim())   (will be: $($rule[0]) $($rule[2]))" $true @{ Fix = 'cfg'; File = $sshCfg; Line = $line; New = "$($rule[0]) $($rule[2])" } }
         }
+        # The welcome text everybody sees before signing in (Chocolate Factory: it held an administrator's password)
+        $bl = @(Get-Content -LiteralPath $sshCfg | Where-Object { $_ -match '^\s*Banner\s+\S' } | Select-Object -First 1)
+        if ($bl.Count) {
+            $bf = ($bl[0] -replace '^\s*Banner\s+', '').Trim().Trim('"') -replace '__PROGRAMDATA__', $env:ProgramData -replace '/', '\'
+            if ($bf -notmatch '^none$' -and (Test-Path -LiteralPath $bf) -and "$(Get-Content -LiteralPath $bf -Raw)" -match '(?i)\b(pass(word|wd|phrase)?|pwd)\b|\b(login|user(name)?|credentials?)\s*[:=]') { $list += New-Entry "the welcome text $bf shows sign-in data   (will be a neutral text)" $true @{ Fix = 'banner'; File = $bf } }
+        }
+        # Who may write to sshd_config controls who can sign in
+        $wide = @((Get-Acl -LiteralPath $sshCfg).Access | Where-Object { "$($_.AccessControlType)" -eq 'Allow' -and "$($_.IdentityReference)" -match '^(Everyone|BUILTIN\\(Users|Guests)|NT AUTHORITY\\(Authenticated Users|INTERACTIVE|ANONYMOUS LOGON))$' -and "$($_.FileSystemRights)" -match 'Write|Modify|FullControl|Delete|ChangePermissions|TakeOwnership' })
+        if ($wide.Count) { $list += New-Entry "$(@($wide | ForEach-Object { "$($_.IdentityReference)" } | Select-Object -Unique) -join ', ') may change $sshCfg   (will be: only administrators)" $true @{ Fix = 'acl'; File = $sshCfg } }
     } elseif (-not $list.Count) { Say '    no OpenSSH server settings here' 'Green' }
     $picked = @(Pick $list 'Fix')
     foreach ($it in $picked) {
         $f = $it.Data.File; $old = $it.Data.Line
         if ($it.Data.Fix -eq 'key') {
             Do-It "removed the SSH key '$($it.Data.Label)'" { [IO.File]::WriteAllLines($f, [string[]]@(Get-Content -LiteralPath $f | Where-Object { $_ -ne $old })) } { @(Get-Content -LiteralPath $f | Where-Object { $_ -eq $old }).Count -eq 0 } "Add-Content -LiteralPath $(Q $f) -Value $(Q $old)"
+        } elseif ($it.Data.Fix -eq 'banner') {
+            $keepB = Join-Path $backup 'ssh-banner-before.txt'; Copy-Item -LiteralPath $f -Destination $keepB -Force
+            Do-It "SSH welcome text: neutral text in $f" { [IO.File]::WriteAllLines($f, [string[]]('This computer is for authorized use only.', 'Activity may be monitored and recorded.')) } { "$(Get-Content -LiteralPath $f -Raw)" -like 'This computer is for authorized use only*' } "Copy-Item -LiteralPath $(Q $keepB) -Destination $(Q $f) -Force"
+        } elseif ($it.Data.Fix -eq 'acl') {
+            $was = (Get-Item -LiteralPath $f).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $safe = 'D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)'
+            Do-It "sshd_config: only administrators can change it" { $a = New-Object Security.AccessControl.FileSecurity; $a.SetSecurityDescriptorSddlForm($safe, 'Access'); (Get-Item -LiteralPath $f).SetAccessControl($a) } { (Get-Item -LiteralPath $f).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access') -notmatch ';;;(WD|BU|AN|BG|IU)\)' } "`$a = New-Object Security.AccessControl.FileSecurity; `$a.SetSecurityDescriptorSddlForm($(Q $was), 'Access'); (Get-Item -LiteralPath $(Q $f)).SetAccessControl(`$a)"
         } else {
             $nw = $it.Data.New
             Do-It "sshd_config: $nw" { [IO.File]::WriteAllLines($f, [string[]]@(Get-Content -LiteralPath $f | ForEach-Object { if ($_ -eq $old) { $nw } else { $_ } })) } { $t = @(Get-Content -LiteralPath $f); $t -contains $nw -and $t -notcontains $old } "[IO.File]::WriteAllLines($(Q $f), [string[]]@(Get-Content -LiteralPath $(Q $f) | ForEach-Object { if (`$_ -ceq $(Q $nw)) { $(Q $old) } else { `$_ } }))"
@@ -920,6 +947,35 @@ if (Want 'ftp') {
                 'write' { $fu = $it.Data.User; $ff = "system.ftpServer/security/authorization/add[@users='$fu']"
                           Do-It "${sn}: '$fu' is read-only" { Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $sn -Filter $ff -Name permissions -Value 'Read' -ErrorAction Stop } { @(Get-FtpWriteRules $sn | Where-Object { "$($_.users)" -eq $fu }).Count -eq 0 } "${load}Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $(Q $sn) -Filter $(Q $ff) -Name permissions -Value $(Q $it.Data.Old)" }
             }
+        }
+    }
+}
+
+if (Want 'ftp') {
+    $fzDir = @("$env:ProgramData\filezilla-server", "$env:windir\System32\config\systemprofile\AppData\Local\filezilla-server") | Where-Object { Test-Path "$_\users.xml" } | Select-Object -First 1
+    if ($fzDir) {
+        Step 'FTP: FileZilla Server'
+        $list = @(); $mountRx = '[ \t]*<mount_point\b(?=[^>]*\b(?:new_)?native_path="[A-Za-z]:(\\|/)?")[^>]*/>\r?\n?'      # a folder that is a whole drive
+        foreach ($n in 'users.xml', 'groups.xml') {
+            $x = "$fzDir\$n"; if (-not (Test-Path -LiteralPath $x)) { continue }
+            foreach ($m in [regex]::Matches([IO.File]::ReadAllText($x), $mountRx)) { $list += New-Entry "a whole drive is shared: $([regex]::Match($m.Value, 'native_path="([A-Za-z]:[^"]*)"').Groups[1].Value) as $([regex]::Match($m.Value, 'tvfs_path="([^"]*)"').Groups[1].Value)   (will not be shared any more)" $true @{ File = $x; Old = $m.Value; New = ''; What = 'a whole drive is no longer shared' } }
+        }
+        if (Test-Path "$fzDir\settings.xml") {
+            $t = [IO.File]::ReadAllText("$fzDir\settings.xml")
+            foreach ($m in [regex]::Matches($t, '(?s)<listener>.*?</listener>')) { if ($m.Value -match '<tls_mode>0</tls_mode>') { $list += New-Entry "port $([regex]::Match($m.Value, '<port>(\d+)').Groups[1].Value) also accepts sign-ins without encryption   (will need encryption; old FTP clients stop working)" $false @{ File = "$fzDir\settings.xml"; Old = $m.Value; New = $m.Value.Replace('<tls_mode>0</tls_mode>', '<tls_mode>2</tls_mode>'); What = 'encryption required' } } }
+            if ($t -match '<enabled_types>(\d+)</enabled_types>') { Say "    log level: $(switch ([int64]$Matches[1]) { 0 { 'off' } 15 { 'normal' } 31 { 'warning' } 63 { 'info' } 127 { 'debug' } 255 { 'verbose' } default { $_ } })   (Administer FileZilla Server > Server > Configure > Logging, if the README wants another one)" 'DarkGray' }
+        }
+        $fzSvc = Get-Service filezilla-server -ErrorAction SilentlyContinue
+        # Changes one file while the server is stopped; the old file comes back when the server does not run afterwards
+        $setFz = { param($file, $text) $on = $fzSvc -and "$((Get-Service filezilla-server).Status)" -eq 'Running'; if ($on) { Stop-Service filezilla-server -Force -ErrorAction Stop }
+                   try { [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false)) } finally { if ($on) { Start-Service filezilla-server -ErrorAction Stop; Start-Sleep -Seconds 3 } }
+                   if ($on -and "$((Get-Service filezilla-server).Status)" -ne 'Running') { throw 'FileZilla Server does not run any more' } }
+        foreach ($it in @(Pick $list 'Fix')) {
+            $f = $it.Data.File; $old = $it.Data.Old; $nw = $it.Data.New; $keepF = Join-Path $backup "filezilla-$(Get-Date -Format HHmmssfff)-$(Split-Path $f -Leaf)"; Copy-Item -LiteralPath $f -Destination $keepF -Force
+            Do-It "FileZilla Server: $($it.Data.What)" {
+                $t = [IO.File]::ReadAllText($f); $t2 = $t.Replace($old, $nw); [void][xml]$t2
+                try { & $setFz $f $t2 } catch { $e = $_.Exception.Message; & $setFz $f $t; throw "old settings put back: $e" }
+            } { -not [IO.File]::ReadAllText($f).Contains($old) } "Stop-Service filezilla-server -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath $(Q $keepF) -Destination $(Q $f) -Force; Start-Service filezilla-server -ErrorAction SilentlyContinue"
         }
     }
 }
