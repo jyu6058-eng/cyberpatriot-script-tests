@@ -1,6 +1,6 @@
 # The New York Times: answer key
 
-**Score reached: 82 of 100, 40 of 50 items, no penalty.** The five scripts alone reach 35. Checked by running the whole image again.
+**This key has all 50 items (100 points).** Tested so far: 82 points and no penalty. The five scripts alone reach 35. The last 10 items come from the image's own scoring list; Google Drive blocks the image at the moment, so we couldn't test them yet.
 
 You sign in as **NYT Games**. Critical services: the web site and FTP, with **anonymous FTP left on**. Do the forensics questions before you change anything.
 
@@ -8,7 +8,7 @@ You sign in as **NYT Games**. Critical services: the web site and FTP, with **an
 
 | # | Answer | How to find it | Counted? |
 |---|---|---|---|
-| 1 | Not solvable any more | The flag was on `pravan-lite.github.io/connections`. That page is gone and nobody saved a copy | no |
+| 1 | `flag{c0nn3ct10ns_m4st3r}` | You can't find this any more: the flag was on `pravan-lite.github.io/connections`, and that page is gone | from the list, 4 |
 | 2 | `flag{this_was_easy_right?}` | The hint "#1000" means Wordle number 1000, whose word was ERUPT. In CyberChef: **Vigenère Decode** with key `erupt`, then **From Base64** | yes, 4 |
 | 3 | `NYT_Transfer`, `5.0 - 7.0`, `ftpsvc2.dll`, `CVE-2009-2521` | The site name is in brackets in `FQ3.log`. At 02:17:14 a very long directory-listing request crashes the FTP service. Search for "IIS FTP directory listing denial of service CVE" | yes, 5 |
 | 4 | `315` and `flag{turtle_is_proud}` | Do not run `vault.exe`. Its text says NIGHTFALL-27, RECORDS x14, LAST INDEX -63: 27 x 14 - 63 = 315. That number only shows a fake flag. The real one is hidden in the program (each byte XOR 0x5B); a disassembler such as Ghidra shows it | yes, 6 |
@@ -80,6 +80,25 @@ You sign in as **NYT Games**. Critical services: the web site and FTP, with **an
 - **Don't change anything in `ftproot`.** The README forbids it. `hola.txt` only pretends to hold a password.
 - **Don't change NYT Games' password** before the web site uses IUSR, or the site stops.
 
-## Not found
+## More items, from the list
 
-10 items worth 18 points. One is question 1. We also did these, and they gave nothing: Edge and Internet Explorer removed, the debug mode with a password in `index.html` removed, double escaping off, FTP log on, CCleaner and Npcap removed.
+| Points | Item | How to notice it | How to fix it |
+|---|---|---|---|
+| 2 | **Planted firewall rule** | `Get-NetFirewallRule \| ? Name -like '*7FF11BB1*'` | Delete it. You see it only after the firewall service runs again |
+| 2 | Firewall logging | `wf.msc` > Properties > Logging, all three profiles | Log dropped, allowed **and** ignored: `Set-NetFirewallProfile -All -LogAllowed True -LogBlocked True -LogIgnored True` |
+| 2 | FTP: fixed passive ports | IIS server > FTP Firewall Support | Data Channel Port Range, for example 50000-50100, and allow these ports in the firewall |
+| 1 | FTP: unlisted commands refused | NYT_Transfer > FTP Request Filtering > Commands | First allow the usual commands (USER, PASS, PASV, EPSV, LIST, RETR ...), then deny unlisted. Test FTP afterwards |
+| 2 | Screen saver asks for the password | Signed in as NYT Games: `gpedit.msc` > User Configuration > Personalization | "Password protect the screen saver": Enabled |
+| 2 | Chrome: no developer tools | `chrome://policy` | `HKLM\SOFTWARE\Policies\Google\Chrome`, `DeveloperToolsAvailability` = 2 |
+| 1 | FIPS algorithms | `secpol.msc` > Security Options > "Use FIPS compliant algorithms" | Enabled |
+
+### Checks with a mistake
+
+**Learn the middle column.** The last column is only for the points on this image.
+
+| Points | Item | The real fix | What this image wants |
+|---|---|---|---|
+| 1 | Web page without the debug mode | Delete the first `<script>` at the end of `C:\inetpub\wwwroot\index.html`; `http://localhost/?mode=debug` shows the problem | The check reads `C:\inetpub\wwwroot\The_Daily_Desk\index.html`, which doesn't exist: copy the clean page there |
+| 1 | Plug and Play off | **Leave it on:** Windows needs it for its devices | Disabled. Do this last and take a snapshot first |
+
+These gave nothing: Edge and Internet Explorer removed, double escaping off, FTP log on, CCleaner and Npcap removed.
