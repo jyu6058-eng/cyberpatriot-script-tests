@@ -399,6 +399,9 @@ foreach ($isDC in $true,$false) {
         $usedAccounts.other=$why; $questions.Clear(); $out=Said { if ($isDC) { Invoke-DomainReview } else { Invoke-LocalReview } }
         Check (($questions -match "Delete.*'other'") -and ($out -match "Careful: other $why")) "unlisted account that $why is offered with a warning (domain $isDC)"
     }
+    $usedAccounts.other=$defaultSignIn; $uncertain.other='looks like the missing README user othr'; $questions.Clear(); $out=Said { if ($isDC) { Invoke-DomainReview } else { Invoke-LocalReview } }
+    Check (($questions -match "Delete.*'other'") -and ($out -match "Careful: other is the default sign-in account; looks like the missing README user othr\.")) "both reasons are named before the deletion question (domain $isDC)"
+    $uncertain.Remove('other')
     $usedAccounts.other='has a service principal name; runs the service x'; $questions.Clear(); if ($isDC) { Invoke-DomainReview *> $null } else { Invoke-LocalReview *> $null }
     Check (-not ($questions -match "Delete.*'other'")) "with a service behind it, it is not offered (domain $isDC)"
     $usedAccounts.Remove('other')
@@ -466,11 +469,17 @@ function Get-HelpLines { return [regex]::Match((((Get-Help "$PSScriptRoot\..\scr
         } finally { $journal.Dispose() }
         $env:LOCALAPPDATA=$dir
         $lines=Get-HelpLines
+        $printed=@((Get-Help "$PSScriptRoot\..\scripts\Users.ps1" -Full | Out-String -Width 80) -split '\r?\n' | ForEach-Object { $_.Trim() })
+        $cut=@($lines -split '\r?\n' | Where-Object { $_.Trim() -notin $printed -or $_.TrimEnd().Length -gt 75 })
+        Check (-not $cut.Count) "no line to paste wraps in a window 80 wide $cut"
         $shown=@(& ([scriptblock]::Create($lines)))
-        Check ("$said" -match 'verified') 'a new password for a disabled account is verified'
+        Check ("$said" -cmatch '\bverified\b') 'a new password for a disabled account is verified'
         Check ($shown.Count -eq 1 -and $shown[0] -is [string] -and $shown[0] -ceq $good) 'the lines in the help show the last confirmed password of one account'
         $shown=& ([scriptblock]::Create(($lines -replace 'akim','bwong')))
         Check ($shown -ceq $made.bwong.Text) 'the same lines with another name show that password'
+        # Pasted lines run one by one: after an error the next one still runs, with the variables from before
+        $shown=@(& { foreach ($text in $lines,($lines -replace 'akim','nobody')) { foreach ($one in [scriptblock]::Create($text).Ast.EndBlock.Statements) { try { . ([scriptblock]::Create($one.Extent.Text)) } catch { } } } })
+        Check ($shown[0] -ceq $good -and -not "$($shown[1..9])") 'pasted again for a name without a confirmed change they do not show the password from before'
         $shown=& ([scriptblock]::Create(($lines -replace "'verified'","'pending'")))
         Check ($shown -ceq $made.akim.Text -and $shown -cne $good) 'with pending they show the password that was tried last'
     } finally { $env:LOCALAPPDATA=$was; [IO.Directory]::Delete($dir,$true) }

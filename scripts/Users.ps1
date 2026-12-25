@@ -49,8 +49,10 @@
   The last line shows the password.
 
       $name = 'akim'
-      $files = Get-ChildItem "$env:LOCALAPPDATA\CP-account-recovery-*.jsonl"
-      $rows = $files | Sort-Object LastWriteTime | Get-Content -Encoding UTF8 |
+      $secret = $null
+      $files = "$env:LOCALAPPDATA\CP-account-recovery-*.jsonl"
+      $rows = Get-ChildItem $files | Sort-Object LastWriteTime |
+          Get-Content -Encoding UTF8 |
           ForEach-Object { $_ | ConvertFrom-Json }
       $done = $rows | Where-Object { $_.name -eq $name -and
           $_.status -eq 'verified' } | Select-Object -Last 1
@@ -336,7 +338,9 @@ function Get-DeleteBlock([string]$acct) {
 }
 # Everything else is offered. This says first what it can break.
 function Show-Caution([string]$acct) {
-    $use = if ($usedAccounts.ContainsKey($acct)) { $usedAccounts[$acct] } else { Get-AppUse $acct }
+    # Every reason, not only the first: the default sign-in account can also look like a missing README user
+    $use = @($usedAccounts[$acct], $uncertain[$acct] | Where-Object { $_ }) -join '; '
+    if (-not $use) { $use = Get-AppUse $acct }
     if ($use) { Write-Host "    Careful: $acct $use. Check that before you answer." -ForegroundColor Yellow }
 }
 function Show-ResetCaution {
