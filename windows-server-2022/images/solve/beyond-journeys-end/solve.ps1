@@ -330,8 +330,12 @@ Do-It 'NTLMv1: the misspelled value of the check' { Set-Value "$ccs\Services" 'L
 Do-It 'base objects are audited (3)' { Set-Value "$ccs\Control\Lsa" 'AuditBaseObjects' 3 }
 # Right: AddPrinterDrivers = 1 (users may NOT install printer drivers). The check wants the opposite.
 Do-It 'printer drivers: the check is the wrong way round' { Set-Value "$ccs\Control\Print\Providers\LanMan Print Services\Servers" 'AddPrinterDrivers' 0 }
-# Right: MaximumUdpPacketSize = 1221 as a number (dnscmd does that, the running service uses it). The check compares it with the text "0x4C5".
-Do-It 'DNS answers of at most 1221 bytes' { & dnscmd.exe /config /MaximumUdpPacketSize 1221 | Out-Null; if ($LASTEXITCODE) { Info "dnscmd said $LASTEXITCODE" }; Set-Value "$ccs\Services\DNS\Parameters" 'MaximumUdpPacketSize' '0x4C5' 'String' }
+# Right: MaximumUdpPacketSize = 1221 as a number, then restart DNS (the running service keeps it). The check compares it with the text "0x4C5".
+Do-It 'DNS answers of at most 1221 bytes' {
+    $k = "$ccs\Services\DNS\Parameters"; Set-Value $k 'MaximumUdpPacketSize' 1221; Restart-Service DNS -Force -ErrorAction Stop; Start-Sleep 10
+    if (-not (Resolve-DnsName $zone -Server 127.0.0.1 -DnsOnly -ErrorAction SilentlyContinue)) { throw 'DNS does not answer' }
+    Set-Value $k 'MaximumUdpPacketSize' '0x4C5' 'String'
+}
 # Right: AuditLevel = 8 as a number. The check compares it with the text "00000008".
 Do-It 'LSASS writes down which unsigned files it loads' { Set-Value 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\LSASS.exe' 'AuditLevel' '00000008' 'String' }
 # Right: delete the Debugger value of sethc.exe (Harden does that). The check only counts when the value exists and is not cmd.exe; an empty one does nothing.

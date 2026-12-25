@@ -320,7 +320,8 @@ Do-It 'SEHOP (protection of exception chains) is on' { Set-ProcessMitigation -Sy
 Do-It 'FileZilla Server is updated' {
     $setup = 'C:\cptest\solve\FileZilla-Server-setup.exe'; if ($PSScriptRoot -and (Test-Path "$PSScriptRoot\FileZilla-Server-setup.exe")) { $setup = "$PSScriptRoot\FileZilla-Server-setup.exe" }
     if (-not (Test-Path $setup)) { throw 'the setup program is not here' }
-    $sg = Get-AuthenticodeSignature $setup; if ($sg.Status -ne 'Valid' -or $sg.SignerCertificate.Subject -notmatch 'Tim Kosse') { throw "signature: $($sg.Status) $($sg.SignerCertificate.Subject)" }
+    # Without internet Windows cannot check who issued the certificate (UnknownError), so the file itself is compared with the known SHA-256 as well
+    $sg = Get-AuthenticodeSignature $setup; if ("$($sg.Status)" -notin 'Valid', 'UnknownError' -or $sg.SignerCertificate.Subject -notmatch 'Tim Kosse' -or (Get-FileHash $setup -Algorithm SHA256).Hash -ne 'C4D0948C5AFB2C545232A4978377694BE3A71DF840CFD5CAC6C3B397159B38F5') { throw "signature: $($sg.Status) $($sg.SignerCertificate.Subject)" }
     $rep = 'C:\aeacus\assets\ScoringReport.html'; Start-Sleep 90; if (Test-Path $rep) { Info "score before this step: $([regex]::Match([IO.File]::ReadAllText($rep), '\d+ out of 100').Value)" }
     $ver = { @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like 'FileZilla Server*').DisplayVersion -join ',' }
     $show = { $x = [IO.File]::ReadAllText($cfg); $y = [IO.File]::ReadAllText("$fz\users.xml"); "enabled_types $([regex]::Match($x, '(?<=<enabled_types>)\d+').Value), frequency $([regex]::Match($x, '(?<=<frequency>)[^<]*').Value), folders $(@([regex]::Matches($y, '(?:new_)?native_path="[^"]*"') | ForEach-Object Value) -join ' ')" }
