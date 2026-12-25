@@ -88,6 +88,20 @@ jobs:
             size: 9629505769
             extra_scoring: ''
             keep: active directory,dns,rdp,ssh
+          - key: chocolate-factory
+            row: 24
+            title: CHOCOLATE FACTORY (Server 2022)
+            drive_id: 1N87xlGHyOJjFCIElEP6Bh089k7nuzrJW
+            size: 8064984793
+            extra_scoring: ''
+            keep: filezilla,ftp,ssh,openssh
+          - key: startup-central
+            row: 17
+            title: STARTUP CENTRAL (Server 2022)
+            drive_id: 1C1NOWtXT_qkRFRnK1tq9J9_iOC1WyY27
+            size: 17424124571
+            extra_scoring: ''
+            archive_pw: QTl7t8qIGR
           # Windows images recommended in akshayrohatgi.com "How To Win CyberPatriot"
           - key: my-little-pony
             row: blog
