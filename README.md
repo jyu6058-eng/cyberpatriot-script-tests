@@ -13,6 +13,9 @@ with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow
 
 Use one set per image: the scripts in them have the same names but are different.
 
+[`cp-practice-playbook/`](cp-practice-playbook) is a guide for an AI agent that finishes a practice image after the scripts,
+with notes for Windows, Linux, FreeBSD, critical services and forensics questions.
+
 The order, how to run them and the practice-image scores are in
 [`windows-server-2022/README.md`](windows-server-2022/README.md).
 
