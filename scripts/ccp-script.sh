@@ -5363,6 +5363,116 @@ smb_guest_shares() {
   awk '/^[ \t]*\[/ {h = $0; gsub(/^[ \t]*\[|\][ \t]*$/, "", h)} tolower($0) ~ /^[ \t]*(guest ok|public)[ \t]*=[ \t]*(yes|true|1)/ && tolower(h) != "global" {print h}' "$1" | sort -u
 }
 
+container_ok() {
+  # Do these containers still run, and stay up, and answer their own health check?
+  local c i st=""
+  for i in $(seq 25); do
+    st=""
+    for c in "$@"; do st+=" $(docker inspect -f 'run={{.State.Running}},loop={{.State.Restarting}},health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || echo run=false)"; done
+    [[ "$st" != *run=false* && "$st" != *loop=true* && "$st" != *health=starting* ]] && (( i >= 4 )) && break
+    [[ "$st" == *run=false* ]] && (( i >= 6 )) && break
+    sleep 2
+  done
+  [[ "$st" != *run=false* && "$st" != *loop=true* && "$st" != *health=unhealthy* ]]
+}
+
+container_weak_lines() {
+  # container_weak_lines FILE: settings that nobody ships like this, as "N<TAB>new line". By the name of the file and what is in it
+  local f="$1" n l new kind=""
+  case "${f##*/}" in
+    main.cf|extra.cf) kind=postfix ;; dovecot.conf|10-*.conf|extra.conf) grep -qE '^[[:space:]]*(protocols|ssl_cert|disable_plaintext_auth|mail_location|auth_mechanisms|ssl_min_protocol)' "$f" && kind=dovecot ;;
+    *.ini|pools.conf|www.conf) grep -qiE '^[[:space:]]*(php_admin_(value|flag)|expose_php|display_errors|allow_url|memory_limit|upload_max|disable_functions|\[PHP\])' "$f" && kind=php ;;
+    my.cnf|mysqld.cnf|50-server.cnf) kind=mysql ;; redis.conf) kind=redis ;; sshd_config) kind=ssh ;;
+  esac
+  [[ -z "$kind" && "$f" == *.cnf ]] && grep -qE '^\[(mysqld|mariadb|server)' "$f" && kind=mysql
+  [[ -z "$kind" ]] && grep -qE '^[[:space:]]*(server|http|location|listen|server_name|server_tokens|ssl_protocols|autoindex)\b[^=]*[;{]' "$f" && kind=nginx
+  [[ -n "$kind" ]] || return 0
+  n=0
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    n=$((n + 1)); new=""
+    [[ "$l" =~ ^[[:space:]]*([#\;]|$) ]] && continue
+    case "$kind" in
+      php) new="$(sed -nE 's/^([[:space:]]*(php_admin_(flag|value)\[)?(expose_php|display_errors|display_startup_errors|allow_url_include)\]?[[:space:]]*=[[:space:]]*)"?(on|1|true|yes|stdout)"?[[:space:]]*$/\1Off/Ip' <<< "$l")" ;;
+      postfix) new="$(sed -nE 's/^([[:space:]]*disable_vrfy_command[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*smtpd_helo_required[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*(smtpd?|lmtp)_tls_(mandatory_)?protocols[[:space:]]*=[[:space:]]*).*(\bSSLv[23]|\bTLSv1(\.1)?)\b.*/&/p' <<< "$l")"
+               if [[ "$new" == "$l" ]]; then grep -qE '(^|[^!A-Za-z])(SSLv[23]|TLSv1(\.1)?)([^.0-9]|$)' <<< "${l#*=}" && new="${l%%=*}= !SSLv2, !SSLv3, !TLSv1, !TLSv1.1" || new=""; fi ;;
+      dovecot) new="$(sed -nE 's/^([[:space:]]*disable_plaintext_auth[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*ssl_min_protocol[[:space:]]*=[[:space:]]*)(SSLv[23]|TLSv1|TLSv1\.1|ANY)[[:space:]]*$/\1TLSv1.2/p; s/^([[:space:]]*auth_(debug|verbose)_passwords[[:space:]]*=[[:space:]]*)(yes|plain)\b.*/\1no/p; s/^([[:space:]]*auth_mechanisms[[:space:]]*=.*)[[:space:]]anonymous\b(.*)/\1\2/p' <<< "$l")" ;;
+      mysql) new="$(sed -nE 's/^([[:space:]]*(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*)(1|on|true)[[:space:]]*$/\10/Ip; t; s/^([[:space:]]*(skip[-_]grant[-_]tables|(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*(1|on|true)|allow[-_]suspicious[-_]udfs|old[-_]passwords[[:space:]]*=[[:space:]]*1|secure[-_]auth[[:space:]]*=[[:space:]]*(0|off)).*)$/# DISABLED-BY-CCP: \1/Ip' <<< "$l")" ;;
+      nginx) new="$(sed -nE 's/^([^#]*\bserver_tokens[[:space:]]+)on[[:space:]]*;/\1off;/p; s/^([^#]*\bssl_protocols[[:space:]]+)[^;]*(SSLv|TLSv1[[:space:];]|TLSv1\.1)[^;]*;/\1TLSv1.2 TLSv1.3;/p' <<< "$l")"
+             if [[ -z "$new" && "$l" =~ autoindex[[:space:]]+on[[:space:]]*\; ]] && ! readme_wants_list /; then new="${l/autoindex*on*;/autoindex off;}"; fi ;;
+      ssh) new="$(sed -nE 's/^([[:space:]]*(PermitRootLogin|PermitEmptyPasswords)[[:space:]]+)yes\b.*/\1no/Ip' <<< "$l")" ;;
+    esac
+    [[ -n "$new" && "$new" != "$l" ]] && printf '%s\t%s\n' "$n" "$new"
+  done < "$f"
+}
+
+sec_containers() {
+  # Services that live in containers: their settings lie in folders of this computer that are mounted into the container
+  command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1 || return 0
+  local names=() c f src line n new hits files="" compose proj port what before
+  mapfile -t names < <(docker ps --format '{{.Names}}')
+  (( ${#names[@]} > 0 )) || return 0
+  finding INFO "${#names[@]} container(s) run here. This script changes only their settings files on this computer, never anything inside of a container."
+  for c in "${names[@]}"; do
+    [[ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c" 2>/dev/null)" == true ]] && finding HIGH "The container '$c' is privileged: whoever is in it has the whole computer. If your README does not need that, take 'privileged: true' out of its compose file."
+    while IFS='|' read -r src new n; do
+      case "$src" in
+        /var/run/docker.sock|/run/docker.sock) finding WARN "The container '$c' may use Docker itself (docker.sock, writable: $n), which is as much as root. Some programs need it: read the README." ;;
+        /|/etc|/root|/home|/boot|/usr|/var) finding HIGH "The container '$c' sees the folder $src of this computer (as $new, writable: $n)." ;;
+      esac
+    done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
+    # A database that the whole network can reach
+    while read -r port n; do
+      [[ "$port" =~ ^(3306|5432|6379|27017|9200|11211|1433)/tcp$ && "$n" =~ ^(0\.0\.0\.0|::|):[0-9]+$ ]] || continue
+      finding HIGH "The database in the container '$c' (port ${port%/*}) can be reached from the network ($n)."
+      readme_remote "$c" "${port%/*}" && continue
+      compose="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$c" 2>/dev/null | cut -d, -f1)"; proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c" 2>/dev/null)"
+      what="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null)"
+      [[ -f "$compose" && -n "$what" ]] || { finding WARN "Publish it for this computer only: -p 127.0.0.1:${n##*:}:${port%/*}"; continue; }
+      hits="$(grep -nE "^[[:space:]]*-[[:space:]]*[\"']?(0\.0\.0\.0:)?${n##*:}:${port%/*}(/tcp)?[\"']?[[:space:]]*(#.*)?\$" "$compose" | cut -d: -f1)"
+      [[ -n "$hits" && "$hits" != *$'\n'* ]] || { finding WARN "Write 127.0.0.1: in front of this port in $compose, then: docker compose up -d"; continue; }
+      if ask_yes_no "Let only this computer and the other containers reach it (127.0.0.1:${n##*:} in $compose; n if other computers use it)?" destructive; then
+        backup_file "$compose"
+        sed_i "${hits}s/(-[[:space:]]*[\"']?)(0\\.0\\.0\\.0:)?(${n##*:}:${port%/*})/\\1127.0.0.1:\\3/" "$compose"
+        if (cd "${proj:-$(dirname "$compose")}" && timeout 170 docker compose -f "$compose" up -d --no-deps --pull never "$what") >/dev/null 2>&1 </dev/null && container_ok "$c"; then
+          finding FIXED "Port ${n##*:} of '$c' is only open for this computer."
+        else
+          restore_backup "$compose"; (cd "${proj:-$(dirname "$compose")}" && timeout 170 docker compose -f "$compose" up -d --no-deps --pull never "$what") >/dev/null 2>&1 </dev/null
+          finding WARN "'$c' did not start with the change, so $compose is as it was before."
+        fi
+      fi
+    done < <(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}} {{.HostIp}}:{{.HostPort}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null | sort -u | awk '!s[$1]++')
+    # Weak settings in its files
+    files=""
+    while IFS= read -r src; do
+      [[ -n "$src" && ! "$src" =~ ^/(|proc|sys|dev|run|var/run|etc|usr|lib|bin|sbin|boot|root|home|var|tmp)(/?$|/run/) && ! "$src" =~ $SCORING_REGEX ]] || continue
+      if [[ -f "$src" ]]; then files+="$src"$'\n'
+      elif [[ -d "$src" ]]; then files+="$(find "$src" -maxdepth 4 -type f -size -200k \( -name '*.conf' -o -name '*.cnf' -o -name '*.cf' -o -name '*.ini' -o -name sshd_config \) 2>/dev/null | head -n 80)"$'\n'; fi
+    done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
+    before=()
+    while IFS= read -r f; do
+      [[ -f "$f" ]] || continue
+      hits="$(container_weak_lines "$f")"
+      [[ -n "$hits" ]] || continue
+      finding HIGH "Weak settings for the container '$c' in $f: $(while IFS=$'\t' read -r n new; do sed -n "${n}p" "$f" | sed 's/^[[:space:]]*//'; done <<< "$hits" | xargs -d'\n' | cut -c1-300)"
+      readme_about "$f"; [[ $? -eq 0 && $README_STRONG -eq 1 ]] && { finding WARN "Kept, the README says: $README_SAYS"; continue; }
+      if ask_yes_no "Set them to: $(cut -f2 <<< "$hits" | sed 's/^[[:space:]]*//' | xargs -d'\n' | cut -c1-200)?" destructive; then
+        backup_file "$f"
+        while IFS=$'\t' read -r n new; do N="$n" L="$new" awk 'NR == ENVIRON["N"] {print ENVIRON["L"]; next} {print}' "$f" > "$WORK_DIR/.cl" && cat "$WORK_DIR/.cl" > "$f" || EDIT_ERR=1; done <<< "$hits"
+        rm -f "$WORK_DIR/.cl"; before+=("$f")
+      fi
+    done <<< "$(sort -u <<< "$files" | grep .)"
+    if (( ${#before[@]} > 0 )); then
+      docker restart -t 20 "$c" >/dev/null 2>&1 </dev/null
+      if container_ok "$c"; then finding FIXED "'$c' runs with the safer settings (${before[*]})."
+      else
+        for f in "${before[@]}"; do restore_backup "$f"; done
+        docker restart -t 20 "$c" >/dev/null 2>&1 </dev/null
+        finding WARN "'$c' did not start with the safer settings, so these files are as they were before: ${before[*]}"
+      fi
+    fi
+  done
+}
+
 sec_apps() {
   banner "8. Critical Service Hardening"
 
@@ -6354,6 +6464,8 @@ PYALIAS
       restart_or_rollback postgresql
     fi
   fi
+
+  sec_containers
 
   # Docker
   if command -v docker >/dev/null 2>&1 || [[ -f /etc/docker/daemon.json ]]; then
@@ -7506,6 +7618,7 @@ sec_backdoors() {
   done
   for hookf in {/etc,/usr/local/lib,/usr/lib}/systemd/{system,user}-generators/* /etc/systemd/user/*.service; do
     [[ -f "$hookf" && ! -L "$hookf" && ! "$hookf" =~ $SCORING_REGEX ]] && not_owned "$hookf" || continue
+    [[ "${hookf##*/}" == snap.*.service && -d "/snap/$(cut -d. -f2 <<< "${hookf##*/}")" ]] && grep -qE '^ExecStart=/usr/bin/snap run ' "$hookf" && continue
     finding CRITICAL "This belongs to no package and runs at every start or login: $hookf"
     if ask_yes_no "Remove $hookf (backed up first)?" destructive; then
       backup_file "$hookf"
