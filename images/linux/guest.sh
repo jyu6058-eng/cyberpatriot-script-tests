@@ -4,6 +4,7 @@
 D=/root/cp-test; O=$D/out; mkdir -p "$O"; exec >> "$O/run.log" 2>&1
 export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 TERM=xterm; umask 022
 say() { echo "[$(date -u +%T)] $*"; { echo "cptest: $*" > /dev/ttyS0; } 2>/dev/null; }
+systemctl --runtime mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1   # nobody moves the mouse here
 step=$(cat "$D/step" 2>/dev/null || echo 1)
 U=$(cat "$D/user" 2>/dev/null)
 [ -n "$U" ] || U=$(grep -rhoE '^\s*(autologin-user|AutomaticLogin)\s*=\s*\S+' /etc/lightdm /etc/gdm3 /usr/share/lightdm 2>/dev/null | sed 's/.*=\s*//' | grep -vxE 'true|false' | head -1)

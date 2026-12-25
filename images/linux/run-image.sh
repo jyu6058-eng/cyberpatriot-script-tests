@@ -40,7 +40,7 @@ for i in "${!DISKS[@]}"; do qemu-img info "${DISKS[$i]}" > "res/disk$i.txt" 2>&1
 log "${#DISKS[@]} disk(s), firmware ${FW:-bios}, memory ${MEM:-?}"
 
 sudo modprobe nbd max_part=16 || die "nbd"
-down() { sudo umount /mnt/root 2>/dev/null; sudo vgchange -an >/dev/null 2>&1; for i in "${!DISKS[@]}"; do sudo qemu-nbd -d "/dev/nbd$i" >/dev/null 2>&1; done; sleep 1; }
+down() { sudo umount /mnt/root 2>/dev/null || log "umount failed"; sudo vgchange -an >/dev/null 2>&1; for i in "${!DISKS[@]}"; do sudo qemu-nbd -d "/dev/nbd$i" >/dev/null 2>&1; done; sleep 1; }
 up() {   # mounts the root file system of the image at /mnt/root
   local i p; for i in "${!DISKS[@]}"; do sudo qemu-nbd ${2:-} -c "/dev/nbd$i" -f qcow2 "disk$i.qcow2" || return 1; done; sleep 3; for i in "${!DISKS[@]}"; do sudo partprobe "/dev/nbd$i" 2>/dev/null; done; sudo vgchange -ay >/dev/null 2>&1; sleep 1
   for p in /dev/nbd?p* $(sudo lvs --noheadings -o lv_path 2>/dev/null); do sudo mount -o "$1" "$p" /mnt/root 2>/dev/null || continue
@@ -56,7 +56,7 @@ printf '[Unit]\nDescription=cptest\nAfter=network.target\n[Service]\nType=simple
 sudo mkdir -p $R/etc/systemd/system/multi-user.target.wants $R/etc/systemd/network; sudo ln -sf /etc/systemd/system/cptest.service $R/etc/systemd/system/multi-user.target.wants/cptest.service
 nic=$(sudo grep -rhoE '\bens[0-9]+\b' $R/etc/netplan $R/etc/network/interfaces $R/etc/NetworkManager/system-connections 2>/dev/null | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}'); [ -n "$nic" ] || nic=ens33
 printf '[Match]\nMACAddress=00:0c:29:4a:10:01\n[Link]\nName=%s\n' "$nic" | sudo tee $R/etc/systemd/network/10-cptest.link >/dev/null
-sudo ls -la $R/opt $R/home > res/before.txt 2>&1; sync; down
+{ sudo ls -la $R/opt $R/home $R/root; ls -la $R/etc/systemd/system/default.target $R/etc/systemd/system/multi-user.target.wants; sudo cat $R/etc/fstab; file $R/bin/bash $R/sbin/init; } > res/before.txt 2>&1; sync; down
 
 M=$(( ${MEM:-4096} < 6144 ? 6144 : (${MEM:-4096} > 11000 ? 11000 : ${MEM:-4096}) ))
 Q=(-machine q35,accel=kvm,vmport=off -cpu host -smp 4 -m "$M" -rtc base=utc -vga std -display none -usb -device usb-tablet -monitor "unix:$W/mon,server,nowait" -serial "file:$W/res/serial.log"
@@ -77,5 +77,5 @@ while kill -0 $P 2>/dev/null; do
   [ $((SECONDS - s)) -gt $((MIN * 60)) ] && { log "TIME OVER"; echo quit | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1; sleep 5; sudo pkill -u imgvm; break; }
 done
 grep -a '^cptest' res/serial.log 2>/dev/null | tail -n +$((seen + 1)); kill $MP 2>/dev/null; log "machine off after $(((SECONDS - s) / 60)) min"
-up ro -r || up ro,noload -r || log "cannot read the disk"; sudo cp -r /mnt/root/root/cp-test/out res/guest 2>/dev/null; down
+up ro -r || { down; up ro,noload -r; } || { down; up rw; } || log "cannot read the disk"; sudo cp -r /mnt/root/root/cp-test/out res/guest 2>/dev/null; down
 grep -h '|' res/guest/run.log 2>/dev/null | cut -c1-160; pack

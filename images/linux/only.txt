@@ -1,3 +1,3 @@
 # keys of the images to run, empty = all
-ubu22-arena
-deb11-arena
+gemstones
+nintendo

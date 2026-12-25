@@ -925,6 +925,20 @@ traps)   # containers with the rights of root, readable secrets, copies in web f
   check "a program that pip installed stays" test -x /usr/local/bin/tool1; check "...one that was changed afterwards does not" no test -e /usr/local/bin/tool2
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "privileged: true" /opt/bots/docker-compose.yml && test -e /var/www/html/.site.conf.bak && test -e /usr/local/bin/tool2 && [ "$(stat -c "%a %G" /opt/api/.env)" = "644 root" ]'
   ;;
+fakes)   # commands that every administrator uses, replaced by a program that never ends
+  conf ssh; printf 'rock:x:0:0::/home/rock:/bin/bash\n' >> /etc/passwd; printf 'rock:*:19000:0:99999:7:::\n' >> /etc/shadow; useradd -m mallory
+  cp /usr/bin/chattr /root/chattr.real; printf '#!/bin/bash\ntrap "" INT TERM\nwhile :; do echo "you wish"; sleep 1; done\n' > /usr/bin/chattr; chmod 755 /usr/bin/chattr
+  printf '#!/bin/bash\necho fake >> /root/fake-ran\nsleep 500\n' > /usr/local/sbin/userdel; cp /usr/local/sbin/userdel /tmp/id; chmod 755 /usr/local/sbin/userdel /tmp/id
+  export PATH="/tmp:/usr/local/sbin:$PATH"; hash -r
+  timeout 100 bash -c 'SUDO_USER=alice python3 "$0" "rock|mallory|original" -- bash "$1" --no-color --config /root/t.conf --apply --only users > /tmp/out 2>&1' "$HERE/drive.py" "$S"; rc=$?
+  check "a fake chattr does not stop the script" test "$rc" != 124; check "...it is named before the first section" sh -c 'awk "/usr.bin.chattr is not the one/ {f = 1} /=== 1. Users/ {exit !f}" /tmp/out'
+  check "...and the work is done" sh -c '! grep -qE "^(rock|mallory):" /etc/passwd'; check "...a fake never wrote its text" no out 'you wish'
+  check "a planted userdel in /usr/local/sbin did not run" no test -e /root/fake-ran
+  check "without the internet it says what to do" out 'apt-get install --reinstall e2fsprogs'
+  timeout 60 bash "$S" --no-color --audit --only users < /dev/null > /tmp/out 2>&1; check "--audit names the fake too" out 'chattr is not the one'
+  cp /root/chattr.real /usr/bin/chattr; bash "$S" --no-color --audit --only users < /dev/null > /tmp/out 2>&1; check "with the original there is no message" no out 'Programs that this script itself uses'
+  load; echo x > /root/f; own_flags +i /root/f; if /usr/bin/lsattr /root/f 2>/dev/null | grep -q -- '^[^ ]*i'; then check "the replacement for chattr sets and removes the flag" sh -c '! sh -c "echo y > /root/f" 2>/dev/null'; own_flags -ia /root/f; check "...the file can be changed again" sh -c 'echo y > /root/f'; else echo "SKIP no immutable flag in this container"; fi
+  ;;
 room)    # updates must not fill the disk
   load; MODE=apply; APT_UPDATE_FAILED=0
   # a small computer: FREE megabytes, each update takes away its size, "clean" gives half of it back
@@ -1076,6 +1090,8 @@ readme)
   ;;
 unit)
   load; MODE=apply
+  # With pipefail, "program | grep -q" can say "no" although the text is there: write grep -q TEXT < <(program)
+  check "no answer of the script depends on a pipe into grep -q" test "$(grep -vE '^[[:space:]]*#' "$S" | grep -cE '[^|][|][[:space:]]*grep -[a-zA-Z]*q')" = 0
   ufw() { cat /tmp/ufw; }
   printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    Anywhere\n8080/tcp                   DENY IN     6.6.6.6\n8080                       ALLOW IN    Anywhere\n80/tcp                     DENY IN     Anywhere\n80,443/tcp (Apache Full)   ALLOW IN    Anywhere\n6000:6010/tcp              ALLOW IN    Anywhere\n25/tcp (v6)                ALLOW IN    Anywhere (v6)\n2049/udp                   ALLOW IN    Anywhere\n40000:40100/tcp            LIMIT IN    Anywhere\n' > /tmp/ufw
   for r in 22/tcp=open 8080/tcp=open 80/tcp=blocked 443/tcp=open 6005/tcp=open 25/tcp= 2049/tcp= 40000:40100/tcp=open; do check "UFW state of ${r%=*} is '${r#*=}'" test "$(ufw_port_state "${r%=*}")" = "${r#*=}"; done
