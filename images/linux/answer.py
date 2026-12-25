@@ -1,6 +1,7 @@
 """Run a command on a terminal and answer its questions the way a person who read the README would.
 Usage: answer.py RULES LOG -- COMMAND...
 RULES: one rule per line, "y REGEX", "n REGEX" or "=TEXT <tab> REGEX"; the first match wins. "default y" or "default n" for the rest.
+A REGEX with "##" also sees the lines above the question: "text above.*## question".
 LOG gets every question with its answer and the lines above it."""
 import fcntl, os, pty, re, select, subprocess, sys, termios, time
 
@@ -40,7 +41,7 @@ while True:
         yesno = re.search(r"\[(y/N|Y/n)\]\s*:?\s*$", last)
         if yesno or re.search(r"(\]|skip\)|password|\d\])\s*:\s*$", last, re.I):
             above = " // ".join(x.strip()[:200] for x in tail.replace("\r", "").split("\n")[-7:-1] if x.strip())
-            ans = next((a for a, rx in rules if rx.search(last) or rx.search(above + " ## " + last)), None)
+            ans = next((a for a, rx in rules if rx.search(above + " ## " + last if "##" in rx.pattern else last)), None)
             if ans is None:
                 ans = (default if yesno else "")
             log.write(f"{ans or '(enter)'}\t{last.strip()}\t{above}\n")
