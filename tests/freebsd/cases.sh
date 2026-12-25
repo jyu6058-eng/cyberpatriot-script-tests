@@ -629,8 +629,49 @@ walls() {  # firewalls that were there before, Apache with two files
   conf 'ssh nginx'; apply apps; check "nginx: files without .conf are found" grep -q 'autoindex off' /usr/local/etc/nginx/sites/intranet; check "nginx hides its version" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 81 | tr -d "\r" | grep -qx "Server: nginx"'
 }
 
+jails() {  # what LolMeBSD, a practice image with ezjail, showed: normal things that looked like malware, and one question per file
+  conf ssh; B=/usr/jails/basejail; mkdir -p $B/usr/bin $B/bin $B/lib $B/var/empty /usr/jails/shop/usr/bin /usr/jails/shop/usr/local/bin /usr/jails/shop/basejail /usr/jails/old/usr/bin /usr/jails/old/bin
+  cp /bin/freebsd-version $B/bin/; for x in su passwd login; do cp /usr/bin/$x $B/usr/bin/; chmod 4555 $B/usr/bin/$x; done; cp /lib/libc.so.7 $B/lib/; chflags schg $B/lib/libc.so.7 $B/var/empty
+  cp /bin/sh $B/usr/bin/lock; chmod 4555 $B/usr/bin/lock; cp /usr/bin/id $B/usr/bin/quota; chmod 4555 $B/usr/bin/quota   # two fakes with the names of normal programs
+  cp /usr/bin/id /usr/jails/shop/usr/local/bin/helper; chmod 4755 /usr/jails/shop/usr/local/bin/helper
+  sed 's/^USERLAND_VERSION=.*/USERLAND_VERSION="13.0-RELEASE"/' /bin/freebsd-version > /usr/jails/old/bin/freebsd-version; cp /usr/bin/id /usr/jails/old/usr/bin/su; cp /bin/csh /usr/jails/old/usr/bin/passwd; chmod 4555 /usr/jails/old/usr/bin/su /usr/jails/old/usr/bin/passwd
+  mount -t nullfs -o ro $B /usr/jails/shop/basejail
+  # a folder that is open for everybody, with a file that a job uses, and one open file somewhere else
+  mkdir -p /srv/share/a/b; for i in 1 2 3 4 5 6 7 8 9; do echo x > "/srv/share/a/f $i"; done; echo x > /srv/share/a/b/job.txt; chmod -R 777 /srv/share; mkdir -p /srv/share-two; echo x > /srv/share-two/one; chmod 666 /srv/share-two/one
+  echo '0 3 * * * root /bin/cat /srv/share/a/b/job.txt' >> /etc/crontab
+  mkdir -p /srv/many; for i in 1 2 3 4 5 6; do echo x > /srv/many/$i.txt; done; chmod 666 /srv/many/*
+  apply permissions
+  check "SUID programs of a jail that are FreeBSD's own are normal" no out 'basejail/usr/bin/(su|passwd|login)'; check "...also through the second mount" no out 'shop/basejail'
+  check "a shell under the name of a normal program is found" out 'CRITICAL.*basejail/usr/bin/lock'; check "...and another program too" out 'CRITICAL.*basejail/usr/bin/quota'; check "...both lose the bits" no find $B/usr/bin/lock $B/usr/bin/quota -perm -4000 -exec false {} +
+  check "a SUID program of nobody in a jail is found" out 'CRITICAL.*shop/usr/local/bin/helper'
+  check "a jail with another version is not compared" out 'INFO.*jails/old has another version'; check "...but a shell in it is found" out 'CRITICAL.*old/usr/bin/passwd'; check "...and nothing else" no out 'CRITICAL.*old/usr/bin/su'
+  check "one question for a whole open folder" test "$(grep -c '^? .*all of them.* y$' "$OUT")" = 2; check "...with examples" out '/srv/share/a/f 3'; check "...it is closed" test "$(find /srv/share /srv/many -perm -0002 | wc -l | tr -d ' ')" = 0
+  check "a file that a job uses has its own question" out '^\[HIGH\] Everyone can change this file: /srv/share/a/b/job.txt'; check "a single open file too" out '^\[HIGH\] Everyone can change this file: /srv/share-two/one'
+  undo; check "--undo: everything is open again" test "$(find /srv/share /srv/many -perm -0002 | wc -l | tr -d ' ')" = 19
+  umount /usr/jails/shop/basejail
+  # sounds of the scoring program, a browser, names of the own network
+  mkdir -p /opt/aeacus/assets/wav /home/bob/.config/chromium/Default/Extensions/x/1/a /home/bob/.config/chromium/ZxcvbnData/3; for f in /opt/aeacus/assets/wav/alarm.wav /home/bob/.config/chromium/Default/Extensions/x/1/a/n.webm /home/bob/.config/chromium/ZxcvbnData/3/passwords.txt /home/bob/song.mp3 /home/bob/.config/chromium/secret-passwords.txt; do echo x > "$f"; done
+  apply files; check "the scoring program keeps its sounds" test -f /opt/aeacus/assets/wav/alarm.wav; check "...they are not even mentioned" no out 'alarm\.wav'; check "a song is still found" no test -f /home/bob/song.mp3
+  check "files of a browser are no finding" no out 'n\.webm|ZxcvbnData'; check "...a hidden list next to them is" out 'secret-passwords'
+  printf '127.0.0.1 shop.local mail.shop.local\n127.0.0.1 update.example.com\n6.6.6.6 files.local\n' >> /etc/hosts; printf 'export ENV=$HOME/.shrc\nalias su=/tmp/su\n' >> /root/.profile; printf '%s\n' "$B /usr/jails/shop/basejail nullfs ro 0 0" > /etc/fstab.shop; printf '%s\n/ /usr/jails/old/host nullfs rw 0 0\n' "$B /usr/jails/old/basejail nullfs ro 0 0" > /etc/fstab.old
+  sysrc kld_list+=nosuchmodule > /dev/null
+  audit backdoors; check "own names for this machine are fine" no out '[0-9]+:127.0.0.1 shop.local'; check "...a real address on it is not" out '[0-9]+:127.0.0.1 update.example.com'; check "...an own name on a foreign address is not" out '[0-9]+:6.6.6.6 files.local'
+  check "FreeBSD's ENV line is fine" no out 'export ENV='; check "...an alias for su is not" out 'alias su='
+  check "ezjail's fstab is fine" no out 'check it.: /etc/fstab.shop'; check "...one that shows the jail the whole disk is not" out 'check it.: /etc/fstab.old'
+  check "protected files of a jail are normal" no out 'basejail/(lib/libc|var/empty)'; check "a module that does not exist is said to be missing" out 'WARN.*nosuchmodule.*no such module'
+  # PAM settings that a package brings
+  if pkg -N > /dev/null 2>&1; then
+    mkdir -p /tmp/pk/usr/local/etc/pam.d; printf 'auth required pam_permit.so\naccount required pam_permit.so\n' > /tmp/pk/usr/local/etc/pam.d/autotest.sample
+    printf 'name: ccptest\nversion: "1"\norigin: local/ccptest\ncomment: test\ndesc: test\nmaintainer: a@example.com\nwww: http://example.com\nprefix: /usr/local\n' > /tmp/pk.m; echo /usr/local/etc/pam.d/autotest.sample > /tmp/pk.l
+    (cd /tmp && pkg create -M /tmp/pk.m -p /tmp/pk.l -r /tmp/pk -o /tmp) > /dev/null 2>&1; pkg add /tmp/ccptest-1.pkg > /dev/null 2>&1
+    check "(plant) the package is there" pkg info -e ccptest; cp /usr/local/etc/pam.d/autotest.sample /usr/local/etc/pam.d/autotest; audit auth; check "PAM settings exactly as in the package are fine" no out 'autotest'
+    echo 'auth sufficient pam_exec.so /tmp/x' >> /usr/local/etc/pam.d/autotest; audit auth; check "...changed ones are not" out 'autotest'
+    echo 'auth sufficient pam_exec.so /tmp/x' >> /usr/local/etc/pam.d/autotest.sample; cp /usr/local/etc/pam.d/autotest.sample /usr/local/etc/pam.d/autotest; audit auth; check "...not even if the sample was changed too" out 'autotest'
+  else echo "SKIP pkg is not installed"; fi
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]
