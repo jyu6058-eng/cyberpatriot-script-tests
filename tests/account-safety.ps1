@@ -269,8 +269,8 @@ foreach ($body in "member01`nDo not remove any of these accounts please",'member
     $body=$body -replace '`n',"`n"; $k=Keep $body
     Check (-not $k.Reason -and $k.List.Users -notcontains 'example' -and @($k.List.Users | Where-Object { $_ -ne 'member01' }).Count -eq 0) ("one odd line does not hold up the rest [{0}]" -f ($body -replace '\n',' / '))
 }
-$list=Read-AccountList "[admins]`noperator`n[users]`nUsername: member01`nAmy Lee`nother:synthetic-marker`n`"synthetic-marker`"" $people
-Check (($list.Users -join ',') -eq 'member01,Amy Lee,other' -and ($list.Skipped -join ',') -eq '7') 'labels, names with a space and name:password lines are read, a rejected line is only a number'
+$list=Read-AccountList "[admins]`noperator`n[users]`nUsername: member01`nIda Lee`nother:synthetic-marker`n`"synthetic-marker`"" $people
+Check (($list.Users -join ',') -eq 'member01,Ida Lee,other' -and ($list.Skipped -join ',') -eq '7') 'labels, names with a space and name:password lines are read, a rejected line is only a number'
 $list=Read-AccountList "[admins]`noperator`nadministrator`n[users]`nstaff" @('operator','administrator','staff')
 Check ($list.Admins -contains 'administrator' -and $list.Users -contains 'staff' -and -not $list.Roles.Count) 'an account that exists is a name, also when it looks like a role'
 Check (-not (Keep 'newperson').Reason) 'a listed user that still has to be created does not hold back deletions'
@@ -285,17 +285,17 @@ Check ($list.Admins -contains 'operator' -and $list.Users.Count -eq 1 -and $list
 $list=Read-AccountList "[admins]`noperator`n[users]`nmember01`n# Do not remove bob.`n# keep jo-ann" $people
 Check ((In-ReadmeText 'bob') -and (In-ReadmeText 'jo-ann') -and -not (In-ReadmeText 'jo') -and -not (In-ReadmeText 'users') -and -not (In-ReadmeText 'admins')) 'a name before a full stop is found, part of a name or a heading is not'
 $renamed=Account 'mr.stevenson' 710
-$short=Account 'alee' 711
-$short.FullName='Amy Lee'; $short.DisplayName='Amy Lee'
+$short=Account 'ilee' 711
+$short.FullName='Ida Lee'; $short.DisplayName='Ida Lee'
 $initial=Account 'jsmith' 712
 $member=Account 'member01' 713
 $local=@($op,$job,$web,$svc,$ordinary,$reserved,$renamed,$short,$initial,$member)
-$text="[admins]`noperator`nstanley.stevenson`njohn.smith`n[users]`nmember01`njob`nMagistrate`n# Amy Lee"
+$text="[admins]`noperator`nstanley.stevenson`njohn.smith`n[users]`nmember01`njob`nMagistrate`n# Ida Lee"
 $list=Read-AccountList $text $local.Name
 $authorized=@($list.Admins)+@($list.Users); $admins=$list.Admins; $groups=$list.Groups
 $doe=Account 'john.doe' 714
 $uncertain=Get-UncertainNames (@($local)+$doe)
-Check ($uncertain['mr.stevenson'] -and $uncertain['stanley.stevenson'] -and $uncertain.alee -and $uncertain.jsmith -and $uncertain['john.smith'] -and -not $uncertain['john.doe']) 'renames, short full name in text and first initial protect both sides'
+Check ($uncertain['mr.stevenson'] -and $uncertain['stanley.stevenson'] -and $uncertain.ilee -and $uncertain.jsmith -and $uncertain['john.smith'] -and -not $uncertain['john.doe']) 'renames, short full name in text and first initial protect both sides'
 $skipRid='-(500|501|502|503|504)$'; $Apply=$true; $ResetPasswords=$false
 $deleted=[Collections.Generic.HashSet[string]]::new()
 $created=[Collections.Generic.List[string]]::new()
@@ -345,7 +345,7 @@ Invoke-LocalReview *> $null
 Check (-not ($events -match '^demote') -and ($events -match '^add S-1-5-32-545')) 'unverified Users membership blocks demotion'
 $dropAdd=$false; $events.Clear(); $questions.Clear(); $inUsers=@()
 $out=Said { Invoke-LocalReview }
-Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|operator)'") -and ($questions -match "Delete.*'other'")) 'accounts of a service or web site, reserved, named in the list and own accounts are not offered for deletion'
+Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|ilee|operator)'") -and ($questions -match "Delete.*'other'")) 'accounts of a service or web site, reserved, named in the list and own accounts are not offered for deletion'
 Check (($questions -match "Delete.*'jsmith'") -and ($out -match 'Careful: jsmith looks like the missing README user john.smith')) 'an account that may be a renamed user is offered with a warning'
 Check (-not ($questions -match 'Magistrate|operator') -and ($questions -match "Remove 'svc' from Administrators") -and ($out -match 'Careful: svc runs the service export')) 'an unlisted administrator that a service uses is offered, with a warning first'
 Check (($out -match 'Magistrate is an administrator') -and ($out -match 'It is reserved')) 'a reserved administrator is named and not offered'
@@ -392,7 +392,7 @@ $passwordsBlocked=$false
 $adUsers=$local; $isDC=$true; $events.Clear(); $questions.Clear(); $groups=@{}
 $uncertain=Get-UncertainNames $adUsers
 $out=Said { Invoke-DomainReview }
-Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|operator)'") -and -not ($questions -match 'Magistrate|operator') -and
+Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|ilee|operator)'") -and -not ($questions -match 'Magistrate|operator') -and
     ($events -contains 'demote other') -and ($events -contains 'demote svc') -and ($out -match 'Careful: svc')) 'domain: same rules for deletion and demotion'
 foreach ($isDC in $true,$false) {
     foreach ($why in 'has a service principal name','runs the scheduled task Updater','is the default sign-in account') {
@@ -417,7 +417,7 @@ foreach ($isDC in $true,$false) {
 }
 & {
     $ResetPasswords=$true
-    $authorized=@($script:authorized)+@('web','svc','alee')
+    $authorized=@($script:authorized)+@('web','svc','ilee')
     $accounts=$local
     foreach ($isDC in $true,$false) {
         $events.Clear()
