@@ -6,7 +6,7 @@ These are community practice images, not official CyberPatriot images. We solved
 
 | Image | Scripts alone | Score reached | Points in this key | Status |
 |---|---|---|---|---|
-| [Chocolate Factory](chocolate-factory.md) | 65 | **99** | 100 | Tested; the last point (FileZilla update) is being tested |
+| [Chocolate Factory](chocolate-factory.md) | 65 | **100** | 100 | Tested |
 | [The New York Times](new-york-times.md) | 35 | **82** | 100 | Complete; the last items are not tested, Google Drive blocks the image |
 | [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
 | [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |

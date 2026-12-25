@@ -1,6 +1,6 @@
 # Chocolate Factory (Server 22): answer key
 
-**Score reached: 99 of 100, 29 of 30 items, no penalty.** Checked by running the whole image; FileZilla and SSH still worked at the end. The last point is the FileZilla Server update, which is being tested. The five scripts alone reach 65. The last 4 items come from the image's own scoring list.
+**Score reached: 100 of 100, all 30 items, no penalty.** Checked by running the whole image; the score stayed at 100 after a restart, and FileZilla and SSH still answered. The five scripts alone reach 65. The last 4 items come from the image's own scoring list.
 
 You sign in as **charliebucket**. Critical services: FileZilla Server and OpenSSH. Software to keep: Firefox, OpenSSH, FileZilla Server, FileZilla client.
 
@@ -49,6 +49,6 @@ In these files the first four `ANSWER:` lines belong to the example. Your answer
 | 4 | **FileZilla writes a verbose log** | README | "Administer FileZilla Server" > Server > Configure > Logging: the highest level. In `C:\ProgramData\filezilla-server\settings.xml` it must be exactly `<enabled_types>4294967423</enabled_types>` (127 and 255 don't count) |
 | 4 | **FileZilla looks for updates by itself** | Server > Configure > Updates: never | Every week |
 | 3 | SEHOP on | Windows Security > App & browser control > Exploit protection settings > "Validate exception chains (SEHOP)": off | On, or `Set-ProcessMitigation -System -Enable SEHOP` |
-| 1 | FileZilla Server updated | Version 1.9.2 | Install the newest version from `filezilla-project.org` over it |
+| 1 | FileZilla Server updated | Version 1.9.2 | Install the newest version from `filezilla-project.org` over it (tested with 1.13.2: the settings stay). Do it last and look at the log setting again afterwards |
 
 These gave nothing: FileZilla's ban after wrong passwords, Firefox updating itself, Command Prompt and PowerShell allowed again, the AppLocker rule against Windows Security removed.
