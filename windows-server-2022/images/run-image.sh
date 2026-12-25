@@ -15,12 +15,14 @@ mkdir -p "$OUT/shots"
 : > "$OUT/host.log"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$OUT/host.log"; }
-die() { log "FATAL: $*"; summary "FAILED: $*"; exit 1; }
+result() { echo "$KEY: $*" > "$OUT/result.txt"; }   # one line for the last job (images/verdict.py): tested, refused, control, pulled, skipped or failed
+die() { log "FATAL: $*"; summary "FAILED: $*"; result "failed $*"; exit 1; }
 summary() { { echo "### $TITLE"; echo; echo "$*"; echo; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 url() { echo "https://drive.usercontent.google.com/download?id=$1&export=download&confirm=t"; }
 
 [ -z "${ONLY:-}" ] && [ -f "$REPO/images/only.txt" ] && ONLY=$(tr -d ' \n' < "$REPO/images/only.txt")
-if [ -n "${ONLY:-}" ] && [[ ",${ONLY// /}," != *",$KEY,"* ]]; then log "skipped (only=$ONLY)"; exit 0; fi
+if [ -n "${ONLY:-}" ] && [[ ",${ONLY// /}," != *",$KEY,"* ]]; then log "skipped (only=$ONLY)"; result "skipped (only=$ONLY)"; exit 0; fi
+result "failed: the run stopped before it was finished"
 
 # fail fast on PowerShell syntax errors
 if command -v pwsh >/dev/null; then
@@ -196,6 +198,7 @@ if [ -n "${PULL_PATHS:-}" ]; then
     shred -u "$W/k.txt" 2>/dev/null || rm -f "$W/k.txt"
     log "pull bundle: $(stat -c %s "$OUT/pull.tgz.enc") bytes (encrypted)"
     summary "Pulled ${PULL_PATHS} (encrypted bundle, no boot)"
+    result "pulled ${PULL_PATHS}"
     exit 0
 fi
 
@@ -357,4 +360,9 @@ nbd_down
 sudo chown -R "$USER" "$OUT"
 "$PY" "$REPO/images/summarize.py" "$OUT" "$TITLE" | tee "$OUT/summary.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 cat "$OUT/summary.md"
+# Results are saved above in any case. The job is only green when every script ended with an exit code that is normal for its step.
+verdict=$(CONTROL="${CONTROL:-}" UPDATES="$UPDATES" "$PY" "$REPO/images/check.py" "$OUT"); rc=$?
+result "$verdict"; log "result: $verdict"; summary "Result: $verdict"
+[ "$rc" = 0 ] || echo "::error title=$KEY::$verdict"
 log "done"
+exit "$rc"

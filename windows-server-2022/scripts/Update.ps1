@@ -9,8 +9,8 @@
             and installs it over the old one. Settings, mail, bookmarks and
             policies.json stay. An ESR copy gets the newest ESR.
   others    names the other programs you should update by hand
-  windows   Windows updates straight from Microsoft, even when a planted policy
-            points to another update server. Smallest first. Never a new Windows
+  windows   Requests Windows Update directly, without editing WSUS policy.
+            Reports hidden updates for manual review. Never a new Windows
             version (Server 2022 to 2025): that is an upgrade, and not undoable.
 
   With -Apply it asks before each app and once for the Windows updates.
@@ -24,7 +24,9 @@
     .\Update.ps1 -Apply             # apps, then Windows updates: slow, often an hour or more
   -SkipApps     leave the apps alone
   -SkipWindows  leave the Windows updates alone
-  -Minutes      start no new Windows update after this long (default 120)
+  -Minutes      Windows Update wait budget from script start (default 120).
+                An installation in progress may continue after timeout.
+  Exit 1 for failed checks, failed updates or timeout. Declines are not failures.
 
   READ THE README FIRST: some say which versions to keep, or not to install updates.
   Updates cannot be undone from here, so take a VM snapshot before -Apply.
@@ -37,20 +39,28 @@ param(
     [switch]$Apply,
     [switch]$SkipApps,
     [switch]$SkipWindows,
-    [int]$Minutes = 120
+    [ValidateRange(0, 2147483647)][int]$Minutes = 120
 )
 
 $ErrorActionPreference = 'Continue'
+# An error that stops the script must also set the exit code: a caller in the same window would otherwise see the 0 of an earlier command.
+trap {
+    if ($_.Exception.WasThrownFromThrowStatement -or "$($_.InvocationInfo.Line)" -match '-ErrorAction Stop') { Write-Host "STOPPED: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+}
 $ProgressPreference = 'SilentlyContinue'
+if (-not [Environment]::Is64BitProcess) { Write-Host 'Use 64-bit Windows PowerShell.' -ForegroundColor Red; exit 1 }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { [Net.ServicePointManager]::SecurityProtocol = 'Tls12' }
 
-$start = Get-Date; $script:done = 0; $script:failed = 0; $script:old = 0; $script:restart = $false
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$script:done = 0; $script:failed = 0; $script:old = 0; $script:restart = $false
+$script:unknown = 0; $script:hiddenCount = 0; $script:declined = 0
 function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c }
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
 function Done-It([string]$t) { $script:done++; Say "    done: $t" 'Green' }
 function Failed-It([string]$t) { $script:failed++; Say "    FAILED: $t" 'Red' }
+function Failed-Check([string]$t) { $script:unknown++; Say "  [!] $t (check incomplete)" 'Yellow' }
 function Yes([string]$q) { return ((Read-Host "  $q [y/N]") -match '^\s*y') }
 
 # ---------------------------------------------------------------- apps
@@ -101,7 +111,7 @@ function Update-MozillaApp($a, [string]$new) {
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=(Mozilla Corporation|MZLA Technologies Corporation)(,|$)') { throw "the download is not signed by Mozilla ($($sig.Status)), so it was not run" }
         # Without RemoveDistributionDir=false the installer deletes policies.json
         $p = Start-Process -FilePath $file -ArgumentList "/S /InstallDirectoryPath=`"$($a.Dir)`" /RemoveDistributionDir=false" -PassThru -ErrorAction Stop; $null = $p.Handle
-        if (-not $p.WaitForExit(600000)) { throw 'the installer did not finish in 10 minutes' }
+        if (-not $p.WaitForExit(600000)) { throw 'installer timed out after 10 minutes and may still be running. Check its status before retrying' }
         $want = ConvertTo-Ver $new; $now = ''
         foreach ($i in 1..24) { $now = Get-MozillaVersion $a.Dir $a.Exe; if ((ConvertTo-Ver $now) -ge $want) { break }; Start-Sleep 5 }
         if ((ConvertTo-Ver $now) -ge $want) { Done-It "$name $($a.Version) -> $now   ($($a.Dir))" } else { throw "it still says version $now (installer exit code $($p.ExitCode))" }
@@ -117,11 +127,12 @@ if (-not $SkipApps) {
     Step 'APPS: Firefox and Thunderbird'
     $apps = @(Get-MozillaApp); if (-not $apps.Count) { Say '    neither is installed' 'Green' }
     foreach ($a in $apps) {
-        $new = ''; try { $new = Get-Newest $a.App $a.Esr } catch { Failed-It "could not ask Mozilla for the newest $($a.App): $($_.Exception.Message)"; continue }
+        if ($a.Version -notmatch '^\d+(\.\d+)+(esr)?$') { Failed-Check "unrecognized $($a.App) version in $($a.Dir). Review manually"; continue }
+        $new = ''; try { $new = Get-Newest $a.App $a.Esr } catch { Failed-Check "could not ask Mozilla for the newest $($a.App): $($_.Exception.Message)"; continue }
         $label = "$($a.App)$(if ($a.Esr) { ' ESR' }) $($a.Version)"
         if ((ConvertTo-Ver $a.Version) -ge (ConvertTo-Ver $new)) { Say "    $label is up to date   ($($a.Dir))" 'Green'; continue }
         $script:old++; Say "  [!] $label is old, the newest is $new   ($($a.Dir))" 'Yellow'
-        if ($Apply -and (Yes "Update $($a.App) to ${new}?")) { Update-MozillaApp $a $new }
+        if ($Apply) { if (Yes "Update $($a.App) to ${new}?") { Update-MozillaApp $a $new } else { $script:declined++ } }
     }
 
     Step 'OTHER PROGRAMS: update these by hand (Help > About, or the maker''s own site)'
@@ -136,64 +147,185 @@ if (-not $SkipApps) {
 # Microsoft also offers whole new Windows versions here (Server 2025 on a Server 2022, a newer Windows 11). Those are never installed.
 function Test-Upgrade($u) {
     foreach ($c in $u.Categories) { if ("$($c.CategoryID)" -eq '3689bdc8-b205-4af4-8d4a-a63924c5e9d5') { return $true } }     # Microsoft's category "Upgrades"
-    return ([string]$u.Title -match '(?i)^(feature update|upgrade) to |^(Microsoft )?Windows (10|11|Server,? (version )?\w+)(,? version \w+)?\s*(\(KB\d+\))?\s*$')
+    # Edition, architecture and build numbers can follow the version.
+    $title = [string]$u.Title
+    if ($title -match '^\s*(feature update|upgrade) to ') { return $true }
+    if ($title -match '\b(cumulative|security|servicing stack|dynamic) update\b') { return $false }
+    return ($title -match '^\s*(Microsoft )?Windows (10|11|Server,? (version )?(\d{4}|\d{2}H[12]|vNext))\b')
 }
-if (-not $SkipWindows) {
-    Step 'WINDOWS UPDATES, straight from Microsoft'
-    $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
-    $pol = Get-ItemProperty $wu -ErrorAction SilentlyContinue; $blocked = ''
-    foreach ($n in 'DisableWindowsUpdateAccess', 'DoNotConnectToWindowsUpdateInternetLocations') { if ($pol.$n -eq 1) { $blocked = "the policy $n blocks Windows Update. Run Harden.ps1 first, it removes that policy" } }
-    if ($pol.WUServer) { Say "  [?] a policy points updates to $($pol.WUServer). Unless the README names it, delete WUServer and UseWUServer in $wu" 'Yellow' }
-    foreach ($n in 'wuauserv', 'BITS', 'UsoSvc') {
-        $s = Get-Service $n -ErrorAction SilentlyContinue
-        if (-not $s) { $blocked = "the service $n is missing" }
-        elseif ("$($s.StartType)" -eq 'Disabled') {
-            if ($Apply) { try { Set-Service $n -StartupType Manual -ErrorAction Stop; Say "    $n was Disabled, now Manual" } catch { $blocked = "$n is Disabled and cannot be changed: $($_.Exception.Message)" } } else { $blocked = "the service $n is Disabled. -Apply or Harden.ps1 sets it to Manual" }
-        }
+
+# WUA's Begin* methods require an automation callback. Poll the job instead of
+# running PowerShell on a COM callback thread (which has no PowerShell runspace).
+function New-WuaCallback {
+    if (-not ('CpUpdate.Callback' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace CpUpdate {
+    [ComVisible(true), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    public interface ICallback { [DispId(0)] void Invoke(object job, object args); }
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None), ComDefaultInterface(typeof(ICallback))]
+    public sealed class Callback : ICallback { public void Invoke(object job, object args) {} }
+}
+'@
     }
-    if ($blocked) { Say "  [!] $blocked" 'Yellow'; if ($Apply) { $script:failed++ } }
-    else {
-        try {
-            if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) { $script:restart = $true; Say '  [?] Windows is waiting for a restart. Restart first: until then it may refuse updates.' 'Yellow' }
-            $session = New-Object -ComObject Microsoft.Update.Session; $session.ClientApplicationID = 'CP-Update'
-            $finder = $session.CreateUpdateSearcher(); $finder.ServerSelection = 2      # 2 = Microsoft, whatever a policy says
-            Say '    asking Microsoft (this can take 10 minutes on an old image)...' 'DarkGray'
-            $found = $finder.Search("IsInstalled=0 and IsHidden=0 and Type='Software' and BrowseOnly=0")
-            $list = @(foreach ($u in $found.Updates) { [pscustomobject]@{ Update = $u; Title = [string]$u.Title; MB = [math]::Round([double]$u.MaxDownloadSize / 1MB) } }) | Sort-Object MB
-            foreach ($x in @($list | Where-Object { Test-Upgrade $_.Update })) { Say "  [?] left out: $($x.Title)   (a new Windows version, not an update)" 'Yellow' }
-            $list = @($list | Where-Object { -not (Test-Upgrade $_.Update) })
-            if (-not $list.Count) { Say '    Windows is up to date' 'Green' }
-            else {
-                $script:old += $list.Count
-                # For the monthly update Windows reports 26 GB, but about 1 GB is downloaded (System Hardening 9)
-                foreach ($x in $list) { Say "  [!] $($x.Title)   ($(if ($x.MB -gt 2000) { 'big, usually about 1 GB' } else { "up to $($x.MB) MB" }))" 'Yellow' }
-                if ($Apply -and (Yes "Install these $($list.Count) Windows updates now?")) {
-                    $n = 0
-                    foreach ($x in $list) {
-                        $n++; $t0 = Get-Date
-                        if (((Get-Date) - $start).TotalMinutes -ge $Minutes) { Say "    stopped after $Minutes minutes: $($list.Count - $n + 1) not started. Restart and run Update.ps1 again" 'Yellow'; break }
-                        Say "    $n of $($list.Count), started $(Get-Date -Format HH:mm): $($x.Title)" 'DarkGray'
-                        try {
-                            if (-not $x.Update.EulaAccepted) { $x.Update.AcceptEula() }
-                            $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($x.Update)
-                            $dl = $session.CreateUpdateDownloader(); $dl.Updates = $one; $r = $dl.Download()
-                            if (-not $x.Update.IsDownloaded) { throw ('the download failed (result {0}, error 0x{1:X8})' -f $r.ResultCode, $r.HResult) }
-                            $in = $session.CreateUpdateInstaller(); $in.Updates = $one; try { $in.AllowSourcePrompts = $false } catch { }
-                            $r = $in.Install(); if ($r.RebootRequired) { $script:restart = $true }
-                            if ($r.ResultCode -in 2, 3) { Done-It "$($x.Title)   ($([math]::Round(((Get-Date) - $t0).TotalMinutes, 1)) min)" }
-                            else { throw ('the install failed (result {0}, error 0x{1:X8})' -f $r.ResultCode, $r.GetUpdateResult(0).HResult) }
-                        } catch { Failed-It "$($x.Title): $($_.Exception.Message)" }
-                    }
-                }
-            }
-        } catch {
-            $m = $_.Exception.Message; if ($_.Exception.InnerException) { $m = $_.Exception.InnerException.Message }
-            Failed-It "Windows Update did not answer: $m  Check the internet connection, then Settings > Windows Update"
+    return [CpUpdate.Callback]::new()
+}
+
+function Invoke-WuaOperation($client, [string]$stage, [string]$criteria) {
+    if ($clock.Elapsed.TotalMinutes -ge $Minutes) { throw [TimeoutException]::new("time limit reached before $stage") }
+    $job = switch ($stage) {
+        'search'   { $client.BeginSearch($criteria, $callback, $null) }
+        'download' { $client.BeginDownload($callback, $callback, $null) }
+        'install'  { $client.BeginInstall($callback, $callback, $null) }
+    }
+    if ($null -eq $job) { throw "Windows Update did not start the $stage" }
+    while (-not $job.IsCompleted) {
+        if ($clock.Elapsed.TotalMinutes -ge $Minutes) {
+            # Never kill an installer. RequestAbort is asynchronous as well.
+            if ($stage -ne 'install') { try { $job.RequestAbort() } catch { } }
+            throw [TimeoutException]::new("$stage timed out after the $Minutes minute budget. It may still be running. Check Windows Update before retrying")
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    switch ($stage) {
+        'search'   { $client.EndSearch($job) }
+        'download' { $client.EndDownload($job) }
+        'install'  { $client.EndInstall($job) }
+    }
+}
+
+function Assert-WuaResult($result, [string]$stage) {
+    # OperationResultCode 2 is success. Code 3 is partial even if the other
+    # result is successful, or the payload was already in the download cache.
+    if ($stage -eq 'search') {
+        if ($result.ResultCode -ne 2 -or $result.Warnings.Count -or $null -eq $result.Updates) {
+            $detail = if ($result.ResultCode -eq 3) { 'succeeded with errors' } else { 'incomplete' }
+            throw "search $detail (result $($result.ResultCode), warnings $($result.Warnings.Count))"
+        }
+        return
+    }
+    if ($null -eq $result) { throw "$stage returned no result" }
+    if ($stage -eq 'install' -and $result.RebootRequired) { $script:restart = $true }
+    try { $item = $result.GetUpdateResult(0) } catch { $item = $null }
+    if ($stage -eq 'install' -and $item.RebootRequired) { $script:restart = $true }
+    if (0x00240005 -in $result.HResult, $item.HResult) { $script:restart = $true }
+    # WU_S_UPDATE_ERROR reports errors even though the HRESULT sign bit is clear.
+    $partial = (3 -in $result.ResultCode, $item.ResultCode) -or (0x00240003 -in $result.HResult, $item.HResult)
+    if ($null -eq $item) {
+        $detail = if ($partial) { 'succeeded with errors (partial)' } else { 'incomplete' }
+        throw ('{0} {1} (overall {2}, 0x{3:X8}, missing per-update result)' -f $stage, $detail, $result.ResultCode, $result.HResult)
+    }
+    foreach ($r in $result, $item) {
+        if ($partial -or $r.ResultCode -ne 2 -or $null -eq $r.HResult -or ([long]$r.HResult -band 2147483648)) {
+            $reason = if ($partial) { 'succeeded with errors (partial)' } else { 'failed or incomplete' }
+            throw ('{0} {1} (overall {2}, 0x{3:X8}; update {4}, 0x{5:X8})' -f $stage, $reason, $result.ResultCode, $result.HResult, $item.ResultCode, $item.HResult)
         }
     }
 }
 
+function Invoke-WindowsUpdates {
+    $ErrorActionPreference = 'Stop'
+    $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    try {
+        if ($clock.Elapsed.TotalMinutes -ge $Minutes) { throw 'time limit reached before Windows Update checks' }
+        $pol = $au = $null
+        try { $pol = Get-ItemProperty -LiteralPath $wu } catch [System.Management.Automation.ItemNotFoundException] { }
+        try { $au = Get-ItemProperty -LiteralPath "$wu\AU" } catch [System.Management.Automation.ItemNotFoundException] { }
+        if ($pol.WUServer -or $au.UseWUServer -eq 1) {
+            # Never echo credentials, query strings or paths from a policy URL.
+            $uri = $null
+            $server = if ([uri]::TryCreate([string]$pol.WUServer, 'Absolute', [ref]$uri) -and $uri.Scheme -in 'http','https') { $uri.Host } else { 'missing or invalid address' }
+            Say "  [?] WSUS ($server). Review WUServer in $wu and UseWUServer in $wu\AU against the README. This script requests Microsoft directly and leaves policy unchanged." 'Yellow'
+        }
+        foreach ($n in 'DisableWindowsUpdateAccess', 'DoNotConnectToWindowsUpdateInternetLocations') {
+            if ($pol.$n -eq 1) { Failed-Check "the policy $n blocks Windows Update. Check the README and update policy"; return }
+        }
+        foreach ($n in 'wuauserv', 'BITS', 'UsoSvc') {
+            $s = Get-Service $n -ErrorAction SilentlyContinue
+            if (-not $s) { Failed-Check "the service $n is missing or inaccessible"; return }
+            if ("$($s.StartType)" -eq 'Disabled') {
+                if (-not $Apply) { Failed-Check "the service $n is Disabled. -Apply sets it to Manual"; return }
+                Set-Service $n -StartupType Manual -ErrorAction Stop
+                Say "    $n was Disabled, now Manual"
+            }
+        }
+        if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) { $script:restart = $true; Say '  [?] Windows is waiting for a restart. Restart first: until then it may refuse updates.' 'Yellow' }
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $session.ClientApplicationID = 'CP-Update'
+        $finder = $session.CreateUpdateSearcher()
+        $finder.ServerSelection = 2      # ssWindowsUpdate, no fallback to a policy URL
+        if ($finder.ServerSelection -ne 2) { throw 'could not select Windows Update directly' }
+        $callback = New-WuaCallback
+        Say '    asking Microsoft (this can take 10 minutes on an old image)...' 'DarkGray'
+        $filter = "IsInstalled=0 and Type='Software' and BrowseOnly=0"
+        $found = Invoke-WuaOperation $finder search "($filter and IsHidden=0) or ($filter and IsHidden=1)"
+        Assert-WuaResult $found search
+        $list = @(foreach ($u in $found.Updates) {
+            if (Test-Upgrade $u) { Say "  [?] left out: $($u.Title)   (a new Windows version, not an update)" 'Yellow'; continue }
+            if ($null -eq $u.IsHidden) { throw 'could not determine whether an update is hidden' }
+            if ($u.IsHidden) {
+                $script:hiddenCount++
+                Say "  [?] hidden, review manually: $($u.Title)" 'Yellow'
+                continue
+            }
+            [pscustomobject]@{ Update = $u; Title = [string]$u.Title; MB = [math]::Round([double]$u.MaxDownloadSize / 1MB) }
+        })
+        if (-not $list.Count) {
+            if (-not $script:hiddenCount) { Say '    Windows is up to date (non-optional software updates)' 'Green' }
+            return
+        }
+        $list = @($list | Sort-Object MB)
+        $script:old += $list.Count
+        foreach ($x in $list) { Say "  [!] $($x.Title)   ($(if ($x.MB -gt 2000) { 'big, usually about 1 GB' } else { "up to $($x.MB) MB" }))" 'Yellow' }
+        if (-not $Apply) { return }
+        if (-not (Yes "Install these $($list.Count) Windows updates now?")) { $script:declined += $list.Count; return }
+        $n = 0
+        foreach ($x in $list) {
+            if ($clock.Elapsed.TotalMinutes -ge $Minutes) { Failed-It "time limit reached. $($list.Count - $n) Windows updates not started"; break }
+            $n++; $t0 = Get-Date
+            Say "    $n of $($list.Count), started $(Get-Date -Format HH:mm): $($x.Title)" 'DarkGray'
+            try {
+                if (-not $x.Update.EulaAccepted) { $x.Update.AcceptEula() }
+                $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($x.Update)
+                $dl = $session.CreateUpdateDownloader(); $dl.Updates = $one
+                Assert-WuaResult (Invoke-WuaOperation $dl download) download
+                if (-not $x.Update.IsDownloaded) { throw 'download reported success but files are not ready' }
+                $installer = $session.CreateUpdateInstaller(); $installer.Updates = $one
+                $installer.AllowSourcePrompts = $false
+                Assert-WuaResult (Invoke-WuaOperation $installer install) install
+                Done-It "$($x.Title)   ($([math]::Round(((Get-Date) - $t0).TotalMinutes, 1)) min)"
+            } catch [TimeoutException] {
+                Failed-It "$($x.Title): $($_.Exception.Message). $($list.Count - $n) more not started"
+                break
+            } catch { Failed-It "$($x.Title): $($_.Exception.Message)" }
+        }
+    } catch { Failed-Check "Windows Update: $($_.Exception.Message)" }
+}
+
+function Show-UpdateSummary {
+    $notes = @()
+    if ($SkipApps) { $notes += 'app checks skipped' }
+    if ($SkipWindows) { $notes += 'Windows checks skipped' }
+    if ($script:unknown) { $notes += "could not check $($script:unknown) (status unknown)" }
+    if ($script:hiddenCount) { $notes += "$($script:hiddenCount) hidden for manual review" }
+    if ($script:declined) { $notes += "$($script:declined) declined" }
+    $suffix = if ($notes.Count) { ' ' + ($notes -join '. ') + '.' } else { '' }
+    $color = if ($script:unknown -or $script:failed) { 'Yellow' } else { 'Cyan' }
+    if (-not $Apply) {
+        Say "PREVIEW ONLY: $($script:old) available to update. Nothing was changed.$suffix" $color
+    } elseif ($script:unknown) {
+        Say "INCOMPLETE: $($script:done) updated, $($script:failed) update failures.$suffix" $color
+    } else {
+        Say "DONE: $($script:done) updated, $($script:failed) failed, in $([math]::Round($clock.Elapsed.TotalMinutes)) min.$suffix" $color
+    }
+    if ($script:restart) { Say 'RESTART NEEDED: Windows finishes the updates while it restarts. Then run Update.ps1 again.' 'Yellow' }
+    if ($script:failed -or $script:unknown) { return 1 }
+    return 0
+}
+
+if (-not $SkipWindows) {
+    Step 'WINDOWS UPDATES, straight from Microsoft'
+    Invoke-WindowsUpdates
+}
 Say ''
-if (-not $Apply) { Say "PREVIEW ONLY: $($script:old) thing$(if ($script:old -ne 1) { 's' }) out of date, nothing was changed. Take a snapshot, then run: .\Update.ps1 -Apply" 'Cyan' }
-else { Say "DONE: $($script:done) updated, $($script:failed) failed, in $([math]::Round(((Get-Date) - $start).TotalMinutes)) min." 'Cyan' }
-if ($script:restart) { Say 'RESTART NEEDED: Windows finishes the updates while it restarts. Then run Update.ps1 again.' 'Yellow' }
+exit (Show-UpdateSummary)

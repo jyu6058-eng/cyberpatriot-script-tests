@@ -16,18 +16,64 @@ Read the README on the image, answer the forensics questions and take a snapshot
 | Step | Command | What it does |
 |---|---|---|
 | 1 | `.\Audit.ps1` | Lists problems, changes nothing. `[!]` is probably bad, `[?]` means check the README. |
-| 2 | `.\Harden.ps1 -DryRun`, then `.\Harden.ps1` | Security settings. The first one only shows the changes. If the README names a password length, add for example `-MinPasswordLength 10`. |
+| 2 | `.\Harden.ps1 -DryRun`, then `.\Harden.ps1` | Security settings. The first one only shows the changes. The second one asks once whether you are ready (on a domain controller: `y` = with the domain, `server` = only this server), then goes on. It asks again only if a step could lock somebody out. If the README names a number, add it, see below. |
 | 3 | restart | Harden asks for it. |
-| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, services, shares, hosts file, firewall, web sites, SSH, FTP. Asks before each change. Put the README's critical services after `-Keep`. |
+| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, services, shares, hosts file, firewall, web sites, SSH, FTP. Asks before each change. Put the README's critical services after `-Keep`, and also the names of shares or folders that people must write to. Add `uploads` if the README wants FTP uploads. |
 | 5 | `.\Update.ps1 -Apply -SkipWindows` | Newest Firefox and Thunderbird. |
 | 6 | `.\Harden.ps1 -SkipFeatures` | Again, because something Cleanup removed may have switched settings back. |
-| 7 | `.\Users.ps1 -ListFile users.txt`, then add `-Apply -ResetPasswords` | Users and administrators. Paste the README's lists into `users.txt` first. The first run only reports; `-ResetPasswords` gives everybody else a new password. |
+| 7 | `.\Users.ps1 -ListFile users.txt`, then add `-Apply -ResetPasswords` | Users and administrators. Paste the README's lists into `users.txt` first. The first run only reports. With `-Apply` it asks about each person: for somebody who is not on the list, `y` turns the account off and `delete` removes it, which cannot be undone. `-ResetPasswords` offers everybody else a new password. |
 | 8 | `.\Update.ps1 -Apply` | Windows updates. Slow, and it earned no points on the two images tried, so do it last. |
 
 Look at the scoring report after each step. The top of each script explains all its options, and how to undo changes.
 
+### Numbers from the README
+
+Harden sets normal values by itself and replaces planted ones such as a lockout after 1 wrong password. If the README
+asks for something else, give the number and it wins:
+
+`-MinPasswordLength 14` `-PasswordHistory 24` `-MinPasswordAge 1` `-MaxPasswordAge 60` `-LockoutThreshold 10`
+`-LockoutDuration 30` `-LockoutReset 30`
+
+The numbers shown are the normal values. Ages are in days, the other times in minutes.
+
+### Steps that are held back
+
+If one step could do harm, the script leaves out only that step, prints `HELD BACK` with the reason, and does the rest.
+
+| Script | Held back | What to do |
+|---|---|---|
+| Harden | The maximum password age, if somebody's password is already older | Give the accounts it names a new password and run Harden again, or answer `y`. |
+| Harden | The firewall for a network that is in use, if a running program has no rule for it | Add a rule, or answer `y`. `y` is the usual answer on a practice image. |
+| Harden | Domain settings on a domain controller, if you answered `server` | Run it again and answer `y`. |
+| Users | Turning off or deleting unlisted people, if the README names only a role ("all help desk staff") | Compare the accounts by hand. |
+
+Accounts that a service, a scheduled task or a web site signs in with are named, but Users never offers to change them.
+
+### Runs without a person
+
+Nobody can answer the questions there, so give the answers as switches:
+
+    .\Harden.ps1 -ReviewedRequirements -ReviewedFirewallRisk -ReviewedPasswordAge -AllowDomainChanges
+
+`-ReviewedRequirements` skips the question at the start. The other three allow the steps in the table above; leave one
+out and that step is held back. `Users.ps1` always needs somebody to answer.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | Something failed. The output says what, with `FAILED` or `STOPPED`. Users, Cleanup and Update also use 1 if they cannot start. |
+| 2 | Harden: a step was held back, the rest is done. Users: it only reported, because the lists were not clear or not confirmed. |
+| 3 | Harden did not start (no administrator, a workstation, or no yes to the first question). Nothing was changed. |
+
+### Where the old values are
+
+Harden makes a folder `CP-Backup-<time>` and Cleanup a folder `CP-Cleanup-<time>` on the desktop. Users writes the
+groups, SID and description of an account down before it changes it, and saves new passwords encrypted for you. Each
+script prints the place.
+
 ## Scores on practice images
 
+These were measured with the version before the held-back steps and the questions above were added, and not again since.
 Without forensics questions, and with a stand-in for a student who picks only the `[!]` items:
 
 | Image | Before | After |
@@ -39,23 +85,36 @@ Without forensics questions, and with a stand-in for a student who picks only th
 
 ## Tests
 
-`.github/workflows/windows-server-2022-test.yml` runs on a throwaway GitHub Actions Windows Server 2022 VM (Windows
-PowerShell 5.1) with IIS, FTP, DNS and the Telnet client installed so those code paths run.
+**Offline:** `tests/mock-*.ps1` run parts of the scripts against stand-ins, including the parts for a domain controller.
+They change nothing, so they also run on a normal PC:
+
+    Get-ChildItem .\tests\mock-*.ps1 | ForEach-Object { powershell -NoProfile -ExecutionPolicy Bypass -File $_.FullName }
+    python .\tests\test_images.py
+
+Do not start the other files in `tests` on your own PC: they plant problems and change settings.
+
+**On a real server:** `.github/workflows/windows-server-2022-test.yml` runs the offline tests, and also the
+scripts themselves on a throwaway GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1) with IIS, FTP, DNS and
+the Telnet client installed so those code paths run.
 
 1. `tests/plant.ps1` plants CyberPatriot-style vulnerabilities. It blocks inbound test ports first, so nothing planted
    is reachable from the internet.
-2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing; then Users `-Apply` and
-   Harden run; then Harden runs again with `-ExploitProtection`. Then `tests/run-cleanup.ps1` runs Cleanup as a preview
-   (must change nothing), runs it with `-Apply` picking only planted items, and runs every command in its `UNDO.txt`
+2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing; then Users `-Apply` runs.
+   Harden runs once while a web site account has an old password: only the maximum password age may be missing after
+   that. Then it runs with all switches, and again with `-ExploitProtection`. Then `tests/run-cleanup.ps1` runs Cleanup
+   as a preview (must change nothing), runs it with `-Apply` picking only planted items, and runs every command in its `UNDO.txt`
    (must put everything back).
 3. `tests/verify.ps1` checks what Audit detected, that it raised no false positives on stock Windows items, and the real
    Windows state afterwards. It writes a pass/fail table to the job summary.
 4. `tests/run-ssh.ps1` runs a real OpenSSH server with unsafe settings and an unknown key. After Harden and Cleanup the
    right people must still be able to sign in with their keys, and the unknown key must be gone.
 
-`Update.ps1` is the same file as `../scripts/Update.ps1` (the test checks that) and is tested by `../tests/run-update.ps1`.
+`Update.ps1` is no longer the same file as `../scripts/Update.ps1`: this one also ends with an exit code. It is tested by
+`tests/run-update.ps1` in a job of its own.
 
 ## Practice image test (`images/`)
+
+A run fails if a script ends with an exit code that is not expected, or if no image was tested at all.
 
 Start `.github/workflows/practice-images.yml` by hand and name the images in `only`. It boots community practice images
 (VMware) under QEMU/KVM on a Linux runner, runs Audit, Users (dry run), Harden, a restart, Audit, Cleanup (only its `[!]`

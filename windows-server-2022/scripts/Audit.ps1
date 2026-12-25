@@ -38,8 +38,55 @@ param(
 $ErrorActionPreference = 'SilentlyContinue'
 $script:Report = New-Object System.Collections.Generic.List[string]
 $script:FlagCount = 0
+$script:Skipped = 0
+function Skip-Check([string]$what) {
+    $script:Skipped++
+    Check "Skipped: $what. Verify manually."
+}
+function Get-ReviewedGroup([string]$name) {
+    try { return Get-ADGroup -Identity $name -Properties member -ErrorAction Stop }
+    catch { Skip-Check "AD group $name unavailable" }
+}
+function Get-ReviewedAcl([string]$dn) {
+    try { return (Get-Acl -Path "AD:$dn" -ErrorAction Stop).Access }
+    catch { Skip-Check "AD permissions on $dn" }
+}
+function Test-ReplicationGrant($ace) {
+    if ($ace.AccessControlType -ne 'Allow' -or $ace.PropagationFlags -match 'InheritOnly') { return $false }
+    $rights = [string]$ace.ActiveDirectoryRights
+    if ($rights -match '\bGenericAll\b') { return $true }
+    return ($rights -match '\bExtendedRight\b' -and [string]$ace.ObjectType -in
+        '00000000-0000-0000-0000-000000000000','1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2')
+}
+# Windows gives these rights itself: domain controllers, SYSTEM, Administrators, Domain Admins of this domain and
+# Enterprise Admins of the forest root. Compared by SID, so an account with a similar name is still reported.
+function Test-ExpectedReplicationIdentity([string]$sid,[string]$domainSid,[string]$forestSid = $domainSid) {
+    if (-not $sid) { return $false }
+    return $sid -in 'S-1-5-9','S-1-5-18','S-1-5-32-544',"$domainSid-512","$domainSid-516","$domainSid-521","$forestSid-498","$forestSid-519"
+}
+# Hides the password itself and nothing else: commands, arguments, paths, addresses and ports stay readable (forensics questions ask for them)
+function Get-SafeLine([string]$text) {
+    $value = '(?:"[^"]*"|''[^'']*''|[^\s"'',;&|]+)'
+    $h = '[hidden]'
+    $text = $text -replace "(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|credential|cpassword)\b[`"']?\s*[:=]\s*)(?!\[hidden\])$value", "`$1$h"
+    $text = $text -replace "(?i)((?:^|\s)(?:--?|/)(?:password|passwd|passphrase|pass|pwd|pw|rp|token|secret)\s+)(?![-/\[])$value", "`$1$h"
+    $text = $text -replace "(?i)(\bp[sa]exec\S*\s.*?\s[-/]p\s+)(?!\[)$value", "`$1$h"
+    $text = $text -replace "(?i)((?:^|\s)[-/]p\s+)(?!\d{1,5}(?:\s|`$))(?![-/\[])$value", "`$1$h"          # -p 4444 is a port
+    $text = $text -replace "(?i)(\bConvertTo-SecureString\s+(?:-(?:AsPlainText|Force)\s+)*(?:-String\s+)?)(?![-`$(\[])$value", "`$1$h"
+    $text = $text -replace "(?i)(\bnet1?(?:\.exe)?`"?\s+user\s+(?:`"[^`"]*`"|[^\s/]\S*)\s+)(?![/*\[])$value", "`$1$h"      # net user NAME PASSWORD
+    $text = $text -replace "(?i)(\bnet1?(?:\.exe)?`"?\s+use\s+(?:\S:\s+|\*\s+)?\\\\\S+\s+)(?![/*\[])$value", "`$1$h"    # net use \\SERVER\SHARE PASSWORD
+    $text = $text -replace "(?i)(\s/u(?:ser)?:$value\s+)(?![-/*\[&|>])$value", "`$1$h"
+    return ($text -replace '(://[^/\s:@]+:)[^/\s@]+(@)', "`$1$h`$2")                                         # https://user:PASSWORD@host
+}
+# Says where the hidden part can be read, only when something in the line is hidden
+function Add-Source([string]$text, [string]$where) {
+    if ((Get-SafeLine $text) -cne $text) { return "$text   (hidden part, read it here: $where)" }
+    return $text
+}
+
 
 function Out-Line([string]$text, [string]$color = 'Gray') {
+    $text = Get-SafeLine $text
     Write-Host $text -ForegroundColor $color
     $script:Report.Add($text)
 }
@@ -71,12 +118,20 @@ $mimiRx = '(?i)mimikatz|mimidrv|mimilib|gentilkiwi|benjamin delpy'   # survives 
 $engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'   # aeacus, the official client, Magistrate, and engines in C:\Scoring (System Hardening 9)
 function Is-Engine([string]$p) { return ($p -match $engineRx) }
 # One failing check must not cost the whole report (a broken image can make almost any command throw).
-trap { Out-Line "[?] One check stopped with an error and was skipped: $($_.Exception.Message)" 'Yellow'; continue }
+trap {
+    if (-not $script:started) { throw }
+    Skip-Check "check at line $($_.InvocationInfo.ScriptLineNumber)"
+    continue
+}
 $engineUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'   # accounts a scoring engine runs as (Mushroom Kingdom: AD user MAGISTRATE)
 
 # What a web address answers right now: the HTTP status number, or 0 with the reason when nothing answers
 function Get-WebAnswer([string]$url, [string]$hostName) {
     try {
+        $dest = [uri]$url
+        if (-not $dest.IsLoopback -and $dest.Host -notin @(Get-NetIPAddress -ErrorAction Stop | ForEach-Object { $_.IPAddress })) {
+            return @{ Code=0; Text='nonlocal binding skipped' }
+        }
         $rq = [Net.HttpWebRequest]::Create($url); $rq.Timeout = 10000; $rq.Proxy = $null; $rq.AllowAutoRedirect = $false; $rq.UserAgent = 'local check'; if ($hostName) { $rq.Host = $hostName }
         $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close(); return @{ Code = $code; Text = "$code" }
     } catch {
@@ -91,11 +146,20 @@ function Get-SiteAddresses($site) {   # http bindings look like *:80:  or  10.0.
     }
 }
 
+# Passes the first $Max objects on and says how many were left out
+function Limit-Output([int]$Max) {
+    begin   { $seen = 0 }
+    process { $seen++; if ($seen -le $Max) { $_ } }
+    end     { if ($seen -gt $Max) { Check "... and $($seen - $Max) more like this, not shown" } }
+}
+
 # ---------------------------------------------------------------- preflight
+if (-not [Environment]::Is64BitProcess) { Write-Host 'Use 64-bit Windows PowerShell.' -ForegroundColor Red; exit 1 }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
 
-$os          = Get-CimInstance Win32_OperatingSystem
+$os          = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+if ([int]$os.ProductType -notin 1,2,3) { throw 'Unknown Windows role. Stopping before changes.' }
 $productType = [int]$os.ProductType          # 1 = workstation, 2 = domain controller, 3 = member/standalone server
 $isDC        = ($productType -eq 2)
 $build       = [int]$os.BuildNumber          # Server 2022 = 20348 (2016 = 14393, 2019 = 17763, 2025 = 26100)
@@ -105,11 +169,12 @@ if ($productType -eq 1 -and -not $Force) {
     exit 1
 }
 $me          = [Security.Principal.WindowsIdentity]::GetCurrent()
-$stamp       = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp       = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $desktop     = [Environment]::GetFolderPath('Desktop')
-if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = Join-Path $env:PUBLIC 'Desktop' }   # e.g. running as SYSTEM
+if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = [Environment]::GetFolderPath('LocalApplicationData') }   # e.g. running as SYSTEM
 $reportPath  = Join-Path $desktop "CP-Audit-$stamp.txt"
 
+$script:started = $true
 Section 'SYSTEM'
 Info "OS:            $($os.Caption)  build $($os.BuildNumber).$(Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'UBR')"
 Info "Role:          $(switch ($productType) { 1 {'Workstation'} 2 {'DOMAIN CONTROLLER'} 3 {'Server'} })"
@@ -257,9 +322,9 @@ if (-not $isDC) {
         $members = $null
         try { $members = Get-LocalGroupMember -Group $g.Name -ErrorAction Stop | Select-Object -ExpandProperty Name }
         catch {
-            # Get-LocalGroupMember breaks on orphaned SIDs; fall back to net.exe
-            $raw = net localgroup "$($g.Name)" 2>$null
-            if ($raw) { $members = $raw | Select-Object -Skip 6 | Where-Object { $_ -and $_ -notmatch 'command completed' } }
+            # Get-LocalGroupMember breaks on orphaned SIDs; ADSI still lists everybody (net.exe hides the orphan)
+            try { $members = @(([ADSI]"WinNT://$env:COMPUTERNAME/$($g.Name),group").Invoke('Members') | ForEach-Object { $_.GetType().InvokeMember('Name', 'GetProperty', $null, $_, $null) }) }
+            catch { Skip-Check "membership of $($g.Name)"; continue }
         }
         if ($members) {
             $line = "{0,-35} {1}" -f $g.Name, ($members -join ', ')
@@ -275,7 +340,7 @@ else {
     Out-Table ($adUsers | Select-Object SamAccountName, Enabled, PasswordNeverExpires, PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, @{n='SPN';e={($_.ServicePrincipalName -join ';')}}, Description)
     # Members of the admin groups, including members through primaryGroupID (they never show in the member attribute or in dsa.msc's Members tab).
     $privRid = @{ 512 = 'Domain Admins'; 518 = 'Schema Admins'; 519 = 'Enterprise Admins'; 544 = 'Administrators' }
-    $privDn = @('Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators' | ForEach-Object { (Get-ADGroup $_ -ErrorAction SilentlyContinue).DistinguishedName } | Where-Object { $_ })
+    $privDn = @('Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators' | ForEach-Object { (Get-ReviewedGroup $_).DistinguishedName } | Where-Object { $_ })
     foreach ($u in $adUsers) {
         $sam = $u.SamAccountName; $rid = [int]($u.SID.Value -split '-')[-1]
         if ($sam -eq 'krbtgt') {
@@ -312,11 +377,11 @@ else {
         $who = @($c.'msDS-AllowedToActOnBehalfOfOtherIdentity'.Access | ForEach-Object { $_.IdentityReference.Value }) -join ', '
         Flag "Computer $($c.Name) lets $who impersonate any user to it (resource-based constrained delegation): Set-ADComputer $($c.Name) -Clear msDS-AllowedToActOnBehalfOfOtherIdentity"
     }
-    foreach ($grp in Get-ADGroup -Filter * -Properties SIDHistory -ErrorAction SilentlyContinue | Where-Object { @($_.SIDHistory).Count }) { Flag "AD group '$($grp.Name)' has SID history $(@($grp.SIDHistory) -join ', ')" }
+    try { foreach ($grp in Get-ADGroup -Filter * -Properties SIDHistory -ErrorAction Stop | Where-Object { @($_.SIDHistory).Count }) { Flag "AD group '$($grp.Name)' has SID history $(@($grp.SIDHistory) -join ', ')" } } catch { Skip-Check 'AD group SID history' }
     $dom0 = Get-ADDomain; $for0 = Get-ADForest
     Info "Domain $($dom0.DNSRoot) (NetBIOS $($dom0.NetBIOSName))  domain level $($dom0.DomainMode)  forest level $($for0.ForestMode)"
     $rb = Get-ADOptionalFeature -Filter "Name -eq 'Recycle Bin Feature'" -ErrorAction SilentlyContinue
-    if ($rb -and -not @($rb.EnabledScopes).Count) { Check 'AD Recycle Bin is OFF (deleted users cannot be restored with their groups; Harden.ps1 turns it on)' } elseif ($rb) { Info 'AD Recycle Bin is on (deleted objects: Get-ADObject -Filter * -IncludeDeletedObjects)' }
+    if ($rb -and -not @($rb.EnabledScopes).Count) { Check 'AD Recycle Bin is OFF (deleted users cannot be restored with their groups; Harden.ps1 -AllowDomainChanges turns it on)' } elseif ($rb) { Info 'AD Recycle Bin is on (deleted objects: Get-ADObject -Filter * -IncludeDeletedObjects)' }
     foreach ($t in Get-ADTrust -Filter * -ErrorAction SilentlyContinue) {
         $line = "Trust with $($t.Target): direction $($t.Direction), type $($t.TrustType), SID filtering $(if ($t.SIDFilteringQuarantined) {'on'} else {'OFF'})"
         if (-not $t.SIDFilteringQuarantined -and -not $t.IntraForest -and -not $t.ForestTransitive) { Flag $line } else { Check $line }
@@ -327,7 +392,7 @@ else {
     $priv = 'Administrators','Domain Admins','Enterprise Admins','Schema Admins','Account Operators','Backup Operators','Server Operators','Print Operators','DnsAdmins','Group Policy Creator Owners',
             'Key Admins','Enterprise Key Admins','Cert Publishers','Remote Desktop Users','Pre-Windows 2000 Compatible Access','Remote Management Users','Protected Users'
     foreach ($g in $priv) {
-        $grp = Get-ADGroup -Identity $g -Properties member -ErrorAction SilentlyContinue
+        $grp = Get-ReviewedGroup $g
         if (-not $grp) { continue }
         $names = @($grp.member | ForEach-Object { ($_ -split ',')[0] -replace '^CN=' })
         $gRid = [int]($grp.SID.Value -split '-')[-1]
@@ -340,16 +405,20 @@ else {
 
     Out-Line ''
     Info 'Who can DCSync (Replicating Directory Changes / Changes All on the domain root):'
-    $domainDN = (Get-ADDomain).DistinguishedName
-    $replGuids = @('1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2')
-    $acl = Get-Acl -Path "AD:$domainDN"
-    foreach ($ace in $acl.Access) {
-        if ($replGuids -contains $ace.ObjectType.ToString() -and $ace.AccessControlType -eq 'Allow') {
+    try {
+        $directory = Get-ADDomain -ErrorAction Stop
+        $domainDN = $directory.DistinguishedName
+        $forestSid = $directory.DomainSID.Value
+        try { $forestSid = (Get-ADDomain -Identity (Get-ADForest -ErrorAction Stop).RootDomain -ErrorAction Stop).DomainSID.Value } catch { Skip-Check 'forest root domain SID' }
+        foreach ($ace in Get-ReviewedAcl $domainDN) {
+            if (-not (Test-ReplicationGrant $ace)) { continue }
             $who = $ace.IdentityReference.Value
-            if ($who -match 'Domain Controllers|Enterprise Domain Controllers|Enterprise Read-only Domain Controllers|BUILTIN\\Administrators|Read-only Domain Controllers') { Info "    $who" }
-            else { Flag "$who has replication (DCSync) rights on the domain" }
+            try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+            catch { $sid = '' }
+            if (Test-ExpectedReplicationIdentity $sid $directory.DomainSID.Value $forestSid) { Info "    $who" }
+            else { Flag "$who has possible replication (DCSync) rights on the domain. Check effective permissions." }
         }
-    }
+    } catch { Skip-Check 'domain replication rights' }
 
     Out-Line ''
     Info 'Computer objects with a ManagedBy owner or delegation:'
@@ -369,31 +438,25 @@ else {
     if ($gpScripts) { foreach ($f in $gpScripts) { Check $f.FullName } } else { Info '    none' }
     $pwWords = '(?i)password|passwd|\bpwd\b|/user:|-Credential|ConvertTo-SecureString|net use .*\s/u'
     foreach ($f in Get-ChildItem "$sysvolRoot\*\scripts", "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -Include *.bat, *.cmd, *.ps1, *.vbs, *.js, *.txt, *.ini, *.kix -ErrorAction SilentlyContinue) {
-        $hit = Select-String -LiteralPath $f.FullName -Pattern $pwWords -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($hit) { Flag "SYSVOL/NETLOGON script with a password in it (every domain user can read SYSVOL): $($f.FullName) line $($hit.LineNumber): $($hit.Line.Trim())" }
+        foreach ($hit in Select-String -LiteralPath $f.FullName -Pattern $pwWords -ErrorAction SilentlyContinue) {
+            $line = $hit.Line.Trim(); $safe = Get-SafeLine $line
+            if ($safe -ceq $line) { $safe = 'text not shown, because it names a password' }
+            Flag "Possible credential in a SYSVOL/NETLOGON script (every domain user can read it): $($f.FullName) line $($hit.LineNumber): $safe   (read that line in the file)"
+        }
     }
     Info 'Group Policy Preferences (Groups, Services, ScheduledTasks, Drives, DataSources, Files, Registry):'
-    # MS14-025: Microsoft published the AES key for GPP "cpassword", so anyone who can read SYSVOL can decrypt it.
-    $gppKey = [byte[]](0x4e,0x99,0x06,0xe8,0xfc,0xb6,0x6c,0xc9,0xfa,0xf4,0x93,0x10,0x62,0x0f,0xfe,0xe8,0xf4,0x96,0xe8,0x06,0xcc,0x05,0x79,0x90,0x20,0x9b,0x09,0xa4,0x33,0xb6,0x6c,0x1b)
+    # MS14-025: Microsoft published the key for "cpassword", so anyone who can read SYSVOL can decrypt it. The value is not printed.
     $gppFound = $false
     foreach ($x in Get-ChildItem "$sysvolRoot\*\Policies\*\*\Preferences" -Recurse -File -Filter *.xml -ErrorAction SilentlyContinue) {
         $gppFound = $true
-        $xt = [IO.File]::ReadAllText($x.FullName)
-        $gp = if ($x.FullName -match '\{([0-9A-Fa-f-]{36})\}') { (Get-GPO -Guid $Matches[1] -ErrorAction SilentlyContinue).DisplayName } else { '' }
-        $cps = [regex]::Matches($xt, 'cpassword="([^"]+)"')
-        foreach ($cp in $cps) {
-            $plain = '(could not decrypt)'
-            try {
-                $c = $cp.Groups[1].Value; $c += '=' * ((4 - $c.Length % 4) % 4)
-                $aes = New-Object Security.Cryptography.AesCryptoServiceProvider
-                $aes.Key = $gppKey; $aes.IV = New-Object byte[] 16
-                $enc = [Convert]::FromBase64String($c)
-                $plain = [Text.Encoding]::Unicode.GetString($aes.CreateDecryptor().TransformFinalBlock($enc, 0, $enc.Length))
-            } catch {}
-            $acct = if ($xt -match '(userName|runAs|accountName)="([^"]+)"') { $Matches[2] } else { '?' }
-            Flag "Group Policy Preference stores a password anyone can decrypt (cpassword, MS14-025) in GPO '$gp': $($x.FullName)  account '$acct', password '$plain'. Delete that preference item in gpmc.msc and change that password."
-        }
-        if (-not $cps.Count) { Check "GPO '$gp' preference file: $($x.FullName)  (what does it add? a local admin, a service, a scheduled task, a drive...)" }
+        try {
+            $xt = [IO.File]::ReadAllText($x.FullName)
+            $gp = if ($x.FullName -match '\{([0-9A-Fa-f-]{36})\}') { (Get-GPO -Guid $Matches[1] -ErrorAction SilentlyContinue).DisplayName } else { '' }
+            $acct = @([regex]::Matches($xt, '(?:userName|runAs|accountName)="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique) -join ', '
+            if ($xt -match 'cpassword\s*=\s*["''][^"'']+') {
+                Flag "Group Policy Preference stores a password anyone can decrypt (cpassword, MS14-025) in GPO '$gp': $($x.FullName)  account '$acct'. The encrypted value is the cpassword text in that file; a forensics question may ask for the password. Then delete that preference item in gpmc.msc and change that password."
+            } else { Check "GPO '$gp' preference file: $($x.FullName)$(if ($acct) { "  account '$acct'" })  (what does it add? a local admin, a service, a scheduled task, a drive...)" }
+        } catch { Skip-Check "preference file $($x.FullName)" }
     }
     if (-not $gppFound) { Info '    none' }
     Import-Module GroupPolicy -ErrorAction SilentlyContinue
@@ -404,15 +467,15 @@ else {
     foreach ($pair in @(@('31B2F340-016D-11D2-945F-00C04FB984F9', 'Default Domain Policy', $ddpLinks, 'the domain'), @('6AC1786C-016F-11D2-945F-00C04FB984F9', 'Default Domain Controllers Policy', $ddcpLinks, 'the Domain Controllers OU'))) {
         $g = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue
         if (-not $g) { Flag "$($pair[1]) is MISSING (dcgpofix /target:both rebuilds it)"; continue }
-        if ([string]$g.GpoStatus -ne 'AllSettingsEnabled') { Flag "$($pair[1]) status is $($g.GpoStatus): its settings are not applied (gpmc.msc > the GPO > Details > GPO Status = Enabled; Harden.ps1 fixes it)" }
+        if ([string]$g.GpoStatus -ne 'AllSettingsEnabled') { Flag "$($pair[1]) status is $($g.GpoStatus): its settings are not applied (gpmc.msc > the GPO > Details > GPO Status = Enabled; Harden.ps1 -AllowDomainChanges fixes it)" }
         $lk = @($pair[2] | Where-Object { $_.GpoId -eq $g.Id })
-        if (-not $lk.Count) { Flag "$($pair[1]) is not linked to $($pair[3]) (Harden.ps1 re-links it)" }
-        elseif (-not $lk[0].Enabled) { Flag "$($pair[1]) link on $($pair[3]) is DISABLED (Harden.ps1 enables it)" }
+        if (-not $lk.Count) { Flag "$($pair[1]) is not linked to $($pair[3]) (Harden.ps1 -AllowDomainChanges re-links it)" }
+        elseif (-not $lk[0].Enabled) { Flag "$($pair[1]) link on $($pair[3]) is DISABLED (Harden.ps1 -AllowDomainChanges enables it)" }
         $gObj = Get-ADObject "CN={$($pair[0])},CN=Policies,CN=System,$((Get-ADDomain).DistinguishedName)" -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames
-        if ($gObj.gPCWQLFilter) { Flag "$($pair[1]) has a WMI filter ($($gObj.gPCWQLFilter)): if it is false, the GPO never applies (Harden.ps1 removes it)" }
+        if ($gObj.gPCWQLFilter) { Flag "$($pair[1]) has a WMI filter ($($gObj.gPCWQLFilter)): if it is false, the GPO never applies (Harden.ps1 -AllowDomainChanges removes it)" }
         $std = "\\$((Get-ADDomain).DNSRoot)\SysVol\$((Get-ADDomain).DNSRoot)\Policies\{$($pair[0])}"
-        if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $std) { Flag "$($pair[1]) reads its files from $($gObj.gPCFileSysPath), not $std (Harden.ps1 puts it back)" }
-        if ([string]$gObj.gPCMachineExtensionNames -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') { Flag "$($pair[1]) does not list the Security Settings extension, so its password policy and user rights are skipped (Harden.ps1 adds it)" }
+        if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $std) { Flag "$($pair[1]) reads its files from $($gObj.gPCFileSysPath), not $std (Harden.ps1 -AllowDomainChanges puts it back)" }
+        if ([string]$gObj.gPCMachineExtensionNames -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') { Flag "$($pair[1]) does not list the Security Settings extension, so its password policy and user rights are skipped (Harden.ps1 -AllowDomainChanges adds it)" }
     }
     # gpresult names every GPO that did not apply to this DC and why (security filtering, WMI filter, disabled, empty)
     $gpr = @(gpresult /scope:computer /r 2>$null)
@@ -438,13 +501,13 @@ else {
     Info 'Dangerous permissions on privileged AD objects (dsa.msc > View > Advanced Features > Security tab):'
     $domain = Get-ADDomain
     $targets = @($domain.DistinguishedName, "CN=AdminSDHolder,CN=System,$($domain.DistinguishedName)") +
-               @('Domain Admins','Enterprise Admins','Schema Admins','Administrators' | ForEach-Object { (Get-ADGroup $_ -ErrorAction SilentlyContinue).DistinguishedName })
+               @('Domain Admins','Enterprise Admins','Schema Admins','Administrators' | ForEach-Object { (Get-ReviewedGroup $_).DistinguishedName })
     $adOk = '\\(Domain Admins|Enterprise Admins|Administrators|Key Admins|Enterprise Key Admins|Domain Controllers|Enterprise Domain Controllers|Enterprise Read-only Domain Controllers|Cert Publishers|Terminal Server License Servers|Windows Authorization Access Group|Pre-Windows 2000 Compatible Access|SYSTEM|SELF|ENTERPRISE DOMAIN CONTROLLERS)$|^CREATOR OWNER$'
     $memberGuid = 'bf9679c0-0de6-11d0-a285-00aa003049e2'
     $zeroGuid = '00000000-0000-0000-0000-000000000000'
     $resetPwGuid = '00299570-246d-11d0-a768-00aa006e0529'   # User-Force-Change-Password (reset without knowing the old one)
     foreach ($dn in $targets | Where-Object { $_ }) {
-        foreach ($ace in (Get-Acl -Path "AD:$dn").Access) {
+        foreach ($ace in Get-ReviewedAcl $dn) {
             if ($ace.AccessControlType -ne 'Allow') { continue }
             $id = $ace.IdentityReference.Value
             if ($id -match $adOk) { continue }
@@ -456,7 +519,7 @@ else {
         }
     }
     foreach ($ou in @("OU=Domain Controllers,$($domain.DistinguishedName)")) {
-        foreach ($ace in (Get-Acl -Path "AD:$ou" -ErrorAction SilentlyContinue).Access) {
+        foreach ($ace in Get-ReviewedAcl $ou) {
             if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notmatch $adOk -and [string]$ace.ActiveDirectoryRights -match 'GenericAll|WriteDacl|WriteOwner|GenericWrite') {
                 Flag "$($ace.IdentityReference.Value) has $($ace.ActiveDirectoryRights) on the Domain Controllers OU"
             }
@@ -535,8 +598,9 @@ else {
 
 # ---------------------------------------------------------------- ACCOUNT + LOCAL POLICY
 Section 'ACCOUNT POLICY + LOCAL POLICY (secedit export)'
-$tmpInf = Join-Path $env:TEMP "cp-audit-$stamp.inf"
+$tmpInf = Join-Path $env:TEMP "cp-audit-$([guid]::NewGuid()).inf"
 secedit /export /cfg $tmpInf /quiet | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpInf)) { Skip-Check 'security policy export' }
 $sec = @{}
 $section = ''
 foreach ($line in (Get-Content $tmpInf)) {
@@ -581,7 +645,8 @@ $sensitive = 'SeTcbPrivilege','SeDebugPrivilege','SeTakeOwnershipPrivilege','SeB
              'SeAssignPrimaryTokenPrivilege','SeSecurityPrivilege','SeSystemEnvironmentPrivilege','SeManageVolumePrivilege',
              'SeRemoteShutdownPrivilege','SeRemoteInteractiveLogonRight','SeLockMemoryPrivilege','SeCreatePermanentPrivilege',
              'SeRelabelPrivilege','SeSystemtimePrivilege','SeCreateSymbolicLinkPrivilege','SeBatchLogonRight','SeServiceLogonRight','SeNetworkLogonRight','SeInteractiveLogonRight',
-             'SeMachineAccountPrivilege','SeSyncAgentPrivilege','SeShutdownPrivilege'
+             'SeMachineAccountPrivilege','SeSyncAgentPrivilege','SeShutdownPrivilege','SeCreateGlobalPrivilege','SeIncreaseBasePriorityPrivilege',
+             'SeAuditPrivilege','SeProfileSingleProcessPrivilege','SeSystemProfilePrivilege','SeIncreaseQuotaPrivilege','SeCreatePagefilePrivilege','SeDelegateSessionUserImpersonatePrivilege'
 # Broad groups Windows Server itself puts in these rights (CIS still removes most of them): shown as [?], not [!]
 $normal = @{ 'SeNetworkLogonRight'='Everyone|Users|Authenticated Users'; 'SeInteractiveLogonRight'='^Users$'; 'SeMachineAccountPrivilege'='^Authenticated Users$' }
 $broad = @{ '*S-1-1-0'='Everyone'; '*S-1-5-32-546'='Guests'; '*S-1-5-7'='ANONYMOUS LOGON'; '*S-1-5-11'='Authenticated Users'; '*S-1-5-32-545'='Users' }
@@ -599,7 +664,9 @@ foreach ($key in ($sec.Keys | Where-Object { $_ -like 'Privilege Rights|*' } | S
         elseif ($e -match '^\*S-1-5-21-.*-(\d{4,})$') { $bad += (Resolve-Sid $e) }   # RID >= 1000 = an account/group someone created
     }
     if ($right -like 'SeDeny*') {
-        if ($entries -contains '*S-1-5-32-544') { Flag "$right includes Administrators - this can lock you out" } else { Info ("{0,-38} {1}" -f $right, $names) }
+        if ($entries -contains '*S-1-5-32-544') { Flag "$right includes Administrators - this can lock you out" }
+        elseif ($entries | Where-Object { $_.Trim() -in '*S-1-1-0','*S-1-5-11','*S-1-5-32-545' }) { Flag "$right includes everybody ($names) - normal users cannot sign in this way" }
+        else { Info ("{0,-38} {1}" -f $right, $names) }
         continue
     }
     if ($right -in $sensitive -and $bad.Count -gt 0) {
@@ -612,10 +679,19 @@ foreach ($r in 'SeTcbPrivilege','SeTrustedCredManAccessPrivilege','SeCreateToken
 }
 
 Out-Line ''
-Info 'Audit policy (auditpol) - subcategories with No Auditing:'
-$ap = auditpol /get /category:* 2>$null
-$noAudit = $ap | Where-Object { $_ -match '\s{2,}No Auditing\s*$' } | ForEach-Object { $_.Trim() -replace '\s{2,}No Auditing$','' }
-if ($noAudit.Count -gt 0) { Flag "$($noAudit.Count) audit subcategories have No Auditing: $(($noAudit | Select-Object -First 12) -join ', ')..." } else { Good 'Every audit subcategory audits something' }
+$localAudit = Join-Path $env:windir 'System32\GroupPolicy\Machine\Microsoft\Windows NT\Audit\audit.csv'
+if (Test-Path -LiteralPath $localAudit) { Check "Local audit.csv can override effective auditing at refresh: $localAudit" }
+Info 'Audit policy (auditpol) - subcategories that audit nothing or only half:'
+$tmpAud = Join-Path $env:TEMP "cp-audit-$([guid]::NewGuid()).csv"
+auditpol /backup /file:$tmpAud | Out-Null
+# computer,target,name,{GUID},setting,exclusion,value   value: 0 nothing, 1 success, 2 failure, 3 both (a number, so it works in every language)
+$aud = @(Get-Content $tmpAud | Where-Object { $_ -match '^[^,]*,(?!S-1-)[^,]*,([^,]+),\{[0-9A-Fa-f-]{36}\},.*,([0-3])\s*$' } | ForEach-Object { [pscustomobject]@{ Name = $Matches[1]; Value = [int]$Matches[2] } })
+Remove-Item $tmpAud -Force
+if ($aud.Count -eq 0) { Skip-Check 'audit policy export' }
+$none = @($aud | Where-Object { $_.Value -eq 0 }); $half = @($aud | Where-Object { $_.Value -in 1, 2 })
+if ($none.Count -gt 0) { Flag "$($none.Count) audit subcategories have No Auditing: $($none.Name -join ', ')" }
+if ($half.Count -gt 0) { Check "$($half.Count) audit subcategories record only Success or only Failure: $($half.Name -join ', ')" }
+if ($aud.Count -gt 0 -and $none.Count + $half.Count -eq 0) { Good 'Every audit subcategory records Success and Failure' }
 
 Out-Line ''
 Info 'Security Options (registry) - compared with hardened values:'
@@ -627,13 +703,13 @@ $opts = @(
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','LmCompatibilityLevel',5,'LAN Manager auth level = NTLMv2 only, refuse LM & NTLM')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','LimitBlankPasswordUse',1,'Limit blank passwords to console logon only')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','SCENoApplyLegacyAuditPolicy',1,'Force audit policy subcategory settings')
-    ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','RunAsPPL',1,'LSA protection (RunAsPPL)')
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa','RunAsPPL',1,'LSA protection (RunAsPPL)',$(if ([int]$os.BuildNumber -ge 22621) { 2 }))
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters','RequireSecuritySignature',1,'SMB server: digitally sign communications (always)')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters','RestrictNullSessAccess',1,'Restrict anonymous access to Named Pipes and Shares')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters','RequireSecuritySignature',1,'SMB client: digitally sign communications (always)')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters','EnablePlainTextPassword',0,'Send unencrypted password to third-party SMB servers = Disabled')
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','EnableLUA',1,'UAC: Run all administrators in Admin Approval Mode')
-    ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','ConsentPromptBehaviorAdmin',2,'UAC: prompt for consent on the secure desktop')
+    ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','ConsentPromptBehaviorAdmin',2,'UAC: prompt for consent on the secure desktop',1)
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','PromptOnSecureDesktop',1,'UAC: switch to the secure desktop')
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','FilterAdministratorToken',1,'UAC: Admin Approval Mode for built-in Administrator')
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','DisableCAD',0,'Interactive logon: Do not require CTRL+ALT+DEL = Disabled')
@@ -657,7 +733,9 @@ $opts = @(
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System','EnableVirtualization',1,'UAC: virtualize file and registry write failures')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters','RequireSignOrSeal',1,'Domain member: encrypt or sign secure channel (always)')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters','RequireStrongKey',1,'Domain member: require strong session key')
-    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LDAP','LDAPClientIntegrity',1,'LDAP client signing = Negotiate signing')
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\LDAP','LDAPClientIntegrity',1,'LDAP client signing = Negotiate signing',2)
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters','SealSecureChannel',1,'Domain member: encrypt secure channel when possible')
+    ,@('HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters','SignSecureChannel',1,'Domain member: sign secure channel when possible')
     ,@('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer','NoAutorun',1,'Turn off Autorun')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0','allownullsessionfallback',0,'Network security: allow LocalSystem NULL session fallback = off')
     ,@('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel','DisableExceptionChainValidation',0,'SEHOP on (MSS: DisableExceptionChainValidation = 0)')
@@ -669,7 +747,7 @@ $opts = @(
 foreach ($o in $opts) {
     $v = Get-RegValue $o[0] $o[1]
     if ($null -eq $v) { Check ("{0,-62} not set (want {1})" -f $o[3], $o[2]) }
-    elseif ([string]$v -eq [string]$o[2]) { Good ("{0,-62} = {1}" -f $o[3], $v) }
+    elseif ([string]$v -eq [string]$o[2] -or ($null -ne $o[4] -and [string]$v -eq [string]$o[4])) { Good ("{0,-62} = {1}" -f $o[3], $v) }
     else { Flag ("{0,-62} = {1}  (want {2})" -f $o[3], $v, $o[2]) }
 }
 $ad = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' 'autodisconnect'
@@ -727,6 +805,7 @@ elseif ($ket -band 4) { Check "Kerberos still allows RC4 (SupportedEncryptionTyp
 if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch' 'DriverLoadPolicy') -eq 7) { Flag 'Boot-start driver policy loads ALL drivers, even ones Windows knows are bad (EarlyLaunch\DriverLoadPolicy = 7; want 3)' }
 $secLog = Get-WinEvent -ListLog Security -ErrorAction SilentlyContinue
 if ($secLog -and $secLog.MaximumSizeInBytes -lt 196608KB) { Check "Security event log max size is $([int]($secLog.MaximumSizeInBytes / 1KB)) KB (CIS: at least 196608 KB; Harden.ps1 sets it)" }
+Info 'Security log clear history (latest 3 only):'
 foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 1102 } -MaxEvents 3 -ErrorAction SilentlyContinue)) { Check "The Security log was CLEARED at $($e.TimeCreated) by $($e.Properties[1].Value) (an attacker hiding tracks? also a forensics answer)" }
 
 # ---------------------------------------------------------------- GROUP POLICY (Administrative Templates)
@@ -779,7 +858,7 @@ foreach ($pf in $polFiles) {
 }
 Info 'Local Group Policy scripts (startup/shutdown/logon/logoff):'
 $lgpScripts = Get-ChildItem "$env:windir\System32\GroupPolicy\*\Scripts" -Recurse -File -Force -ErrorAction SilentlyContinue
-if ($lgpScripts) { foreach ($f in $lgpScripts) { Flag "$($f.FullName)"; if ($f.Extension -eq '.ini') { Get-Content $f.FullName | Where-Object { $_.Trim() } | ForEach-Object { Info "        $_" } } } } else { Info '    none' }
+if ($lgpScripts) { foreach ($f in $lgpScripts) { Flag "$($f.FullName)"; if ($f.Extension -eq '.ini') { Get-Content -LiteralPath $f.FullName | Where-Object { $_.Trim() } | ForEach-Object { Info (Add-Source "        $_" 'that file') } } } } else { Info '    none' }
 
 # ---------------------------------------------------------------- DEFENSIVE COUNTERMEASURES
 Section 'DEFENSIVE COUNTERMEASURES (firewall, Defender, SMB, RDP)'
@@ -793,17 +872,19 @@ foreach ($pair in @(@('MpsSvc', 'LocalService'), @('BFE', 'LocalService'), @('Ev
 }
 $mpsDep = @((Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc').GetValue('DependOnService', $null)) | Where-Object { $_ }
 if (@($mpsDep | Where-Object { $_ -notin 'mpsdrv', 'bfe', 'nsi' }).Count) { Flag "MpsSvc depends on $($mpsDep -join ', ') (Windows uses mpsdrv, bfe, nsi). A planted dependency that never starts keeps the firewall off. Fix HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc\DependOnService in regedit (sc.exe config is denied for this service), then reboot." }
-$fwProfiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)
+$fwProfiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+if ($fwProfiles.Count -ne 3) { Skip-Check 'complete effective firewall profile inventory' }
 if (-not $fwProfiles.Count) {
     # The cmdlets need the firewall service; with it stopped, read the stored profile settings instead.
     Info '    (firewall cmdlets unavailable while MpsSvc is stopped - reading the stored profile settings from the registry)'
     $fwp = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
     $fwProfiles = foreach ($pn in @(@('Domain','DomainProfile'), @('Private','StandardProfile'), @('Public','PublicProfile'))) {
         $en = Get-RegValue "$fwp\$($pn[1])" 'EnableFirewall'; $ib = Get-RegValue "$fwp\$($pn[1])" 'DefaultInboundAction'
-        [pscustomobject]@{ Name = $pn[0]; Enabled = ($en -ne 0); DefaultInboundAction = $(if ($ib -eq 0) { 'Allow' } else { 'Block' }) }
+        [pscustomobject]@{ Name = $pn[0]; StoredOnly = $true; Enabled = $en; DefaultInboundAction = $(if ($null -eq $ib) { 'unknown' } elseif ($ib -eq 0) { 'Allow' } else { 'Block' }) }
     }
 }
 foreach ($p in $fwProfiles) {
+    if ($p.StoredOnly) { Check "Stored firewall profile $($p.Name): Enabled=$($p.Enabled) Inbound=$($p.DefaultInboundAction) (effective state unknown)"; continue }
     if ($p.Enabled -eq 'True' -or $p.Enabled -eq $true) { Good "Firewall $($p.Name) profile enabled (inbound default: $($p.DefaultInboundAction))" } else { Flag "Firewall $($p.Name) profile is OFF" }
     if ([string]$p.DefaultInboundAction -eq 'Allow') { Flag "Firewall $($p.Name) profile ALLOWS inbound connections that match no rule (should be Block)" }
     if ([string]$p.DefaultOutboundAction -eq 'Block') { Check "Firewall $($p.Name) profile BLOCKS outbound connections: this can stop updates and the score report from reaching the server unless the README asks for it" }
@@ -815,10 +896,20 @@ foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
     $v = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp" 'EnableFirewall'
     if ($v -eq 0) { Flag "Group Policy turns the firewall OFF for $pp (HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall\$pp EnableFirewall=0)" }
 }
-Info 'Enabled inbound ALLOW rules that are not built-in Windows groups (review against README):'
-Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object { -not $_.Group -or $_.Group -notlike '@*' } |
-    Select-Object -First 40 DisplayName, Profile, @{n='Program';e={($_ | Get-NetFirewallApplicationFilter).Program}}, @{n='Port';e={($_ | Get-NetFirewallPortFilter).LocalPort}} |
-    ForEach-Object { Check ("{0,-45} {1,-18} port {2,-10} {3}" -f $_.DisplayName, $_.Profile, ($_.Port -join ','), $_.Program) }
+Info 'Effective enabled firewall rules (including named groups, inbound blocks and outbound rules):'
+try {
+    foreach ($fr in Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -ErrorAction Stop) {
+        $label = "$($fr.Direction) $($fr.Action) $($fr.DisplayName) [$($fr.Name)] $($fr.Profile) $($fr.PolicyStoreSourceType)"
+        try {
+            $pf = $fr | Get-NetFirewallPortFilter -ErrorAction Stop
+            $app = $fr | Get-NetFirewallApplicationFilter -ErrorAction Stop
+            $sv = $fr | Get-NetFirewallServiceFilter -ErrorAction Stop
+            $af = $fr | Get-NetFirewallAddressFilter -ErrorAction Stop
+            $detail = "$label $($pf.Protocol) port $($pf.LocalPort -join ',') remote $($af.RemoteAddress -join ',') program $($app.Program) service $($sv.Service)"
+            if ($fr.Action -eq 'Block' -or -not $fr.Group) { Check $detail } else { Info $detail }
+        } catch { Skip-Check "filters for $label" }
+    }
+} catch { Skip-Check 'effective firewall rules' }
 
 $mp = $null
 try { $mp = Get-MpComputerStatus -ErrorAction Stop } catch {}
@@ -828,7 +919,7 @@ if ($mp) {
     Info "Tamper protection: $($mp.IsTamperProtected)   Signatures: $($mp.AntivirusSignatureLastUpdated)"
 } else { Flag 'Could not query Defender (service stopped or removed?)' }
 # What Defender already caught (and whether it was allowed to act): a detection names the malware file for you.
-$det = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort-Object InitialDetectionTime -Descending | Select-Object -First 10)
+$det = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort-Object InitialDetectionTime -Descending | Limit-Output 10)
 if ($det.Count) {
     $names = @{}; foreach ($t in @(Get-MpThreat -ErrorAction SilentlyContinue)) { $names[[string]$t.ThreatID] = $t.ThreatName }
     foreach ($d in $det) { Check ("Defender detected {0} at {1:g}: {2} (action: {3})" -f $names[[string]$d.ThreatID], $d.InitialDetectionTime, (@($d.Resources) -join '; '), $d.ThreatStatusID) }
@@ -866,6 +957,9 @@ if ($tsda) {
 }
 if ((Get-RegValue "$defPol\Spynet" 'SpynetReporting') -eq 0) { Flag 'Policy turns off cloud-delivered protection (Spynet\SpynetReporting = 0)' }
 if ($pref) {
+    if ($pref.DisableArchiveScanning) { Check 'Defender does not look inside archives (Set-MpPreference -DisableArchiveScanning $false)' }
+    $tid = @(@($pref.ThreatIDDefaultAction_Ids) | Where-Object { $_ }); $tac = @($pref.ThreatIDDefaultAction_Actions)
+    for ($i = 0; $i -lt $tid.Count; $i++) { if ([int]$tac[$i] -in 6, 9) { Flag "Defender always ALLOWS threat ID $($tid[$i]) (see it: Get-MpThreatCatalog -ThreatID $($tid[$i]))" } }
     if ($pref.MAPSReporting -eq 0) { Check 'Cloud-delivered protection (MAPS) is off' }
     if ($pref.PUAProtection -ne 1) { Check 'Potentially unwanted app (PUA) blocking is off' }
     foreach ($n in 'DisableScriptScanning','DisableBehaviorMonitoring','DisableIOAVProtection','DisableRealtimeMonitoring','DisableBlockAtFirstSeen') {
@@ -953,17 +1047,27 @@ if ($rdpOff -eq 0) {
     if ($lvl -ne 2) { Check "RDP SecurityLayer = $lvl (2 = TLS)" }
     $tsp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
     if ((Get-RegValue $tsp 'fEncryptRPCTraffic') -ne 1) { Check 'RDP: "Require secure RPC communication" is not enabled (Terminal Services\fEncryptRPCTraffic)' }
+    $localLevel = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' 'MinEncryptionLevel'
+    if ($null -ne $localLevel -and $localLevel -lt 3) { Check 'RDP: local MinEncryptionLevel below High' }
     if ((Get-RegValue $tsp 'MinEncryptionLevel') -lt 3) { Check 'RDP: client connection encryption level is not High (Terminal Services\MinEncryptionLevel = 3)' }
 } else { Check 'Remote Desktop is OFF. If the README lists RDP as a critical service, turn it on (System Properties > Remote). Harden.ps1 applies the secure RDP settings either way.' }
 $tsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 if ((Get-RegValue $tsPol 'UserAuthentication') -eq 0) { Flag 'Group Policy turns OFF RDP Network Level Authentication (Terminal Services\UserAuthentication = 0)' }
 if ((Get-RegValue $tsPol 'fDenyTSConnections') -eq 0) { Check 'Group Policy forces Remote Desktop ON (Terminal Services\fDenyTSConnections = 0)' }
+foreach ($p in $tsPol, 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp') {
+    $sh = Get-RegValue $p 'Shadow'
+    if ($sh -in 2, 4) { Flag "RDP sessions can be watched without asking the user ($p Shadow = $sh)" }
+}
 $wrm = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM'
 foreach ($side in 'Service','Client') {
     if ((Get-RegValue "$wrm\$side" 'AllowBasic') -eq 1) { Flag "WinRM $side allows Basic authentication" }
     if ((Get-RegValue "$wrm\$side" 'AllowUnencryptedTraffic') -eq 1) { Flag "WinRM $side allows unencrypted traffic" }
 }
 
+if ((Get-Service WinRM).Status -eq 'Running') {   # the local settings (winrm set ...); a policy value of 0 wins over them
+    if ((Get-RegValue "$wrm\Service" 'AllowBasic') -ne 0 -and (Get-Item WSMan:\localhost\Service\Auth\Basic).Value -eq 'true') { Flag 'WinRM Service allows Basic authentication (local setting)' }
+    if ((Get-RegValue "$wrm\Service" 'AllowUnencryptedTraffic') -ne 0 -and (Get-Item WSMan:\localhost\Service\AllowUnencrypted).Value -eq 'true') { Flag 'WinRM Service allows unencrypted traffic (local setting)' }
+}
 $esc = 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components'
 foreach ($pair in @(@('{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', 'Administrators'), @('{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}', 'Users'))) {
     $iv = Get-RegValue "$esc\$($pair[0])" 'IsInstalled'
@@ -1012,10 +1116,10 @@ foreach ($s in $svcs) {
     $exe = if ($p -match '^"?([^"]+?\.(exe|com|bat|cmd))') { $Matches[1] } elseif ($p.StartsWith('"')) { $p.Split('"')[1] } else { $p.Split(' ')[0] }
     if ($exe -notmatch '^(?i)(C:\\Windows\\|C:\\Program Files|C:\\ProgramData\\Microsoft\\Windows Defender)' -and $exe -notmatch '^(?i)\\SystemRoot\\|^system32\\') {
         if (Is-Engine $p) { Info ("    {0,-22} {1,-8} {2}   <- scoring engine: leave it alone" -f $s.Name, $s.State, $p) }
-        else { Flag ("{0,-22} {1,-8} {2}" -f $s.Name, $s.State, $p) }
+        else { Flag (Add-Source ("{0,-22} {1,-8} {2}" -f $s.Name, $s.State, $p) "HKLM\SYSTEM\CurrentControlSet\Services\$($s.Name), value ImagePath") }
     }
     if (-not $p.StartsWith('"') -and $p -match '^[A-Za-z]:\\[^"]* [^"]*\.exe' -and $p -notmatch '^(?i)C:\\Windows\\') {
-        Check "Unquoted service path with a space: $($s.Name) -> $p"
+        Check (Add-Source "Unquoted service path with a space: $($s.Name) -> $p" "HKLM\SYSTEM\CurrentControlSet\Services\$($s.Name), value ImagePath")
     }
 }
 # Malware swapped into a built-in service: the service still has a ServiceDll (it belongs in svchost) but runs some other exe,
@@ -1024,8 +1128,17 @@ foreach ($s in $svcs) {
     $p = [string]$s.PathName
     if (-not $p) { continue }
     $sdll = Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)\Parameters" 'ServiceDll'
+    foreach ($dll in $sdll, (Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)" 'ServiceDll')) {
+        if ($dll -and $dll -notmatch '^(?i)("?C:\\Windows\\|%SystemRoot%\\|%windir%\\|\\SystemRoot\\)') { Flag "Service $($s.Name) loads a DLL from outside Windows: $dll" }
+    }
     if ($sdll -and $p -notmatch '(?i)\\(svchost|lsass)\.exe') { Flag "Service $($s.Name) has a ServiceDll (normally runs in svchost) but runs: $p" }   # EFS, KeyIso, Netlogon, VaultSvc run in lsass
     $exe = if ($p -match '^"?([^"]+?\.(exe|com|bat|cmd))') { $Matches[1] } else { $p.Split(' ')[0] }
+    if ($exe -match '^[a-z]:\\' -and -not (Is-Engine $exe) -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction Stop
+            if ($sig.Status -ne 'Valid') { Check "Service $($s.Name) signature $($sig.Status): $exe" }
+        } catch { Skip-Check "service signature for $($s.Name)" }
+    }
     if ($exe -match '^(?i)C:\\Windows\\' -and $exe -notmatch '^(?i)C:\\Windows\\(System32|SysWOW64|Microsoft\.NET|servicing|ADWS|WinSxS|PSSDNSvc|vss|CCM|ccmsetup|SystemApps|ImmersiveControlPanel|explorer\.exe)') {
         # PsExec and Impacket's psexec copy a program straight into C:\Windows and run it as a service with a random name
         $inRoot = $exe -match '^(?i)C:\\Windows\\[^\\]+$'
@@ -1036,7 +1149,7 @@ foreach ($s in $svcs) {
     }
 }
 foreach ($s in $svcs | Where-Object { $_.PathName -match '(?i)\\(cmd|powershell|pwsh|mshta|rundll32|regsvr32|wscript|cscript|nc|ncat)\.exe' -and $_.Name -notmatch '^(?i)(WinDefend|Sense)$' }) {
-    Flag "Service $($s.Name) runs a shell/LOLBin: $($s.PathName)"
+    Flag (Add-Source "Service $($s.Name) runs a shell/LOLBin: $($s.PathName)" "HKLM\SYSTEM\CurrentControlSet\Services\$($s.Name), value ImagePath")
 }
 
 Out-Line ''
@@ -1147,7 +1260,7 @@ $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution
 foreach ($k in Get-ChildItem $ifeo) {
     $dbg = $k.GetValue('Debugger', $null)
     if ($dbg -and $hijacked -contains $k.PSChildName) { Info "IFEO debugger: $($k.PSChildName) -> $dbg   (see BROKEN TOOLS at the top)" }
-    elseif ($dbg) { Flag "IFEO debugger: $($k.PSChildName) -> $dbg" }
+    elseif ($dbg) { Flag (Add-Source "IFEO debugger: $($k.PSChildName) -> $dbg" "$($k.Name), value Debugger") }
     $gf = $k.GetValue('GlobalFlag', $null)
     if ($gf -eq 512) { Flag "IFEO GlobalFlag 0x200 (SilentProcessExit hook) on $($k.PSChildName)" }
 }
@@ -1157,11 +1270,11 @@ foreach ($k in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
 
 $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $shell = Get-RegValue $wl 'Shell'; $uinit = Get-RegValue $wl 'Userinit'
-if ($shell -and $shell -notmatch '^(?i)explorer\.exe$') { Flag "Winlogon Shell = '$shell' (should be explorer.exe)" }
-if ($uinit -and $uinit -notmatch '^(?i)C:\\Windows\\system32\\userinit\.exe,?$') { Flag "Winlogon Userinit = '$uinit' (should be C:\Windows\system32\userinit.exe,)" }
+if ($shell -and $shell -notmatch '^(?i)explorer\.exe$') { Flag (Add-Source "Winlogon Shell = '$shell' (should be explorer.exe)" "$wl, value Shell") }
+if ($uinit -and $uinit -notmatch '^(?i)C:\\Windows\\system32\\userinit\.exe,?$') { Flag (Add-Source "Winlogon Userinit = '$uinit' (should be C:\Windows\system32\userinit.exe,)" "$wl, value Userinit") }
 if ((Get-RegValue $wl 'AutoAdminLogon') -eq '1') { Flag "AutoAdminLogon = 1: Windows signs in automatically as '$(Get-RegValue $wl 'DefaultUserName')'" }
 $dpw = Get-RegValue $wl 'DefaultPassword'
-if ($dpw) { Flag "Winlogon DefaultPassword stores a password in plain text: '$dpw' (could also be a forensics answer)" }
+if ($dpw) { Flag "Winlogon DefaultPassword stores a password in plain text (not printed here; could be a forensics answer). Read it with: (Get-ItemProperty '$wl').DefaultPassword" }
 $appinit = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows' 'AppInit_DLLs'
 if ($appinit) { Flag "AppInit_DLLs = '$appinit'" }
 $notif = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'Notification Packages'
@@ -1169,7 +1282,7 @@ $odd = $notif | Where-Object { $_ -and $_ -notin 'scecli','rassfm' }
 if ($odd) { Flag "LSA Notification Packages contains '$($odd -join ', ')' (password-filter backdoor?)" }
 # Mimikatz's mimilib / memssp are installed as an LSA security package; a fake authentication package works the same way.
 $sspOk = 'kerberos', 'msv1_0', 'schannel', 'wdigest', 'tspkg', 'pku2u', 'cloudap', 'negoexts', 'livessp', '""', ''
-foreach ($pair in @(@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa', 'Security Packages'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\OSConfig', 'Security Packages'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa', 'Authentication Packages'))) {
+foreach ($pair in @(@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa', 'Security Packages'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\OSConfig', 'Security Packages'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa', 'Authentication Packages'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\OSConfig', 'Authentication Packages'))) {
     $vals = @(Get-RegValue $pair[0] $pair[1]) | Where-Object { $_ -and $_.Trim('"') -notin $sspOk }
     if ($vals) { Flag "LSA $($pair[1]) ($($pair[0] -replace '^HKLM:\\', 'HKLM\')) contains '$($vals -join ', ')' - every password typed on this machine can be captured (mimilib/memssp). Remove it from the list, reboot." }
 }
@@ -1208,13 +1321,15 @@ Info 'Run / RunOnce keys (every program here starts at logon):'
 $runKeys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
 foreach ($sid in (Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' }).PSChildName) {
+    $runKeys += "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"
     $runKeys += "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run"
     $runKeys += "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\RunOnce"
 }
+$runKeys += 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run'
 foreach ($rk in $runKeys) {
     $k = Get-Item -LiteralPath $rk -ErrorAction SilentlyContinue
     if (-not $k) { continue }
-    foreach ($n in $k.GetValueNames()) { Check ("{0}`n        {1} = {2}" -f $rk, $n, $k.GetValue($n)) }
+    foreach ($n in $k.GetValueNames()) { Check (Add-Source ("{0}`n        {1} = {2}" -f $rk, $n, $k.GetValue($n)) "$rk, value $n") }
 }
 Info 'Control Panel items registered as CPL files (a .cpl is a DLL that runs when Control Panel opens):'
 $cplKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Control Panel\Cpls', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Control Panel\Cpls') +
@@ -1238,8 +1353,8 @@ foreach ($sf in $startup) {
             $excluded = @(@($pref.ExclusionPath) + @($pref.ExclusionProcess) | Where-Object { $_ -and $tp -and $tp -ieq $_ }).Count -gt 0
             $unsignedWin = $tp -match '(?i)^C:\\Windows\\' -and ((-not (Test-Path -LiteralPath $tp)) -or (Get-AuthenticodeSignature -LiteralPath $tp).Status -ne 'Valid')
             if ($excluded -or $unsignedWin -or $tp -match '(?i)\\(cmd|powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32)\.exe$') {
-                Flag "$($_.FullName) -> $tgt"
-            } else { Check "$($_.FullName) -> $tgt" }
+                Flag (Add-Source "$($_.FullName) -> $tgt" 'the properties of that shortcut')
+            } else { Check (Add-Source "$($_.FullName) -> $tgt" 'the properties of that shortcut') }
         } else { Check $_.FullName }
     }
 }
@@ -1252,6 +1367,7 @@ $shellRx = '(?i)(^|\\)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr
 foreach ($t in $allTasks | Where-Object { $_.TaskPath -notlike '\Microsoft\*' }) {
     $acts = ($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | '
     $line = "{0}{1}  [{2}]  -> {3}" -f $t.TaskPath, $t.TaskName, $t.State, $acts
+    $line = Add-Source $line "taskschd.msc > $($t.TaskPath)$($t.TaskName) > Actions"
     if (Is-Engine $acts) { Info "    $line   <- scoring engine" }
     elseif (@($t.Actions | Where-Object { $_.Execute -and [Environment]::ExpandEnvironmentVariables($_.Execute).Trim('"') -match $coreRx }).Count) { Flag "$line   (a task should never start a core Windows process; wininit.exe here means a blue screen)" }
     elseif ($t.TaskName -match '^(?i)Microsoft|OneDrive|Google|Adobe' -and @($t.Actions | Where-Object { $_.Execute -match $shellRx }).Count) { Flag "$line   (vendor-looking name, but it runs a shell)" }
@@ -1267,9 +1383,12 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
         # rundll32/cscript are left out on purpose: several built-in tasks use them (Autochk Proxy, SystemRestore SR, CleanupOldPerfLogs).
         # Built-in tasks that run a .cmd from System32 through cmd (Software Inventory Logging: silcollector.cmd) are normal too.
         if ($exe -match '(?i)(^|\\)cmd(\.exe)?$' -and $a.Arguments -match '(?i)^(/d\s+)?/c\s+(%systemroot%|%windir%|C:\\Windows)\\system32\\[\w-]+\.cmd(\s+\w+)*\s*$') { continue }
-        if ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil)(\.exe)?$' -or $exe -match $coreRx -or
+        if ($exe -match '(?i)\\(Users\\Public|Temp|PerfLogs)\\' -or $exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil)(\.exe)?$' -or $exe -match $coreRx -or
             $a.Arguments -match '(?i)\.ps1\b|-enc(odedcommand)?\b|\s-e\s|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression|invoke-webrequest') {
-            Flag ("{0}{1}  [{2}]  -> {3} {4}" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
+            Flag (Add-Source ("{0}{1}  [{2}]  -> {3} {4}" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments) "taskschd.msc > $($t.TaskPath)$($t.TaskName) > Actions"); $msFound = $true
+        } elseif ($exe -and [Environment]::ExpandEnvironmentVariables($exe.Trim('"')) -match '^(?![A-Za-z]:\\Windows\\)[A-Za-z]:\\') {
+            Check (Add-Source "Review task outside Windows: $($t.TaskPath)$($t.TaskName) -> $exe $($a.Arguments)" "taskschd.msc > $($t.TaskPath)$($t.TaskName) > Actions")
+            $msFound = $true
         }
     }
 }
@@ -1285,7 +1404,7 @@ $wmiF = Get-CimInstance -Namespace root\subscription -ClassName __EventFilter
 $wmiC = Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer
 $wmiS = Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer
 foreach ($f in $wmiF | Where-Object { $_.Name -ne 'SCM Event Log Filter' }) { Flag "WMI filter '$($f.Name)': $($f.Query)" }
-foreach ($c in $wmiC) { Flag "WMI command consumer '$($c.Name)': $($c.CommandLineTemplate)" }
+foreach ($c in $wmiC) { Flag (Add-Source "WMI command consumer '$($c.Name)': $($c.CommandLineTemplate)" 'Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer | Format-List') }
 foreach ($c in $wmiS) { Flag "WMI script consumer '$($c.Name)'" }
 
 Info 'BITS jobs:'
@@ -1304,7 +1423,7 @@ Get-NetTCPConnection -State Listen | Sort-Object LocalPort -Unique | ForEach-Obj
     $proc = Get-Process -Id $_.OwningProcess
     Info ("TCP {0,-6} pid {1,-6} {2,-22} {3}" -f $_.LocalPort, $_.OwningProcess, $proc.ProcessName, $proc.Path)
 }
-Get-NetUDPEndpoint | Where-Object { $_.LocalAddress -in '0.0.0.0','::' } | Sort-Object LocalPort -Unique | Select-Object -First 25 | ForEach-Object {
+Get-NetUDPEndpoint | Where-Object { $_.LocalAddress -in '0.0.0.0','::' } | Sort-Object LocalPort -Unique | Limit-Output 25 | ForEach-Object {
     $proc = Get-Process -Id $_.OwningProcess
     Info ("UDP {0,-6} pid {1,-6} {2}" -f $_.LocalPort, $_.OwningProcess, $proc.ProcessName)
 }
@@ -1332,7 +1451,7 @@ Get-ChildItem "$env:windir\System32\drivers\*" -File -Include *.exe,*.ps1,*.bat,
 foreach ($dir in "$env:windir\Temp","C:\Users\Public","C:\PerfLogs","$env:ProgramData") {
     Get-ChildItem "$dir\*" -File -Include *.exe,*.ps1,*.bat,*.vbs,*.js,*.hta,*.scr -Force | ForEach-Object { Check $_.FullName }
 }
-Get-ChildItem 'C:\Users\*\AppData\Local\Temp\*','C:\Users\*\AppData\Roaming\*' -File -Include *.exe,*.ps1,*.bat,*.vbs,*.hta,*.scr -Force | Select-Object -First 40 | ForEach-Object { Check $_.FullName }
+Get-ChildItem 'C:\Users\*\AppData\Local\Temp\*','C:\Users\*\AppData\Roaming\*' -File -Include *.exe,*.ps1,*.bat,*.vbs,*.hta,*.scr -Force | Limit-Output 40 | ForEach-Object { Check $_.FullName }
 
 Out-Line ''
 Info 'Running processes (what Process Explorer would show you):'
@@ -1346,14 +1465,15 @@ foreach ($p in $procs) {
     $parent = $byId[[int]$p.ParentProcessId]
     $pn = if ($parent) { $parent.Name } else { '(exited)' }
     if ($p.Name -match '^(?i)(cmd|powershell|pwsh|nc|nc64|ncat|cryptcat|python|pythonw|wscript|cscript|mshta)\.exe$') {
-        Check ("Shell/script process {0} (pid {1}, parent {2}): {3}" -f $p.Name, $p.ProcessId, $pn, $p.CommandLine)
+        Check (Add-Source ("Shell/script process {0} (pid {1}, parent {2}): {3}" -f $p.Name, $p.ProcessId, $pn, $p.CommandLine) "(Get-CimInstance Win32_Process -Filter 'ProcessId=$($p.ProcessId)').CommandLine")
     }
     if ($p.ExecutablePath -match '(?i)\\(Temp|AppData|Users\\Public|PerfLogs)\\' -and $p.ExecutablePath -notmatch '(?i)\\AppData\\Local\\Microsoft\\|\\WindowsApps\\') { Check "Process running from a user/temp folder: $($p.ExecutablePath)" }
 }
 $procPaths = $procs | Where-Object { $_.ExecutablePath } | Select-Object -ExpandProperty ExecutablePath -Unique
 foreach ($x in $procPaths) {
     if (Is-Engine $x) { continue }
-    $sig = Get-AuthenticodeSignature -LiteralPath $x
+    try { $sig = Get-AuthenticodeSignature -LiteralPath $x -ErrorAction Stop }
+    catch { Skip-Check "signature of $x"; continue }
     if ($sig.Status -ne 'Valid') {
         if ($x -match '^(?i)C:\\Windows\\') { Flag "Running from Windows folder but not validly signed ($($sig.Status)): $x" } else { Check "Running, not validly signed ($($sig.Status)): $x" }
     }
@@ -1374,7 +1494,7 @@ Section 'UNWANTED SOFTWARE + PROHIBITED FILES'
 $uninstall = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
 foreach ($sid in (Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' }).PSChildName) { $uninstall += "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" }
 $apps = Get-ItemProperty $uninstall | Where-Object { $_.DisplayName } | Sort-Object DisplayName -Unique
-$badWords = 'wireshark|nmap|zenmap|\bcain\b|\babel\b|john the|hashcat|mimikatz|netcat|ncat|cryptcat|metasploit|burp|hydra|aircrack|angry ?ip|ophcrack|l0pht|sharphound|bloodhound|rubeus|lazagne|keylog|spy|teamviewer|anydesk|ammyy|vnc|radmin|utorrent|bittorrent|bitcomet|frostwire|limewire|tor browser|steam|epic games|minecraft|roblox|game|solitaire|pong|npcap|winpcap|ccleaner|driver ?booster|advanced ?systemcare|wise care|mcafee webadvisor|ask toolbar|babylon|conduit|cheat ?engine|shareaza|vuze|deluge|tixati|emule|kazaa|ettercap|kismet|netbus|back ?orifice|darkcomet|njrat|nikto|sqlmap|openvas'
+$badWords = 'wireshark|nmap|zenmap|\bcain\b|\babel\b|john the|hashcat|mimikatz|netcat|ncat|cryptcat(?!svc)|metasploit|burp|hydra|aircrack|angry ?ip|ophcrack|l0pht|sharphound|bloodhound|rubeus|lazagne|keylog|spy|teamviewer|anydesk|ammyy|vnc|radmin|utorrent|bittorrent|bitcomet|frostwire|limewire|tor browser|steam|epic games|minecraft|roblox|game|solitaire|pong|npcap|winpcap|ccleaner|driver ?booster|advanced ?systemcare|wise care|mcafee webadvisor|ask toolbar|babylon|conduit|cheat ?engine|shareaza|vuze|deluge|tixati|emule|kazaa|ettercap|kismet|netbus|back ?orifice|darkcomet|njrat|nikto|sqlmap|openvas'
 Info 'Installed programs (name / version / publisher):'
 foreach ($a in $apps) {
     $line = "{0,-55} {1,-18} {2}" -f $a.DisplayName, $a.DisplayVersion, $a.Publisher
@@ -1391,7 +1511,7 @@ foreach ($ax in Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-
 Out-Line ''
 if (-not $Quick) {
     Info 'Hacking tools, media, archives and password-looking files (one fast pass, stops after 6 minutes):'
-    $toolRx    = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark)\.exe$|^(netcat|cryptcat|mimikatz|lazagne|hashcat|hydra|sharphound|rubeus|keylog)|^(procdump|psexec|john).*\.exe$|\.torrent$|crack|(?<!ssh-)keygen'   # ssh-keygen (Git, OpenSSH) is not a crack tool
+    $toolRx    = [regex]'(?i)^(nc|nc64|ncat|nmap|zenmap|wireshark)\.exe$|^(netcat|cryptcat(?!svc)|mimikatz|lazagne|hashcat|hydra|sharphound|rubeus|keylog)|^(procdump|psexec|john).*\.exe$|\.torrent$|crack|(?<!ssh-)(?<!ntp-)keygen'   # ssh-keygen (Git, OpenSSH) is not a crack tool
     $mediaRx   = [regex]'(?i)\.(mp3|mp4|wav|flac|m4a|aac|ogg|wma|avi|mkv|mov|wmv|flv|webm|m4v|mpg|mpeg)$|\.(zip|7z|rar|tar|gz|iso|kdbx|pcap|pcapng)$|pass.*\.txt$|password|cred.*\.txt$|secret'
     $noMediaRx = [regex]'(?i)^C:\\(Program Files|Program Files \(x86\)|ProgramData)\\|\\AppData\\Local\\(Microsoft|Packages|Temp)\\|\\WindowsApps\\|\\CP-Audit'
     $skipDirRx = [regex]'(?i)\\SysinternalsSuite$|\\WinSxS$'
@@ -1419,9 +1539,12 @@ if (-not $Quick) {
                     if ($ext -eq '.sys' -and -not $noMediaRx.IsMatch($f)) { Check "Driver file outside Windows: $f" }
                 }
                 if ($credRx.IsMatch($name) -and -not $noMediaRx.IsMatch($f)) { $tools++; Flag ("Credential dump or AD/registry database copy ({0:N0} KB): {1}  (read it for forensics first, then delete it)" -f ((New-Object IO.FileInfo $f).Length / 1KB), $f); continue }
-                if ($tools -lt 40 -and $toolRx.IsMatch($name)) { $tools++; Flag $f }
-                elseif ($mediaHits -lt 80 -and $mediaRx.IsMatch($name) -and -not $noMediaRx.IsMatch($f)) {
+                if ($toolRx.IsMatch($name)) {
+                    if (++$tools -le 40) { Flag $f } else { $script:FlagCount++; $script:Report.Add("[!] $f") }
+                }
+                elseif ($mediaRx.IsMatch($name) -and -not $noMediaRx.IsMatch($f)) {
                     $mediaHits++
+                    if ($mediaHits -gt 80) { $script:Report.Add("[?] $f"); continue }
                     Check ("{0,8:N0} KB  {1}" -f ((New-Object IO.FileInfo $f).Length / 1KB), $f)
                 }
             }
@@ -1433,18 +1556,31 @@ if (-not $Quick) {
             }
         } catch { }   # access denied or path too long: skip that folder
     }
+    if ($tools -gt 40 -or $mediaHits -gt 80) { Check "$([Math]::Max(0, $tools - 40)) more tool files and $([Math]::Max(0, $mediaHits - 80)) more media/password files are only in the report file on your Desktop" }
     Info ("    checked {0:N0} files in {1:N0} seconds" -f $scanned, $clock.Elapsed.TotalSeconds)
 } else { Info 'Skipped the tool-name and media file searches (-Quick)' }
 
-$webRoots = 'C:\inetpub','C:\xampp\htdocs','C:\wamp64\www','C:\nginx\html','C:\Apache24\htdocs'
+$webRoots = @('C:\inetpub','C:\xampp\htdocs','C:\wamp64\www','C:\nginx\html','C:\Apache24\htdocs')
+if (Get-Service W3SVC) {
+    Import-Module WebAdministration
+    $webRoots += @(Get-ChildItem IIS:\Sites | ForEach-Object { [Environment]::ExpandEnvironmentVariables([string]$_.PhysicalPath) })
+}
+$webRoots += @($svcs | Where-Object { $_.PathName -match '^"?(.+?)\\bin\\(httpd|apache)[^\\]*\.exe' } | ForEach-Object { if ($_.PathName -match '^"?(.+?)\\bin\\(httpd|apache)[^\\]*\.exe') { "$($Matches[1])\htdocs" } })
+$webRoots = @($webRoots | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Sort-Object -Unique)
+foreach ($w in $webRoots | Where-Object { $_ -match '^[A-Za-z]:$' }) { Flag "A web site serves the whole drive $w" }
+$webRoots = @($webRoots | Where-Object { $r = $_; $r -notmatch '^[A-Za-z]:$' -and -not ($webRoots | Where-Object { $_ -notmatch '^[A-Za-z]:$' -and $r -like "$_\*" }) })   # no folder twice
+# strong: what a visitor sends is run as a command. weak: also used by normal web software.
+$shellRx = '\b(eval|assert|system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec|create_function)\s*\([^;\r\n]{0,80}\$_(GET|POST|REQUEST|COOKIE|SERVER)\b|(=|\becho|\bprint|;|\{|<\?php)\s*`[^`\r\n]*\$_(GET|POST|REQUEST|COOKIE)\b|\$_(GET|POST|REQUEST|COOKIE)\s*(\[[^\]\r\n]+\]|\{[^}\r\n]+\})\s*\(|\b(eval|execute|executeglobal)\s*\(?\s*request\s*[(.]'
 foreach ($w in $webRoots | Where-Object { Test-Path $_ }) {
     Info "Web root $w :"
-    $shown = 0
-    Get-ChildItem $w -Recurse -File -Include *.php,*.asp,*.aspx,*.ashx,*.jsp,*.cfm -Force | ForEach-Object {
-        $txt = Get-Content $_.FullName -Raw
+    $weak = 0
+    Get-ChildItem $w -Recurse -File -Include *.php,*.php3,*.php5,*.php7,*.phtml,*.phar,*.asp,*.asa,*.aspx,*.ashx,*.asmx,*.jsp,*.jspx,*.cfm -Force | ForEach-Object {
+        $txt = Get-Content -LiteralPath $_.FullName -Raw
         if ($txt -match 'phpinfo\s*\(') { Flag "phpinfo page (prohibited file): $($_.FullName)" }
-        if ($shown -lt 25 -and $txt -match '(eval\s*\(|base64_decode|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { $shown++; Check "Possible web shell, read it: $($_.FullName)" }
+        if ($txt -match $shellRx) { Flag "Web shell? It runs what a visitor sends: $($_.FullName)" }
+        elseif ($txt -match '(eval\s*\(|base64_decode|shell_exec|passthru|cmd\.exe|Process\.Start|WScript\.Shell)') { if (++$weak -le 25) { Check "Possible web shell, read it: $($_.FullName)" } }
     }
+    if ($weak -gt 25) { Check "... and $($weak - 25) more possible web shells in $w, not shown" }
 }
 
 Out-Line ''
@@ -1459,17 +1595,20 @@ foreach ($pf in 'C:\Program Files','C:\Program Files (x86)','C:\ProgramData') {
 if (-not $Quick) {
     Get-ChildItem 'C:\Users\*\Desktop','C:\Users\*\Documents','C:\Users\*\Downloads','C:\Users\*\Music','C:\Users\*\Pictures','C:\Users\*\Videos' -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { ($_.Attributes -band [IO.FileAttributes]::Hidden) -and $_.Name -ne 'desktop.ini' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-        Select-Object -First 40 | ForEach-Object { if ($_.Name -match $badWords) { Flag "Hidden item that looks like a tool or game: $($_.FullName)" } else { Check "Hidden item: $($_.FullName)" } }
+        Limit-Output 40 | ForEach-Object { if ($_.Name -match $badWords) { Flag "Hidden item that looks like a tool or game: $($_.FullName)" } else { Check "Hidden item: $($_.FullName)" } }
 
     Info 'Alternate data streams (data hidden inside another file; Zone.Identifier is normal):'
     $adsRoots = @('C:\Users') + @($webRoots | Where-Object { Test-Path $_ })
     $adsFound = 0
     foreach ($r in $adsRoots) {
+        $adsSeen = 0
         Get-ChildItem $r -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\AppData\\' } | Select-Object -First 8000 | ForEach-Object {
+            $adsSeen++
             Get-Item -LiteralPath $_.FullName -Stream * -ErrorAction SilentlyContinue |
                 Where-Object { $_.Stream -notin ':$DATA','Zone.Identifier','SmartScreen','{4c8cc155-6c1e-11d1-8e41-00c04fb9386d}' } |
                 ForEach-Object { $adsFound++; Flag ("ADS {0}:{1}  ({2} bytes)  read: Get-Content -LiteralPath '{0}' -Stream '{1}'" -f $_.FileName, $_.Stream, $_.Length) }
         }
+        if ($adsSeen -eq 8000) { Check "Hidden stream scan limited to first 8000 files in $r" }
     }
     if ($adsFound -eq 0) { Info '    none found in C:\Users or web roots (use streams.exe -s for other folders)' }
 } else { Info 'Skipped hidden-file and alternate-data-stream searches (-Quick)' }
@@ -1535,8 +1674,8 @@ if (Test-Path $sshd) {
 $keyFiles = @("$env:ProgramData\ssh\administrators_authorized_keys") + @(Get-ChildItem 'C:\Users\*\.ssh\authorized_keys' -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 foreach ($kf in $keyFiles) {
     if (-not (Test-Path -LiteralPath $kf)) { continue }
-    $keys = @(Get-Content -LiteralPath $kf | Where-Object { $_ -match '^\s*(ssh-|ecdsa-|sk-)' })
-    Check ("SSH keys that can log in: {0} ({1} key(s): {2})" -f $kf, $keys.Count, (($keys | ForEach-Object { ($_ -split '\s+')[-1] }) -join ', '))
+    $keys = @(Get-Content -LiteralPath $kf | Where-Object { $_ -notmatch '^\s*#' -and $_ -match '(?:^|\s)(?:ssh-|ecdsa-|sk-)\S+\s+\S+' })
+    Check ("SSH keys that can log in: {0} ({1} key(s): {2})" -f $kf, $keys.Count, (($keys | ForEach-Object { if ($_ -match '(?:^|\s)(ssh-\S+|ecdsa-\S+|sk-\S+)\s+\S+\s*(.*)$') { if ($Matches[2]) { $Matches[2] } else { "$($Matches[1]) without a name" } } }) -join ', '))
 }
 
 if (Get-Service W3SVC) {
@@ -1549,6 +1688,7 @@ if (Get-Service W3SVC) {
         if ($idt -eq 'LocalSystem') { Flag "App pool '$($ap.Name)' runs as LocalSystem (a web shell would run as SYSTEM)" } else { Info "    App pool '$($ap.Name)': $idt" }
     }
     foreach ($site in Get-ChildItem IIS:\Sites) {
+        try {
         $n = $site.Name; $ps = "IIS:\Sites\$n"
         $bind = ($site.Bindings.Collection | ForEach-Object { "$($_.protocol) $($_.bindingInformation)" }) -join '; '
         Info "    Site '$n' -> $($site.PhysicalPath)  [$bind]"
@@ -1600,6 +1740,7 @@ if (Get-Service W3SVC) {
                 }
             }
         }
+        } catch { Skip-Check "IIS site $($site.Name)" }
     }
     Info 'IIS native modules (an IIS backdoor is a DLL module that sees every request):'
     foreach ($gm in Get-WebGlobalModule) {
@@ -1620,6 +1761,10 @@ if ($cpol) {
     }
     if ($cpol.GetValue('SafeBrowsingProtectionLevel', $null) -eq 0) { Flag 'Chrome Safe Browsing turned off by policy' }
 }
+$edge = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+$ef = Get-Item -LiteralPath "$edge\ExtensionInstallForcelist" -ErrorAction SilentlyContinue
+if ($ef -and $ef.ValueCount -gt 0) { Flag "Edge FORCE-INSTALLS extensions: $(($ef.GetValueNames() | ForEach-Object { $ef.GetValue($_) }) -join '; ')" }
+if ((Get-RegValue $edge 'SmartScreenEnabled') -eq 0) { Flag 'Edge SmartScreen turned off by policy' }
 if ((Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe') -or (Test-Path 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')) {
     if (-not $cpol -or $cpol.GetValue('AdsSettingForIntrusiveAdsSites', $null) -ne 2) { Check 'Chrome does not block intrusive ads by policy (AdsSettingForIntrusiveAdsSites=2 was scored)' }
 }
@@ -1694,8 +1839,11 @@ if (Get-Service DHCPServer) {
 }
 
 # ---------------------------------------------------------------- done
-Section "DONE: $script:FlagCount [!] findings"
-Info "Full report saved to: $reportPath"
+Section "DONE: $script:FlagCount [!] findings, $script:Skipped known skipped checks (see [?])"
 Info 'Next: fix what matches the README, re-check the score report after each change, and write down what you changed.'
-$script:Report | Out-File -FilePath $reportPath -Encoding UTF8
-Remove-Item $tmpInf -Force
+$script:started = $false
+try {
+    $script:Report | Out-File -LiteralPath $reportPath -NoClobber -Encoding UTF8 -ErrorAction Stop
+    Write-Host "Full report saved to: $reportPath"
+} finally { if ($tmpInf) { Remove-Item -LiteralPath $tmpInf -Force -ErrorAction SilentlyContinue } }
+exit 0

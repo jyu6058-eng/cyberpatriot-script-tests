@@ -41,7 +41,8 @@ if cand:
             shutil.copy2(p, os.path.join(dst, f'{i:02d}_{os.path.basename(p)}'))
 
 # Harden backup folder (secedit export, auditpol, reg exports, harden-log.txt)
-for d in ('Windows/System32/config/systemprofile/Desktop', 'Users/Public/Desktop', 'Windows/System32'):
+SYS = 'Windows/System32/config/systemprofile/'
+for d in (SYS + 'Desktop', SYS + 'AppData/Local', 'Users/Public/Desktop', 'Windows/System32'):
     sp = ci(d)
     if sp:
         for n in os.listdir(sp):
@@ -49,7 +50,7 @@ for d in ('Windows/System32/config/systemprofile/Desktop', 'Users/Public/Desktop
                 shutil.copytree(os.path.join(sp, n), os.path.join(OUT, 'harden-backup', n), dirs_exist_ok=True)
 
 # Cleanup folder: log, UNDO.txt and lists, but not the files it moved (they belong to the image)
-for d in ('Windows/System32/config/systemprofile/Desktop', 'Users/Public/Desktop'):
+for d in (SYS + 'Desktop', SYS + 'AppData/Local', 'Users/Public/Desktop'):
     sp = ci(d)
     if sp:
         for n in os.listdir(sp):
