@@ -34,5 +34,5 @@ case "$step" in
   ;;
 3)
   for i in $(seq 24); do sleep 15; [ "$(systemctl is-system-running 2>/dev/null)" != starting ] && [ "$i" -ge 16 ] && break; done
-  report 3-restart; state 3-restart; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
+  df -h > $O/disk.txt; report 3-restart; state 3-restart; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
 esac

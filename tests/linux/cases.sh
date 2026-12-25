@@ -925,6 +925,40 @@ traps)   # containers with the rights of root, readable secrets, copies in web f
   check "a program that pip installed stays" test -x /usr/local/bin/tool1; check "...one that was changed afterwards does not" no test -e /usr/local/bin/tool2
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "privileged: true" /opt/bots/docker-compose.yml && test -e /var/www/html/.site.conf.bak && test -e /usr/local/bin/tool2 && [ "$(stat -c "%a %G" /opt/api/.env)" = "644 root" ]'
   ;;
+room)    # updates must not fill the disk
+  load; MODE=apply; APT_UPDATE_FAILED=0
+  # a small computer: FREE megabytes, each update takes away its size, "clean" gives half of it back
+  cat > /tmp/uris <<'E'
+'http://x/logstash_1.deb' logstash_1%3a7.17.29-1_amd64.deb 360000000 SHA512:x
+'http://x/kibana_1.deb' kibana_7.17.29_amd64.deb 296000000 SHA512:x
+'http://x/openssl_1.deb' openssl_3.0.2_amd64.deb 1184000 SHA512:x
+'http://x/firefox_1.deb' firefox_140_amd64.deb 60000000 SHA512:x
+'http://x/vim_1.deb' vim_9_amd64.deb 1700000 SHA512:x
+'http://x/gimp_1.deb' gimp_2_amd64.deb 45000000 SHA512:x
+E
+  apt-get() {
+    local a="$*"
+    case "$a" in
+      *--assume-no*) printf 'Need to get %s of archives.\nAfter this operation, %s of additional disk space will be used.\n' "$DL" "$SP" ;;
+      *--print-uris*) cat /tmp/uris ;;
+      clean) ;;
+      *) read -r -t 0.1 stolen && echo "STOLE $stolen" >> /tmp/apt; echo "${a//-o * --force-confold/}" | sed -E 's/ -o [^ ]+//g; s/ -y//' >> /tmp/apt; echo $(( $(cat /tmp/free) - ${COST:-50} )) > /tmp/free; return "${APT_RC:-0}" ;;
+    esac; }
+  dpkg() { echo "dpkg $1" >> /tmp/apt; }; pkg_installed() { [[ "$1" == "${HAVE:-none}" ]]; }
+  df() { printf 'F 1M U A C M\n/dev/x %s 0 %s 50%% /\n' "${SIZE:-20000}" "$(cat /tmp/free)"; }
+  try_up() { echo "$1" > /tmp/free; : > /tmp/apt; upgrade_packages > /tmp/out 2>&1 </dev/null; rc=$?; }
+  check "sizes: 2151 MB" test "$(apt_mb 'Need to get 2151 MB of archives.' 'Need to get')" = 2152; check "...12.3 MB/1,151 MB" test "$(apt_mb 'Need to get 12.3 MB/1,151 MB of archives.' 'Need to get')" = 13
+  check "...1.2 GB" test "$(apt_mb 'After this operation, 1.2 GB of additional disk space will be used.' 'After this operation,')" = 1201; check "...freed space does not count" test "$(apt_mb 'After this operation, 900 MB disk space will be freed.' 'After this operation,')" = 0
+  DL="2151 MB" SP="1114 MB"
+  try_up 9000; check "enough room: everything at once" grep -qx 'dist-upgrade' /tmp/apt; check "...and nothing is left" test "$rc$UP_LEFT" = 0
+  try_up 2600; check "too little room: no dist-upgrade" no grep -q '^dist-upgrade' /tmp/apt; check "...important ones first" sh -c 'head -n 1 /tmp/apt | grep -q "openssl firefox"'
+  check "...the small ones too" sh -c 'grep -q vim /tmp/apt && grep -q gimp /tmp/apt'; check "...the big ones are named as left" test "$rc:$UP_LEFT" = "2: kibana logstash"
+  check "...apt does not swallow the list" no grep -q STOLE /tmp/apt; check "...enough stays free" test "$(cat /tmp/free)" -ge 1500
+  COST=350 try_up 1900; check "stops when the room runs out earlier" test "$(grep -c '^install' /tmp/apt)" = 1; check "...and names the rest" grep -q gimp <<< "$UP_LEFT"
+  try_up 900; check "almost full: installs nothing" no grep -q '^install' /tmp/apt; check "...and says so" test "$rc" = 2
+  HAVE=elasticsearch SIZE=60000 try_up 9000; check "Elasticsearch needs a tenth of the disk" no grep -q '^dist-upgrade' /tmp/apt
+  APT_RC=100 try_up 9000; check "apt failed: half installed packages are finished" grep -q 'dpkg --configure' /tmp/apt; check "...and it is reported" test "$rc" = 1
+  ;;
 crash)   # a mistake in one section must not stop the others
   conf ssh; useradd -m mallory
   sed 's/^sec_sudoers() {$/&\n  echo "$NO_SUCH_VARIABLE"/' "$S" > /root/broken.sh; check "(plant) one section is broken" no cmp -s "$S" /root/broken.sh

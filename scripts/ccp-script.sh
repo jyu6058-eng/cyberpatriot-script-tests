@@ -723,20 +723,72 @@ started_ok() {
   return 1
 }
 
+free_mb() { df -Pm /usr /var /var/cache/apt 2>/dev/null | awk 'NR > 1 && (m == "" || $4 < m) {m = $4} END {print m + 0}'; }
+
+apt_mb() {
+  # apt_mb "TEXT OF APT" "Need to get" -> whole megabytes ("Need to get 12.3 MB/2,151 MB of archives" -> 13)
+  LC_ALL=C awk -v key="$2" 'index($0, key) == 1 && ($0 !~ /^After/ || /additional/) {
+    s = substr($0, length(key) + 1); gsub(/,/, "", s); split(s, a, /[ \/]+/); n = a[2] + 0; u = a[3]
+    if (u == "GB") n *= 1000; else if (u == "kB") n /= 1000; else if (u == "B") n = 0
+    print int(n) + 1; found = 1; exit } END {if (!found) print 0}' <<< "$1"
+}
+
+upgrade_packages() {
+  # All updates at once if the disk has room for them, otherwise in small steps, important programs first.
+  # A full disk stops services: Elasticsearch, for example, blocks writing at 95 %, and then Kibana does not start.
+  # Result: 0 = all, 1 = apt failed, 2 = some are left (UP_LEFT)
+  local opt=(-y -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  local plan need free reserve size rc=0 name mb sum limit batch=() todo first='^(openssl|libssl[0-9.t]*|openssh-|sudo|firefox|chromium|bash|libc6|systemd|polkit|policykit)'
+  UP_LEFT=""
+  plan="$(LC_ALL=C apt-get dist-upgrade --assume-no 2>/dev/null)"
+  need=$(( $(apt_mb "$plan" "Need to get") + $(apt_mb "$plan" "After this operation,") ))
+  free="$(free_mb)"; reserve=1500
+  size="$(df -Pm /usr 2>/dev/null | awk 'NR == 2 {print $2}')"
+  # one that needs room of its own
+  if pkg_installed elasticsearch || pkg_installed opensearch; then (( ${size:-0} / 10 > reserve )) && reserve=$(( size / 10 )); fi
+  if (( free - need >= reserve )); then
+    apt-get dist-upgrade "${opt[@]}" || rc=1
+  else
+    finding WARN "The updates need about $need MB, and $free MB are free. They are installed in small steps, and $reserve MB stay free, because services stop when the disk is full."
+    todo="$(LC_ALL=C apt-get dist-upgrade --print-uris -qq -y 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {n = $2; sub(/_.*/, "", n); print n, int($3 / 1000000) + 1}' | awk -v f="$first" '{print ($1 ~ f ? 0 : 1), $2, $1}' | sort -k1,1n -k2,2n)"
+    limit=$(( (free - reserve) / 4 )); (( limit > 250 )) && limit=250
+    sum=0
+    while read -r _ mb name <&3 || (( ${#batch[@]} > 0 )); do   # not from standard input: apt would swallow the list
+      if [[ -n "${name:-}" ]] && (( mb * 4 > free - reserve )); then UP_LEFT+=" $name"; continue; fi
+      if (( ${#batch[@]} > 0 )) && { [[ -z "${name:-}" ]] || (( sum + mb > limit || ${#batch[@]} >= 80 )); }; then
+        apt-get install --only-upgrade "${opt[@]}" "${batch[@]}" || rc=1
+        apt-get clean >/dev/null 2>&1
+        batch=(); sum=0; free="$(free_mb)"; limit=$(( (free - reserve) / 4 )); (( limit > 250 )) && limit=250
+      fi
+      [[ -n "${name:-}" ]] || break
+      if (( limit < 10 || mb * 4 > free - reserve )); then UP_LEFT+=" $name"; else batch+=("$name"); sum=$((sum + mb)); fi
+    done 3<<< "$todo"
+  fi
+  if (( rc != 0 )); then
+    # Do not leave packages half installed
+    apt-get clean >/dev/null 2>&1
+    dpkg --configure -a --force-confdef --force-confold >/dev/null 2>&1
+    apt-get -f install "${opt[@]}" >/dev/null 2>&1
+  fi
+  (( rc == 0 )) && [[ -n "$UP_LEFT" ]] && rc=2
+  return "$rc"
+}
+
 running_services() {
   [[ $HAS_SYSTEMD -eq 1 ]] && systemctl list-units --type=service --state=running --plain --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -vE '^(user|session|getty|serial-getty|autovt)@|^(user-runtime-dir|systemd-|packagekit|fwupd)'
 }
 
 start_lost_services() {
-  # start_lost_services "LIST": an update can stop a service without starting it again (openssh-server changes to ssh.socket)
+  # start_lost_services "LIST" [critical]: an update can stop a service without starting it again (openssh-server changes to ssh.socket)
   local u
   for u in $1; do
     unit_active "$u" && continue
+    [[ -z "${2:-}" ]] || is_critical_service "$u" || continue
     [[ "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" == loaded ]] || continue
     unit_enabled "$u" || is_critical_service "$u" || continue
     systemctl reset-failed "$u" >/dev/null 2>&1
-    if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u again, which the update had stopped."
-    else finding CRITICAL "$u ran before the update and does not run now: see 'journalctl -u $u'."; fi
+    if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u again: it ran before, and had stopped during this run."
+    else finding CRITICAL "$u ran before and does not run now: see 'journalctl -u $u'. Repair this first, it can cost points."; fi
   done
 }
 
@@ -8852,7 +8904,7 @@ EOF
         done
       fi
       local _ran; _ran="$(running_services)"
-      apt-get dist-upgrade -y -o DPkg::Lock::Timeout=180 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || _up_rc=$?
+      upgrade_packages || _up_rc=$?
       invalidate_owned_db
       start_lost_services "$_ran"
       apt-get clean >/dev/null 2>&1 || true
@@ -8874,8 +8926,10 @@ EOF
         finding WARN "dist-upgrade ran, but the package lists are old (apt-get update failed), so updates can be missing: repair the sources or the network and run it again."
       elif (( _up_rc == 0 )); then
         finding FIXED "Completed dist-upgrade (and snap refresh if available)."
+      elif (( _up_rc == 2 )); then
+        finding WARN "Installed the updates that fit on the disk ($(free_mb) MB are free). Not updated: $(tr ' ' '\n' <<< "$UP_LEFT" | grep . | xargs | cut -c1-400). Make room and run: apt-get dist-upgrade"
       else
-        finding WARN "apt-get dist-upgrade exited with code $_up_rc — inspect dpkg errors above!"
+        finding WARN "Some updates failed: see the messages of apt above, and 'dpkg --audit'."
       fi
     fi
   fi
@@ -9643,6 +9697,7 @@ EOF
 # -----------------------------------------------------------------------------
 # A mistake in one section must not take the other sections with it: the run goes on with the next one
 CUR_SECTION="" DONE_SECTIONS="" ON_PURPOSE=0
+RAN_BEFORE=""    # services that ran when the script started
 after_crash() {
   local rc=$? v state
   [[ -n "$CUR_SECTION" && "$ON_PURPOSE" -eq 0 && $rc -ne 0 && $rc -lt 128 && "$BASHPID" == "$$" ]] || return 0
@@ -9654,14 +9709,15 @@ after_crash() {
   state="$WORK_DIR/continue-$RUN_ID"
   (umask 077; for v in RUN_ID BACKUP_DIR MANIFEST LOG_FILE REPORT_FILE MODE ASSUME_YES NO_COLOR ONLY_SECTIONS APT_UPDATED APT_UPDATE_FAILED REBOOT_NEEDED AUTHORIZED_ADMINS AUTHORIZED_USERS \
       CRITICAL_SERVICES CRIT_NAMED PROHIBITED_SOFTWARE CUSTOM_GROUPS CUSTOM_GROUP_ADDS FTP_MODE FTP_ANON_ROOT NEW_PASSWORD EXTRA_PORTS README_ARG README_LOADED README_FILE README_TEXT README_USERS_NONE \
-      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS; do
+      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS RAN_BEFORE; do
       printf '%s=%q\n' "$v" "${!v}"; done > "$state")
   CCP_CONTINUE="$state" exec bash "$0"
 }
 
 run_sections() {
-  local entry id title fn
+  local entry id title fn full
   trap after_crash EXIT
+  [[ "$MODE" == apply && -z "$RAN_BEFORE" ]] && RAN_BEFORE="$(running_services)"
   for entry in "${SECTIONS[@]}"; do
     IFS='|' read -r id title fn <<< "$entry"
     in_list "$id" "$DONE_SECTIONS" && continue
@@ -9677,6 +9733,12 @@ run_sections() {
   done
 
   banner "Summary"
+  if [[ "$MODE" == apply ]]; then
+    # Some services only fail a while after their start
+    start_lost_services "$RAN_BEFORE" critical
+    full="$(df -P / /var 2>/dev/null | awk 'NR > 1 {sub(/%/, "", $5); if ($5 + 0 > m) m = $5 + 0} END {print m + 0}')"
+    (( full >= 95 )) && finding CRITICAL "The disk is ${full}% full. Services stop when they cannot write: make room (apt-get clean, look with 'du -xh / | sort -h | tail')."
+  fi
   printf '  CRITICAL: %d  |  HIGH: %d  |  WARN: %d  |  FIXED: %d  |  INFO: %d\n' \
     "$CNT_CRIT" "$CNT_HIGH" "$CNT_WARN" "$CNT_FIXED" "$CNT_INFO"
   echo "  Report:   $REPORT_FILE"
