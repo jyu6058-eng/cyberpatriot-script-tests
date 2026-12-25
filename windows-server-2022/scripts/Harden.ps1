@@ -643,6 +643,34 @@ $mpsStock = [ordered]@{
     'DisplayName' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23090'); 'Description' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23091')
 }
 $mpsRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
+function Get-KeySddl([string]$sub) {
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
+          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
+}
+# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
+function Invoke-AsSystem([string]$code) {
+    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
+    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
+    try {
+        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
+    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
+}
+$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
+# Planted trick (The New York Times): the firewall service's registry key closed to administrators and to the service itself, which then stops
+# with "Access is denied". On a clean Windows these keys take their permissions from the Services key above them.
+$svcNames = try { @([Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services').GetSubKeyNames()) } catch { @() }     # also lists a key that nobody may read
+foreach ($fk in 'MpsSvc', 'BFE', 'mpsdrv') {
+    $sub = "SYSTEM\CurrentControlSet\Services\$fk"
+    if ($svcNames -notcontains $fk) { continue }
+    if ((Get-KeySddl $sub) -match $readRx) { continue }
+    Run "the registry key of the firewall's service $fk was closed: permissions put back as in a clean Windows - REBOOT, then the firewall can start" {
+        Invoke-AsSystem "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$sub', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetAccessRuleProtection(`$false, `$false); `$k.SetAccessControl(`$a); `$k.Close()"
+        if ((Get-KeySddl $sub) -notmatch $readRx) { throw "the permissions did not change. In regedit: right-click the key $fk > Permissions > Advanced > Enable inheritance" }
+    }
+}
 if ([int]$osInfo.BuildNumber -eq 20348 -and (Test-Path -LiteralPath $mpsRoot)) {
     $bad = @()
     if ("$(Get-Raw $mpsRoot 'ImagePath')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\svchost\.exe -k LocalServiceNoNetworkFirewall( -p)?\s*$') { $bad += 'ImagePath' }
@@ -925,22 +953,6 @@ Step 'Services that must not be off'
 $evKey = 'SYSTEM\CurrentControlSet\Services\EventLog'
 $evStock = @{ $evKey = 'D:PAI(A;;KR;;;AU)(A;CIIO;GR;;;AU)(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;;KA;;;BA)(A;CIIO;GA;;;BA)(A;CIIO;GR;;;SO)(A;;KR;;;SO)'
               "$evKey\Security" = 'D:PAI(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;CIIO;GA;;;BA)(A;;KA;;;BA)(A;;KR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)(A;CIIO;GR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)' }
-function Get-KeySddl([string]$sub) {
-    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
-          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
-}
-# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
-function Invoke-AsSystem([string]$code) {
-    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
-    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
-    try {
-        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
-        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
-        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
-    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
-}
-$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
 if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) {
     Run 'the Event Log registry key was closed to the Event Log service: permissions put back as in a clean Server 2022' {
         Invoke-AsSystem (@($evKey, "$evKey\Security" | ForEach-Object { "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$_', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetSecurityDescriptorSddlForm('$($evStock[$_])', 'Access'); `$k.SetAccessControl(`$a); `$k.Close()" }) -join "`r`n")

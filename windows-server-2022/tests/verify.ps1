@@ -220,6 +220,8 @@ Rec 'Harden.ps1' 'Damaged firewall service rebuilt exactly as Windows had it' ((
 function Sort-Sddl([string]$l) { ($l -split '\(', 2)[0] + ((([regex]::Matches($l, '\([^)]*\)') | ForEach-Object { $_.Value }) | Sort-Object) -join '') }
 $es = @(Get-Content out\evkey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $ea = @(Get-Content out\evkey-after.txt | ForEach-Object { Sort-Sddl $_ })
 Rec 'Harden.ps1' 'Event Log registry key opened again exactly as Windows had it' ((Has (Read-Report out\harden-2.txt) 'Event Log registry key was closed') -and ($es -join '|') -eq ($ea -join '|')) "stock $($es -join ' ## ') after $($ea -join ' ## ')"
+$fs = @(Get-Content out\mpskey-stock.txt | ForEach-Object { Sort-Sddl $_ }); $fa = @(Get-Content out\mpskey-after.txt | ForEach-Object { Sort-Sddl $_ })
+Rec 'Harden.ps1' "Firewall service's registry key opened again exactly as Windows had it" ((Has (Read-Report out\harden-2.txt) "firewall's service MpsSvc was closed") -and $fs.Count -eq 3 -and ($fs -join '|') -eq ($fa -join '|')) "stock $($fs -join ' ## ') after $($fa -join ' ## ')"
 Rec 'Harden.ps1' 'Leaves no helper task behind' (-not (Get-ScheduledTask | Where-Object { $_.TaskName -like 'CP-Harden-*' }))
 if (Planted 'site-old-password') {
     Restart-WebAppPool CI_OldPw; Start-Sleep 3
