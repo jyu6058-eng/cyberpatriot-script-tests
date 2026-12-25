@@ -1,6 +1,6 @@
 # System Hardening 9: answer key
 
-**This key has every item (100 points).** Tested so far: 82 points and no penalty; the test with the complete key is running. The five scripts alone reach 46. The last 8 items come from the image's own scoring list. (The report says "of 47", but the list has only 46 items.)
+**Score reached: 100 of 100, every item, no penalty.** Checked by running the whole image; the web site and mail still worked at the end. The five scripts alone reach 52. The last 8 items come from the image's own scoring list. (The report says "of 47", but the list has only 46 items.)
 
 You sign in as **frodo**. Critical services: SMTP (MailEnable) and HTTP (IIS). The README wants a minimum password length of **exactly 10**.
 

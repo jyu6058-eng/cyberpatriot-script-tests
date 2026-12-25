@@ -4,12 +4,12 @@
 
 These are community practice images, not official CyberPatriot images. We solved them first and read their score reports. For the items that were still missing we then opened the images' own scoring lists; those are marked "from the list". "Scripts alone" means [Audit, Harden, Cleanup, Users and Update](../windows-server-2022/) without the steps only a person can decide.
 
-| Image | Scripts alone | Tested so far | Points in this key | Status |
+| Image | Scripts alone | Score reached | Points in this key | Status |
 |---|---|---|---|---|
-| [Chocolate Factory](chocolate-factory.md) | 65 (newest scripts) | 88 | **100** | Complete; last items are being tested |
-| [The New York Times](new-york-times.md) | 35 | 82 | **100** | Complete; last items not tested, Google Drive blocks the image |
-| [System Hardening 9](system-hardening-9.md) | 46 | 82 | **100** | Complete; last items are being tested |
-| [Beyond Journey's End](beyond-journeys-end.md) | 30 | 46 | **100** | Complete; last items are being tested |
+| [Chocolate Factory](chocolate-factory.md) | 65 | **99** | 100 | Tested; the last point (FileZilla update) is being tested |
+| [The New York Times](new-york-times.md) | 35 | **82** | 100 | Complete; the last items are not tested, Google Drive blocks the image |
+| [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
+| [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |
 | [Town of Salem](town-of-salem.md) | 45 | 45 | not known | Google Drive blocks the image |
 
 Startup Central has no key yet: Google Drive blocks that image too.

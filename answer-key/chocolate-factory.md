@@ -1,6 +1,6 @@
 # Chocolate Factory (Server 22): answer key
 
-**This key has all 30 items (100 points).** Tested so far: 88 points and no penalty; the test with the complete key is running. The last 4 items come from the image's own scoring list.
+**Score reached: 99 of 100, 29 of 30 items, no penalty.** Checked by running the whole image; FileZilla and SSH still worked at the end. The last point is the FileZilla Server update, which is being tested. The five scripts alone reach 65. The last 4 items come from the image's own scoring list.
 
 You sign in as **charliebucket**. Critical services: FileZilla Server and OpenSSH. Software to keep: Firefox, OpenSSH, FileZilla Server, FileZilla client.
 

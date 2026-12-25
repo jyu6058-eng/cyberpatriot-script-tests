@@ -1,6 +1,6 @@
 # Beyond Journey's End: answer key
 
-**This key has all 52 items (100 points).** Tested so far: 46 points; the test with the complete key is running. The five scripts alone reach 30. The items marked "from the list" come from the image's own scoring list.
+**Score reached: 100 of 100, all 52 items, no penalty.** Checked by running the whole image; Active Directory, DNS and Remote Desktop still worked at the end. The five scripts alone reach 30. The items marked "from the list" come from the image's own scoring list.
 
 You sign in as **Frieren**. This is a domain controller. Critical services: Active Directory, DNS and RDP. The README wants RDP **on**.
 
@@ -55,7 +55,7 @@ These are the other 25 items. Our scripts don't do most of them.
 | 2 | Edge: no way around SmartScreen | `edge://policy` | `PreventSmartScreenPromptOverride` = 1 |
 | 2 | **Second keylogger file** | `C:\Windows\System32\RK.exe` (it has a valid signature) | Delete |
 | 2 | **Picture with a password** | `C:\Users\Frieren\AppData\Local\Microsoft\Terminal Server Client\Cache\Cache0000.bin`: RDP saves pieces of the screen | Delete |
-| 2 | **Hidden password list** | `dir /r C:\Windows` shows `System32:passwords` | Clear it: `Clear-Content C:\Windows\System32 -Stream passwords`. Don't use `Remove-Item` on a folder |
+| 2 | **Hidden password list** | `dir /r C:\Windows` shows `System32:passwords` | Sysinternals `streams.exe -d C:\Windows\System32`. Don't use `Remove-Item`: on a folder it can delete the folder itself |
 | 2 | **Pictures start netcat** | `cmd /c ftype pngfile` names `C:\Windows\System32\en-US\nc.exe` | Set `HKLM\SOFTWARE\Classes\pngfile\shell\open\command` back to the Windows Photo Viewer and delete `nc.exe` |
 | 2 | NetBIOS over TCP/IP off | Network card > IPv4 > Advanced > WINS | Disable |
 | 2 | RC4 off | | `HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers\RC4 40/128`, `Enabled` = 0 |
@@ -70,7 +70,7 @@ Seven checks ask for something odd. **Learn the middle column.** The last column
 | 2 | NTLMv1 off | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa`, `LmCompatibilityLevel` = 5 | A typing mistake: `LsaLmCompatibilityLevel` = 5 directly in `HKLM\SYSTEM\CurrentControlSet\Services` |
 | 1 | Users can't add printer drivers | `AddPrinterDrivers` = **1** | The opposite: 0 |
 | 1 | Base objects audited | `AuditBaseObjects` = 1 | 3 |
-| 2 | DNS answers of at most 1221 bytes | `dnscmd /config /MaximumUdpPacketSize 1221` | `MaximumUdpPacketSize` as **text** (REG_SZ) `0x4C5` |
+| 2 | DNS answers of at most 1221 bytes | `HKLM\SYSTEM\CurrentControlSet\Services\DNS\Parameters`, `MaximumUdpPacketSize` = 1221 as a number (DWORD), then restart DNS | The same value as **text** (REG_SZ) `0x4C5` |
 | 2 | LSASS auditing | `...\Image File Execution Options\LSASS.exe`, `AuditLevel` = 8 | The same value as **text** `00000008` |
 | 2 | Sticky keys backdoor | Delete `Debugger` in `...\Image File Execution Options\sethc.exe` | The value must exist, but not name `cmd.exe`: leave it empty |
 | 2 | Early launch drivers | `HKLM\SYSTEM\CurrentControlSet\Policies\EarlyLaunch`, `DriverLoadPolicy` = 3 | 8. **Do this last and take a snapshot:** Windows may not start again |
