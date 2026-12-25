@@ -7,7 +7,7 @@
   Goes through eleven areas and shows ONE numbered list for each:
     software   installed programs and Store apps
     files      hacking tools, media, archives, password lists, copied databases
-    startup    Run keys, Startup folders, PowerShell profiles, Winlogon Shell / Userinit
+    startup    Run keys, Startup folders, PowerShell profiles, Winlogon Shell / Userinit, WMI triggers
     tasks      scheduled tasks
     services   services that only the README can justify, and suspicious ones
     shares     shared folders, and shares that everyone can write to
@@ -178,6 +178,9 @@ function Test-Signed([string]$path, [string]$who = 'Microsoft|Google|Mozilla|VMw
     $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
     return ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match $who)
 }
+# The same for Windows' own tasks: many of them share a program, so each file is checked once
+$script:known = @{}
+function Test-Known([string]$path) { $k = $path.ToLower(); if (-not $script:known.ContainsKey($k)) { $script:known[$k] = Test-Signed $path 'Microsoft' }; return $script:known[$k] }
 # The programs and scripts named in a command line that exist on disk, without Microsoft's own files
 function Get-CommandFiles([string]$cmd) {
     foreach ($m in [regex]::Matches([Environment]::ExpandEnvironmentVariables($cmd), '(?i)[A-Z]:\\[^"|<>*?]+?\.(exe|com|scr|dll|bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf)(?![\w.])')) {
@@ -494,7 +497,8 @@ if (Want 'tasks') {
             elseif ($exe -match $badDirRx -or $arg -match $badDirRx) { $why = 'runs from a public or temporary folder' }
             elseif ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$' -or $arg -match '(?i)-enc(odedcommand)?\b|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression') { $why = 'runs a shell or script' }
             elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
-            elseif (-not $inMs -and $exe -match '(?i)^C:\\Windows\\' -and -not (Test-Signed $exe 'Microsoft')) { $why = 'a program in the Windows folder that is not from Microsoft' }   # New York Times: Desktop Goose
+            # New York Times: Desktop Goose. Chocolate Factory: netcat with a Windows-like name, started by a task hidden inside \Microsoft\Windows\
+            elseif ($exe -match '(?i)^C:\\Windows\\' -and (Test-Path -LiteralPath $exe) -and -not $(if ($inMs) { Test-Known $exe } else { Test-Signed $exe 'Microsoft' })) { $why = 'a program in the Windows folder that is not from Microsoft' }
         }
         if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
         $word = Get-KeepWord @($t.TaskName)
@@ -512,6 +516,37 @@ if (Want 'tasks') {
         try { Export-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Set-Content -LiteralPath $xml -Encoding Unicode } catch { Say "    SKIPPED ${tp}${tn}: could not back it up - $($_.Exception.Message)" 'Red'; $script:failed++; continue }
         Do-It "deleted task $tp$tn" { Stop-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $tn -TaskPath $tp -Confirm:$false -ErrorAction Stop } `
               { -not (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $tn -and $_.TaskPath -eq $tp }) } "Register-ScheduledTask -TaskName $(Q $tn) -TaskPath $(Q $tp) -Xml (Get-Content -LiteralPath $(Q $xml) -Raw) -Force"
+        if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
+    }
+}
+if (Want 'startup') {
+    Step 'WMI: commands Windows runs when something happens (hidden, in no startup list)'
+    # Chocolate Factory: a password stealer that started a few minutes after every restart. A clean Windows has none of these.
+    $ns = 'root\subscription'; $list = @(); $binds = @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding -ErrorAction SilentlyContinue)
+    foreach ($cls in 'CommandLineEventConsumer', 'ActiveScriptEventConsumer') {
+        foreach ($c in @(Get-WmiObject -Namespace $ns -Class $cls -ErrorAction SilentlyContinue)) {
+            $mine = @($binds | Where-Object { "$($_.Consumer)" -like "*$cls.Name=`"$($c.Name)`"*" })
+            $what = if ($cls -eq 'CommandLineEventConsumer') { "$($c.CommandLineTemplate)".Trim(); if (-not $c.CommandLineTemplate) { $c.ExecutablePath } } else { "$($c.ScriptingEngine) script $($c.ScriptFileName) $(("$($c.ScriptText)" -replace '\s+', ' ').Trim())" }
+            $what = "$what".Trim(); if ("$($c.Name) $what" -match $engineRx) { continue }
+            $word = Get-KeepWord @($c.Name, $what); if ($word) { Say "    keep: $($c.Name)  (-Keep $word)" 'DarkGray'; continue }
+            $list += New-Entry "$($c.Name) -> $(if ($what.Length -gt 200) { $what.Substring(0, 200) + ' ...' } else { $what })$(if (-not $mine.Count) { '   (not connected to an event)' })" $true @{ Class = $cls; Name = $c.Name; Cmd = $what }
+        }
+    }
+    foreach ($it in $list) { Show-Script $it.Data.Cmd }
+    foreach ($it in @(Pick $list 'Delete')) {
+        $cn = $it.Data.Name; $cls = $it.Data.Class; $before = $script:done
+        $c = Get-WmiObject -Namespace $ns -Class $cls | Where-Object { $_.Name -eq $cn } | Select-Object -First 1
+        $mine = @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding | Where-Object { "$($_.Consumer)" -like "*$cls.Name=`"$cn`"*" })
+        $fn = @($mine | ForEach-Object { if ("$($_.Filter)" -match '__EventFilter\.Name="(.+)"$') { $Matches[1] -replace '\\"', '"' } } | Select-Object -Unique)
+        # the undo line builds the same objects again
+        $props = if ($cls -eq 'CommandLineEventConsumer') { 'CommandLineTemplate', 'ExecutablePath', 'WorkingDirectory', 'RunInteractively' } else { 'ScriptingEngine', 'ScriptText', 'ScriptFileName', 'KillTimeout' }
+        $u = "`$c = Set-WmiInstance -Namespace $ns -Class $cls -Arguments @{ Name = $(Q $cn)$(foreach ($p in $props) { $v = $c.$p; if ($null -ne $v -and "$v" -ne '') { "; $p = $(if ($v -is [bool]) { "`$$v" } elseif ($v -is [string]) { Q ($v -replace '[\r\n]+', ' ') } else { $v })" } }) }"
+        foreach ($f in $fn) { $fo = Get-WmiObject -Namespace $ns -Class __EventFilter | Where-Object { $_.Name -eq $f } | Select-Object -First 1; if ($fo) { $u += "; `$f = Set-WmiInstance -Namespace $ns -Class __EventFilter -Arguments @{ Name = $(Q $f); EventNamespace = $(Q "$($fo.EventNamespace)"); QueryLanguage = 'WQL'; Query = $(Q ("$($fo.Query)" -replace '[\r\n]+', ' ')) }; Set-WmiInstance -Namespace $ns -Class __FilterToConsumerBinding -Arguments @{ Filter = `$f; Consumer = `$c }" } }
+        Do-It "deleted the WMI trigger $cn" {
+            $mine | ForEach-Object { $_.Delete() }; $c.Delete()
+            $left = @(Get-WmiObject -Namespace $ns -Class __FilterToConsumerBinding | ForEach-Object { "$($_.Filter)" })
+            foreach ($f in $fn) { if (-not @($left | Where-Object { $_ -like "*Name=`"$f`"*" }).Count) { Get-WmiObject -Namespace $ns -Class __EventFilter | Where-Object { $_.Name -eq $f } | ForEach-Object { $_.Delete() } } }
+        } { -not (Get-WmiObject -Namespace $ns -Class $cls | Where-Object { $_.Name -eq $cn }) } $u
         if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
     }
 }
@@ -871,4 +906,4 @@ if ($Apply) {
 }
 $unused = @($Keep | Where-Object { -not $script:keepUsed[$_] -and -not ($_ -match '\\' -and (Test-Path -LiteralPath $_)) })   # a real folder with nothing to protect in it is not a typo
 if ($unused.Count -and $Only.Count -eq 0) { Say "  These -Keep words matched nothing here. Check the spelling: $($unused -join ', ')" 'Yellow' }
-Say '  Still by hand: WMI subscriptions and the rest of the Audit.ps1 report. For Firefox, Thunderbird and Windows updates run Update.ps1.' 'Cyan'
+Say '  Still by hand: the rest of the Audit.ps1 report. For Firefox, Thunderbird and Windows updates run Update.ps1.' 'Cyan'

@@ -1348,6 +1348,7 @@ foreach ($p in $procs) {
     if ($mine.ContainsKey([int]$p.ProcessId)) { continue }
     $parent = $byId[[int]$p.ParentProcessId]
     $pn = if ($parent) { $parent.Name } else { '(exited)' }
+    if ($parent -and "$($parent.Name) $($parent.ExecutablePath)" -match '(?i)phocus|CCSClient|CSSClient|magistrate|\\aeacus\\|\\CyberPatriot\\|\\Scor(e|ing)') { continue }     # the scoring engine's own checks are not findings, and reading them would be cheating
     if ($p.Name -match '^(?i)(cmd|powershell|pwsh|nc|nc64|ncat|cryptcat|python|pythonw|wscript|cscript|mshta)\.exe$') {
         Check ("Shell/script process {0} (pid {1}, parent {2}): {3}" -f $p.Name, $p.ProcessId, $pn, $p.CommandLine)
     }

@@ -162,6 +162,12 @@ Plant 'task-hidden' {
     $sd = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\GhostTask').GetValue('SD', $null)
     if ($sd) { throw 'SD value still present' }
 }
+# Chocolate Factory: a program without Microsoft's signature, with a Windows-like name, started by a hidden task inside \Microsoft\Windows\
+Plant 'fake-ms-task' {
+    $b = [IO.File]::ReadAllBytes("$sys32\cmd.exe"); [IO.File]::WriteAllBytes("$sys32\SystemPropertiesCI.exe", $b + [byte[]](0, 0, 0, 0))
+    $s = New-ScheduledTaskSettingsSet -Hidden; $a = New-ScheduledTaskAction -Execute "$sys32\SystemPropertiesCI.exe" -Argument '/c exit'
+    Register-ScheduledTask -TaskName KernelReportingCI -TaskPath '\Microsoft\Windows\Windows Error Reporting\' -Action $a -Settings $s -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -User SYSTEM | Out-Null
+}
 Plant 'wmi-persistence' {
     $f = Set-WmiInstance -Namespace root\subscription -Class __EventFilter -Arguments @{ Name = 'EvilFilter'; EventNamespace = 'root\cimv2'; QueryLanguage = 'WQL'; Query = "SELECT * FROM __InstanceModificationEvent WITHIN 600 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'" }
     $c = Set-WmiInstance -Namespace root\subscription -Class CommandLineEventConsumer -Arguments @{ Name = 'EvilConsumer'; CommandLineTemplate = 'cmd.exe /c echo wmi > C:\Windows\Temp\wmi.txt' }
