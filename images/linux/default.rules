@@ -1,6 +1,7 @@
 # A careful person without further knowledge of the image. Rules for one image stand in answers/KEY.rules and come first.
 n cptest|cp-test
 y Do these lists match
+n VPN, router or containers
 n Reset passwords for authorized
 n dist-upgrade
 n Install (UFW|AppArmor|libpam|, enable)
