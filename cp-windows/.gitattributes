@@ -1,0 +1,5 @@
+*.ps1 -text
+*.psd1 -text
+*.psm1 -text
+*.cmd -text
+*.bat -text

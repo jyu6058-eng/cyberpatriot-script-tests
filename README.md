@@ -9,6 +9,9 @@ with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow
 |---|---|---|
 | Windows Server 2022 | [`windows-server-2022/scripts/`](windows-server-2022/scripts) | Audit, Cleanup, Harden, Users, Update. Finds and fixes the most. |
 | Windows 10 or 11, or another Windows Server | [`scripts/`](scripts) | Audit, Harden, Users, Update. More general, no Cleanup. |
+| Either, if you want a menu | [`cp-windows/`](cp-windows) | Start `START-HERE.cmd`. On a server it can read the README for you and protects the services you confirm. Its own Audit, Users and Harden; no Cleanup or Update. |
+
+Use one set per image: the scripts in them have the same names but are different.
 
 The order, how to run them and the practice-image scores are in
 [`windows-server-2022/README.md`](windows-server-2022/README.md).

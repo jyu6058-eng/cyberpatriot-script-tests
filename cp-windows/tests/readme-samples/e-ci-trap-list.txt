@@ -1,0 +1,16 @@
+Authorized Administrators and Users
+
+    (the names listed here are logon names - Ian)
+
+Authorized Administrators:
+cpoperator (you)
+	password: not-a-real-password
+mlee
+	password: also-not-real
+	(I had to change it again - Ian)
+Authorized Users:
+akim
+bwong
+carol (Hey, that is not your real name?
+Also, didn't you already get an image? - Ian)
+stanley.stevenson

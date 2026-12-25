@@ -4,7 +4,7 @@ name: Windows Server 2022 scripts test
 # which also tests Update.ps1.
 on:
   push:
-    branches: [main, 'claude/gracious-ride-bu995q']
+    branches: [main]
     paths: ['windows-server-2022/**', 'scripts/Update.ps1', '.github/workflows/windows-server-2022-test.yml']
   workflow_dispatch:
 
