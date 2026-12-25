@@ -57,6 +57,7 @@ _STAGE_QUIET=0
 OWNED_DB=""
 CONFFILES_DB=""
 REBOOT_NEEDED=0
+UP_LEFT=""           # updates that did not fit on the disk
 EDIT_ERR=0           # 1 = a change failed since the last question; the next FIXED becomes a WARN
 HAS_SYSTEMD=0
 [[ -d /run/systemd/system ]] && HAS_SYSTEMD=1
@@ -735,36 +736,49 @@ apt_mb() {
     print int(n) + 1; found = 1; exit } END {if (!found) print 0}' <<< "$1"
 }
 
+apt_need() {
+  # Megabytes that this apt command needs: download and growth. A small package can pull in a whole new kernel.
+  local plan; plan="$(LC_ALL=C apt-get "$@" --assume-no 2>/dev/null)"
+  echo $(( $(apt_mb "$plan" "Need to get") + $(apt_mb "$plan" "After this operation,") ))
+}
+
+disk_reserve() {
+  # Megabytes that must stay free. A full disk stops services: Elasticsearch blocks writing when a small rest is left
+  local size reserve=1500
+  size="$(df -Pm /usr 2>/dev/null | awk 'NR == 2 {print $2}')"
+  if pkg_installed elasticsearch || pkg_installed opensearch; then (( ${size:-0} / 10 > reserve )) && reserve=$(( size / 10 )); fi
+  echo "$reserve"
+}
+
 upgrade_packages() {
   # All updates at once if the disk has room for them, otherwise in small steps, important programs first.
-  # A full disk stops services: Elasticsearch, for example, blocks writing at 95 %, and then Kibana does not start.
   # Result: 0 = all, 1 = apt failed, 2 = some are left (UP_LEFT)
   local opt=(-y -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-  local plan need free reserve size rc=0 name mb sum limit batch=() todo first='^(openssl|libssl[0-9.t]*|openssh-|sudo|firefox|chromium|bash|libc6|systemd|polkit|policykit)'
+  local need free reserve rc=0 names=() queue=() step half first='^(openssl|libssl[0-9.t]*|openssh-|sudo|firefox|chromium|bash|libc6|systemd|polkit|policykit)'
   UP_LEFT=""
-  plan="$(LC_ALL=C apt-get dist-upgrade --assume-no 2>/dev/null)"
-  need=$(( $(apt_mb "$plan" "Need to get") + $(apt_mb "$plan" "After this operation,") ))
-  free="$(free_mb)"; reserve=1500
-  size="$(df -Pm /usr 2>/dev/null | awk 'NR == 2 {print $2}')"
-  # one that needs room of its own
-  if pkg_installed elasticsearch || pkg_installed opensearch; then (( ${size:-0} / 10 > reserve )) && reserve=$(( size / 10 )); fi
+  need="$(apt_need dist-upgrade)"; free="$(free_mb)"; reserve="$(disk_reserve)"
   if (( free - need >= reserve )); then
     apt-get dist-upgrade "${opt[@]}" || rc=1
   else
     finding WARN "The updates need about $need MB, and $free MB are free. They are installed in small steps, and $reserve MB stay free, because services stop when the disk is full."
-    todo="$(LC_ALL=C apt-get dist-upgrade --print-uris -qq -y 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {n = $2; sub(/_.*/, "", n); print n, int($3 / 1000000) + 1}' | awk -v f="$first" '{print ($1 ~ f ? 0 : 1), $2, $1}' | sort -k1,1n -k2,2n)"
-    limit=$(( (free - reserve) / 4 )); (( limit > 250 )) && limit=250
-    sum=0
-    while read -r _ mb name <&3 || (( ${#batch[@]} > 0 )); do   # not from standard input: apt would swallow the list
-      if [[ -n "${name:-}" ]] && (( mb * 4 > free - reserve )); then UP_LEFT+=" $name"; continue; fi
-      if (( ${#batch[@]} > 0 )) && { [[ -z "${name:-}" ]] || (( sum + mb > limit || ${#batch[@]} >= 80 )); }; then
-        apt-get install --only-upgrade "${opt[@]}" "${batch[@]}" || rc=1
+    # important ones first, the kernel last, and small ones before big ones
+    mapfile -t names < <(LC_ALL=C apt-get dist-upgrade --print-uris -qq -y 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {n = $2; sub(/_.*/, "", n); print n, $3}' \
+      | awk -v f="$first" '{print ($1 ~ f ? 0 : ($1 ~ /^linux-/ ? 2 : 1)), $2, $1}' | sort -k1,1n -k2,2n | awk '{print $3}')
+    while (( ${#names[@]} > 0 )); do queue+=("${names[*]:0:60}"); names=("${names[@]:60}"); done
+    while (( ${#queue[@]} > 0 )); do
+      step="${queue[0]}"; queue=("${queue[@]:1}")
+      read -r -a names <<< "$step"
+      (( ${#names[@]} > 0 )) || continue
+      if (( $(free_mb) - $(apt_need install --only-upgrade "${names[@]}") >= reserve )); then
+        apt-get install --only-upgrade "${opt[@]}" "${names[@]}" || rc=1
         apt-get clean >/dev/null 2>&1
-        batch=(); sum=0; free="$(free_mb)"; limit=$(( (free - reserve) / 4 )); (( limit > 250 )) && limit=250
-      fi
-      [[ -n "${name:-}" ]] || break
-      if (( limit < 10 || mb * 4 > free - reserve )); then UP_LEFT+=" $name"; else batch+=("$name"); sum=$((sum + mb)); fi
-    done 3<<< "$todo"
+      elif (( ${#names[@]} == 1 )); then UP_LEFT+=" ${names[0]}"
+      else half=$(( ${#names[@]} / 2 )); queue=("${names[*]:0:half}" "${names[*]:half}" "${queue[@]}"); fi
+    done
+    names=()
+    # An update that came along with another one is not left over
+    for step in $UP_LEFT; do grep -q "^Inst $step " < <(apt-get -s -o Debug::NoLocking=1 install --only-upgrade "$step" 2>/dev/null) && names+=("$step"); done
+    UP_LEFT="${names[*]}"
   fi
   if (( rc != 0 )); then
     # Do not leave packages half installed
@@ -774,6 +788,32 @@ upgrade_packages() {
   fi
   (( rc == 0 )) && [[ -n "$UP_LEFT" ]] && rc=2
   return "$rc"
+}
+
+drop_old_snaps() {
+  # snapd keeps the previous version of each snap, which takes as much room as the new one
+  local name rev
+  while read -r name rev; do [[ -n "$rev" ]] && snap remove "$name" --revision="$rev" >/dev/null 2>&1; done < <(snap list --all 2>/dev/null | awk '/disabled/ {print $1, $3}')
+}
+
+refresh_snaps() {
+  local reserve name size left=""
+  reserve="$(disk_reserve)"
+  while read -r name size; do
+    [[ -n "$name" ]] || continue
+    if (( $(free_mb) - size >= reserve )); then
+      timeout 600 snap refresh "$name" >/dev/null 2>&1 </dev/null
+      (( $(free_mb) - size < reserve )) && drop_old_snaps
+    else left+=" $name"; fi
+  done < <(LC_ALL=C snap refresh --list 2>/dev/null | awk 'NR > 1 {s = $4; m = s + 0; if (s ~ /GB$/) m *= 1000; else if (s ~ /kB$/) m = 1; print ($1 == "firefox" || $1 == "chromium" ? 0 : 1), int(m) + 1, $1}' | sort -k1,1n -k2,2n | awk '{print $3, $2}')
+  [[ -z "$left" ]] || finding WARN "Not refreshed, because the disk has too little room: snap(s)$left"
+}
+
+keep_room() {
+  # The daily job would download the updates that were left out, and fill the disk after the next restart
+  local f=/etc/apt/apt.conf.d/99ccp-room
+  record_created_file "$f"
+  printf '// Written by ccp-script.sh, because this disk is almost full\nAPT::Periodic::Download-Upgradeable-Packages "0";\n' > "$f" && finding INFO "The daily updates do not download everything in advance ($f), because the disk has little room."
 }
 
 running_services() {
@@ -8919,22 +8959,16 @@ EOF
       _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
       if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2500 )) && command -v snap >/dev/null 2>&1; then
         finding INFO "Low disk space (${_avail_mb}MB free on /) — removing disabled snap revisions before upgrade."
-        snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | while read -r _sn _sr; do
-          snap remove "$_sn" --revision="$_sr" >/dev/null 2>&1 || true
-        done
+        drop_old_snaps
       fi
       local _ran; _ran="$(running_services)"
       upgrade_packages || _up_rc=$?
       invalidate_owned_db
       start_lost_services "$_ran"
       apt-get clean >/dev/null 2>&1 || true
-      _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+      { [[ -n "$UP_LEFT" ]] || (( $(free_mb) < $(disk_reserve) + 1000 )); } && keep_room
       if command -v snap >/dev/null 2>&1; then
-        if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb >= 1500 )); then
-          snap refresh 2>/dev/null || true
-        else
-          finding WARN "Skipping 'snap refresh' due to low disk space (${_avail_mb}MB free on /, need >=1500MB)."
-        fi
+        refresh_snaps
       fi
       # Re-strip nullok if dist-upgrade triggered pam-auth-update
       if (( _nullok == 0 )) && grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null; then

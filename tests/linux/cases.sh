@@ -274,8 +274,8 @@ updates)
   sed -i -E '/^[[:space:]]*("origin=|"\$\{distro_id)/d' /etc/apt/apt.conf.d/50unattended-upgrades; run NOPE --audit --only updates
   check "automatic upgrades without a package source are reported" out 'HIGH.*no package source'
   run 'daily automatic' --apply --only updates; check "...and get the security updates back" out 'FIXED.*daily'
-  mkdir /fake; printf '#!/bin/sh\n[ "$1" = update ] && exit 100\nexit 0\n' > /fake/apt-get; chmod +x /fake/apt-get; (PATH=/fake:$PATH; run 'dist-upgrade' --apply --only updates)
-  check "no 'Completed' after a failed apt-get update" no out 'FIXED.*dist-upgrade'
+  mkdir -p /fake; mv /usr/bin/apt-get /root/apt-get.real; printf '#!/bin/sh\n[ "$1" = update ] && exit 100\nexit 0\n' > /usr/bin/apt-get; chmod +x /usr/bin/apt-get; run 'dist-upgrade' --apply --only updates
+  check "no 'Completed' after a failed apt-get update" no out 'FIXED.*dist-upgrade'; check "...and the changed apt-get is named" out 'apt-get is not the one'; mv /root/apt-get.real /usr/bin/apt-get
   check "nullok in common-auth is not changed without a question" test "$b" = "$(cat /etc/pam.d/common-auth)"
   printf 'Types: deb\nURIs: http://http.kali.org/kali\nSuites: k\nComponents: main\n\nTypes: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: test-suite\nComponents: universe\n' > /etc/apt/sources.list.d/mix.sources
   run 'pentest APT' --apply --only updates
@@ -929,7 +929,7 @@ fakes)   # commands that every administrator uses, replaced by a program that ne
   conf ssh; printf 'rock:x:0:0::/home/rock:/bin/bash\n' >> /etc/passwd; printf 'rock:*:19000:0:99999:7:::\n' >> /etc/shadow; useradd -m mallory
   cp /usr/bin/chattr /root/chattr.real; printf '#!/bin/bash\ntrap "" INT TERM\nwhile :; do echo "you wish"; sleep 1; done\n' > /usr/bin/chattr; chmod 755 /usr/bin/chattr
   printf '#!/bin/bash\necho fake >> /root/fake-ran\nsleep 500\n' > /usr/local/sbin/userdel; cp /usr/local/sbin/userdel /tmp/id; chmod 755 /usr/local/sbin/userdel /tmp/id
-  export PATH="/tmp:/usr/local/sbin:$PATH"; hash -r
+  export PATH="/tmp:/usr/local/sbin:$PATH"; hash -r; printf 'Acquire::http::Proxy "http://127.0.0.1:9";\nAcquire::https::Proxy "http://127.0.0.1:9";\n' > /etc/apt/apt.conf.d/zz-offline
   timeout 100 bash -c 'SUDO_USER=alice python3 "$0" "rock|mallory|original" -- bash "$1" --no-color --config /root/t.conf --apply --only users > /tmp/out 2>&1' "$HERE/drive.py" "$S"; rc=$?
   check "a fake chattr does not stop the script" test "$rc" != 124; check "...it is named before the first section" sh -c 'awk "/usr.bin.chattr is not the one/ {f = 1} /=== 1. Users/ {exit !f}" /tmp/out'
   check "...and the work is done" sh -c '! grep -qE "^(rock|mallory):" /etc/passwd'; check "...a fake never wrote its text" no out 'you wish'
@@ -941,37 +941,42 @@ fakes)   # commands that every administrator uses, replaced by a program that ne
   ;;
 room)    # updates must not fill the disk
   load; MODE=apply; APT_UPDATE_FAILED=0
-  # a small computer: FREE megabytes, each update takes away its size, "clean" gives half of it back
-  cat > /tmp/uris <<'E'
-'http://x/logstash_1.deb' logstash_1%3a7.17.29-1_amd64.deb 360000000 SHA512:x
-'http://x/kibana_1.deb' kibana_7.17.29_amd64.deb 296000000 SHA512:x
-'http://x/openssl_1.deb' openssl_3.0.2_amd64.deb 1184000 SHA512:x
-'http://x/firefox_1.deb' firefox_140_amd64.deb 60000000 SHA512:x
-'http://x/vim_1.deb' vim_9_amd64.deb 1700000 SHA512:x
-'http://x/gimp_1.deb' gimp_2_amd64.deb 45000000 SHA512:x
-E
+  # A small computer. Name, download in MB, growth in MB; linux-meta is tiny and pulls in a kernel of 900 MB
+  printf 'logstash 360 80\nkibana 296 200\nopenssl 1 0\nfirefox 60 5\nvim 2 1\nlinux-meta 1 930\ngimp 45 10\n' > /tmp/pk
   apt-get() {
-    local a="$*"
-    case "$a" in
-      *--assume-no*) printf 'Need to get %s of archives.\nAfter this operation, %s of additional disk space will be used.\n' "$DL" "$SP" ;;
-      *--print-uris*) cat /tmp/uris ;;
-      clean) ;;
-      *) read -r -t 0.1 stolen && echo "STOLE $stolen" >> /tmp/apt; echo "${a//-o * --force-confold/}" | sed -E 's/ -o [^ ]+//g; s/ -y//' >> /tmp/apt; echo $(( $(cat /tmp/free) - ${COST:-50} )) > /tmp/free; return "${APT_RC:-0}" ;;
-    esac; }
+    local a n d g sum_d=0 sum_g=0 sim=0 all=0 want=" "
+    for a in "$@"; do case "$a" in --assume-no|--print-uris|-s) sim="$a" ;; dist-upgrade) all=1 ;; clean) return 0 ;; -*|install|Dpkg*|DPkg*|Debug*) ;; *) want+="$a " ;; esac; done
+    while read -r n d g; do
+      grep -qx "$n" /tmp/done && continue
+      [[ $all = 1 || "$want" == *" $n "* ]] || continue
+      case "$sim" in --print-uris) echo "'http://x/$n' ${n}_1%3a7_amd64.deb ${d}000000 SHA512:x" ;; -s) echo "Inst $n (1)" ;; 0) echo "$n" >> /tmp/done ;; esac
+      sum_d=$((sum_d + d)); sum_g=$((sum_g + g))
+    done < /tmp/pk
+    [[ "$sim" == --assume-no ]] && printf 'Need to get %s MB of archives.\nAfter this operation, %s MB of additional disk space will be used.\n' "$sum_d" "$sum_g"
+    [[ "$sim" == 0 ]] || return 0
+    read -r -t 0.1 stolen && echo "STOLE $stolen" >> /tmp/apt
+    [[ $all = 1 ]] && echo "ALL" >> /tmp/apt || echo "STEP$want" >> /tmp/apt
+    echo $(( $(cat /tmp/free) - sum_g )) > /tmp/free; echo $(( $(cat /tmp/free) - sum_d )) >> /tmp/low
+    return "${APT_RC:-0}"; }
   dpkg() { echo "dpkg $1" >> /tmp/apt; }; pkg_installed() { [[ "$1" == "${HAVE:-none}" ]]; }
   df() { printf 'F 1M U A C M\n/dev/x %s 0 %s 50%% /\n' "${SIZE:-20000}" "$(cat /tmp/free)"; }
-  try_up() { echo "$1" > /tmp/free; : > /tmp/apt; upgrade_packages > /tmp/out 2>&1 </dev/null; rc=$?; }
+  try_up() { echo "$1" > /tmp/free; echo "$1" > /tmp/low; : > /tmp/apt; : > /tmp/done; upgrade_packages > /tmp/out 2>&1 </dev/null; rc=$?; low="$(sort -n /tmp/low | head -n 1)"; }
+  left() { tr ' ' '\n' <<< "$UP_LEFT" | grep . | sort | xargs; }
   check "sizes: 2151 MB" test "$(apt_mb 'Need to get 2151 MB of archives.' 'Need to get')" = 2152; check "...12.3 MB/1,151 MB" test "$(apt_mb 'Need to get 12.3 MB/1,151 MB of archives.' 'Need to get')" = 13
   check "...1.2 GB" test "$(apt_mb 'After this operation, 1.2 GB of additional disk space will be used.' 'After this operation,')" = 1201; check "...freed space does not count" test "$(apt_mb 'After this operation, 900 MB disk space will be freed.' 'After this operation,')" = 0
-  DL="2151 MB" SP="1114 MB"
-  try_up 9000; check "enough room: everything at once" grep -qx 'dist-upgrade' /tmp/apt; check "...and nothing is left" test "$rc$UP_LEFT" = 0
-  try_up 2600; check "too little room: no dist-upgrade" no grep -q '^dist-upgrade' /tmp/apt; check "...important ones first" sh -c 'head -n 1 /tmp/apt | grep -q "openssl firefox"'
-  check "...the small ones too" sh -c 'grep -q vim /tmp/apt && grep -q gimp /tmp/apt'; check "...the big ones are named as left" test "$rc:$UP_LEFT" = "2: kibana logstash"
-  check "...apt does not swallow the list" no grep -q STOLE /tmp/apt; check "...enough stays free" test "$(cat /tmp/free)" -ge 1500
-  COST=350 try_up 1900; check "stops when the room runs out earlier" test "$(grep -c '^install' /tmp/apt)" = 1; check "...and names the rest" grep -q gimp <<< "$UP_LEFT"
-  try_up 900; check "almost full: installs nothing" no grep -q '^install' /tmp/apt; check "...and says so" test "$rc" = 2
-  HAVE=elasticsearch SIZE=60000 try_up 9000; check "Elasticsearch needs a tenth of the disk" no grep -q '^dist-upgrade' /tmp/apt
+  try_up 9000; check "enough room: everything at once" test "$(cat /tmp/apt)" = ALL; check "...and nothing is left" test "$rc$UP_LEFT" = 0
+  try_up 2600; check "too little room: in steps" no grep -q ALL /tmp/apt; check "...a tiny package that pulls in a kernel is left out" grep -qw linux-meta <<< "$UP_LEFT"
+  check "...the others are installed" test "$(sort /tmp/done | xargs)" = "firefox gimp kibana logstash openssl vim"; check "...and it says that something is left" test "$rc" = 2
+  try_up 1900; check "less room: the big ones stay out too" test "$(left)" = "kibana linux-meta logstash"; check "...the reserve stays free all the time" test "$low" -ge 1500
+  check "...the important ones come first" sh -c 'head -n 1 /tmp/apt | grep -q openssl'; check "...apt does not swallow a list" no grep -q STOLE /tmp/apt
+  try_up 900; check "almost full: installs nothing" test ! -s /tmp/done; check "...and says so" test "$rc" = 2
+  HAVE=elasticsearch SIZE=60000 try_up 7000; check "Elasticsearch needs a tenth of the disk" no grep -q ALL /tmp/apt; check "...which stays free" test "$low" -ge 6000
   APT_RC=100 try_up 9000; check "apt failed: half installed packages are finished" grep -q 'dpkg --configure' /tmp/apt; check "...and it is reported" test "$rc" = 1
+  # snaps
+  timeout() { shift; "$@"; }
+  snap() { case "$*" in "refresh --list") printf 'Name Version Rev Size Publisher Notes\ngnome 42 200 531MB canonical -\nfirefox 140 5000 260MB mozilla -\nbare 1 5 4kB canonical -\n' ;; refresh*) echo "$2" >> /tmp/snaps; echo $(( $(cat /tmp/free) - 200 )) > /tmp/free ;; "list --all") printf 'firefox 139 4900 x y disabled\n' ;; remove*) echo "$*" >> /tmp/snaps ;; esac; }
+  echo 2000 > /tmp/free; : > /tmp/snaps; refresh_snaps > /tmp/out 2>&1; check "the browser is refreshed first" test "$(head -n 1 /tmp/snaps)" = firefox; check "...a snap that is too big is not" no grep -qx gnome /tmp/snaps
+  check "...and it is named" grep -q 'room: snap(s).*gnome' /tmp/out; check "...an old version makes room" grep -q 'remove firefox --revision=4900' /tmp/snaps
   ;;
 crash)   # a mistake in one section must not stop the others
   conf ssh; useradd -m mallory

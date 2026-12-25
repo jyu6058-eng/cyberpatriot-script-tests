@@ -54,7 +54,7 @@ D
   wait
 else
 # The firewall group may change firewall rules, so it never gets the network of this computer
-printf '%s\n' "${TESTS[@]}" | xargs -P 4 -I{} sh -c 'net="--network host"; [ {} = firewall ] && net="--network none --cap-add NET_ADMIN"; [ {} = permissions ] && net="$net --cap-add SYS_ADMIN --security-opt apparmor=unconfined"; timeout 150 docker run --rm $net -v "$1:/repo:ro" -v "$2:/s.sh:ro" -e SCRIPT=/s.sh "$3" bash /repo/tests/linux/cases.sh {} > "$4/{}" 2>&1 || echo "GROUP {} FAILED" >> "$4/{}"' _ "$REPO" "$SCRIPT" "ccp-test:$V" "$OUT"
+printf '%s\n' "${TESTS[@]}" | xargs -P 4 -I{} sh -c 'net="--network host"; [ {} = firewall ] && net="--network none --cap-add NET_ADMIN"; [ {} = lockout ] && net="--network none"; [ {} = permissions ] && net="$net --cap-add SYS_ADMIN --security-opt apparmor=unconfined"; timeout 150 docker run --rm $net -v "$1:/repo:ro" -v "$2:/s.sh:ro" -e SCRIPT=/s.sh "$3" bash /repo/tests/linux/cases.sh {} > "$4/{}" 2>&1 || echo "GROUP {} FAILED" >> "$4/{}"' _ "$REPO" "$SCRIPT" "ccp-test:$V" "$OUT"
 fi
 for g in "${TESTS[@]}"; do echo "== $g"; grep -E '^(PASS|FAIL|GROUP)' "$OUT/$g"; done
 P="$(cat "$OUT"/* | grep -c '^PASS')"; F="$(cat "$OUT"/* | grep -cE '^(FAIL|GROUP)')"

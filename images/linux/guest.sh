@@ -35,5 +35,5 @@ case "$step" in
   ;;
 3)
   for i in $(seq 24); do sleep 15; [ "$(systemctl is-system-running 2>/dev/null)" != starting ] && [ "$i" -ge 16 ] && break; done
-  df -h > $O/disk.txt; report 3-restart; state 3-restart; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
+  { df -h; du -xsm /var/cache/apt /var/lib/snapd /var/lib/elasticsearch /var/log /root/cp-super /var/lib/apt /usr /boot /home; ls -la /var/cache/apt/archives | tail -15; } > $O/disk.txt 2>&1; report 3-restart; state 3-restart; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
 esac

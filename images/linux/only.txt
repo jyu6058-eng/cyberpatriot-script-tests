@@ -1,3 +1,2 @@
 # keys of the images to run, empty = all
-gemstones
-nintendo
+ubu22-arena
