@@ -7,6 +7,11 @@ permissions:
   contents: read
 jobs:
   dc:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [cause, old, fix1, fix2, fix3, foreign]
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
@@ -23,7 +28,7 @@ jobs:
           mkdir -p vm; curl -sL --retry 3 -o vm/win.iso 'https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&culture=en-us&country=US'; ls -la vm/win.iso
       - name: Install, make it a domain controller, test
         run: |
-          mkdir -p cfg/cp && cp images/dc/* cfg/ && cp a/windows-server/*.ps1 cfg/cp/
+          mkdir -p cfg/cp cfg/cp-old && cp images/dc/* cfg/ && cp a/windows-server/*.ps1 cfg/cp-old/ && cp cp-windows/windows-server/*.ps1 cfg/cp/ && echo '${{ matrix.mode }}' > cfg/mode.txt; cmp cfg/cp/Harden.ps1 cfg/cp-old/Harden.ps1 && echo 'NO DIFFERENCE between old and new'
           genisoimage -quiet -J -r -V CFG -o vm/cfg.iso cfg
           qemu-img create -q -f qcow2 vm/disk.qcow2 50G
           truncate -s 128M vm/res.img; parted -s vm/res.img mklabel msdos mkpart primary fat32 1MiB 100%
@@ -40,11 +45,11 @@ jobs:
         if: always()
         run: |
           mkdir -p res; mcopy -n -i vm/res.img@@1M '::*.txt' res/ || true; ls -la res
-          for f in gpo1 after1 gpo2 after2 gpo3; do echo "################ $f"; tr -d '\r\000' < res/$f.txt 2>/dev/null | tail -n 900; done
+          for f in result1 result2; do echo "################ $f"; tr -d '\r\000' < res/$f.txt 2>/dev/null | tail -n 900; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dc
+          name: dc-${{ matrix.mode }}
           path: |
             res
             shots

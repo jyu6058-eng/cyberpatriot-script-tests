@@ -294,6 +294,62 @@ function Backup-GpoFiles([string]$gpoDir) {
         Say "    (to undo: copy GptTmpl.inf / Registry.pol back into $gpoDir, then make any small edit to that GPO in gpmc.msc so computers apply it again)" 'DarkGray'
     }
 }
+# A domain keeps its password and lockout rules twice: in the file of the Default Domain Policy (GptTmpl.inf) and in the
+# domain object. When something changes the domain object (ms-DS-MachineAccountQuota, for example), Windows saves the
+# domain's rules back into that file. So new rules must be in both places first, or the old ones return and stay.
+$script:domPol = $null   # @{ Want; Dir; Tmpl; GptIni; DN }: set when Harden is allowed to edit the Default Domain Policy
+function Edit-DomainPolicyFile([switch]$Preview) {
+    # Writes the wanted values into GptTmpl.inf and raises the version. Returns the changes ("name old -> new").
+    $d = $script:domPol
+    $lines = New-Object System.Collections.Generic.List[string]
+    [IO.File]::ReadAllText($d.Tmpl) -split "`r?`n" | ForEach-Object { $lines.Add($_) }   # usually UTF-16 with a BOM; ReadAllText detects it
+    $changed = @()
+    foreach ($sec in $d.Want.Keys) {
+        $hdr = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -ieq "[$sec]") { $hdr = $i; break } }
+        if ($hdr -lt 0) { $lines.Add("[$sec]"); $hdr = $lines.Count - 1 }
+        $end = $lines.Count; for ($i = $hdr + 1; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim().StartsWith('[')) { $end = $i; break } }
+        foreach ($k in $d.Want[$sec].Keys) {
+            $v = $d.Want[$sec][$k]; $found = $false
+            for ($i = $hdr + 1; $i -lt $end; $i++) {
+                if ($lines[$i] -match "^\s*$k\s*=\s*(.*)$") {
+                    $found = $true
+                    if ($Matches[1].Trim() -ne "$v") { $changed += "$k $($Matches[1].Trim()) -> $v"; $lines[$i] = "$k = $v" }
+                    break
+                }
+            }
+            if (-not $found) { $lines.Insert($end, "$k = $v"); $end++; $changed += "$k (not set) -> $v" }
+        }
+    }
+    if ($changed.Count -and -not $Preview) {
+        Backup-GpoFiles $d.Dir   # GptTmpl.inf and GPT.INI; throws if a copy fails, and then nothing below is edited
+        [IO.File]::WriteAllText($d.Tmpl, ($lines -join "`r`n"), [Text.Encoding]::Unicode)
+        $ini = if (Test-Path -LiteralPath $d.GptIni) { [IO.File]::ReadAllText($d.GptIni) } else { "[General]`r`n" }
+        $fileVer = if ($ini -match '(?im)^\s*Version\s*=\s*(\d+)') { [int]$Matches[1] } else { 0 }
+        $newVer = [Math]::Max($fileVer, [int](Get-ADObject -Identity $d.DN -Properties versionNumber -ErrorAction Stop).versionNumber) + 1      # +1 = computer-side version
+        if ($ini -match '(?im)^\s*Version\s*=') { $ini = [regex]::Replace($ini, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$newVer") } else { $ini = $ini.TrimEnd() + "`r`nVersion=$newVer`r`n" }
+        [IO.File]::WriteAllText($d.GptIni, $ini, [Text.Encoding]::ASCII)
+        Set-ADObject -Identity $d.DN -Replace @{ versionNumber = $newVer } -ErrorAction Stop
+        $script:domPol.Version = "$fileVer -> $newVer"
+    }
+    $changed
+}
+function Set-DomainPolicyNow {
+    # The same rules in the domain object: they count at once, also when Group Policy cannot be applied
+    $w = $script:domPol.Want['System Access']
+    Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain -ErrorAction Stop) -ErrorAction Stop `
+        -MinPasswordLength $w.MinimumPasswordLength -PasswordHistoryCount $w.PasswordHistorySize -ComplexityEnabled ([bool]$w.PasswordComplexity) `
+        -ReversibleEncryptionEnabled ([bool]$w.ClearTextPassword) -MinPasswordAge (New-TimeSpan -Days $w.MinimumPasswordAge) -MaxPasswordAge (New-TimeSpan -Days $w.MaximumPasswordAge) `
+        -LockoutThreshold $w.LockoutBadCount -LockoutObservationWindow (New-TimeSpan -Minutes $w.ResetLockoutCount) -LockoutDuration (New-TimeSpan -Minutes $w.LockoutDuration)
+}
+function Get-DomainPolicyGaps {
+    # What is not as wanted, in the domain and in the file
+    $w = $script:domPol.Want['System Access']; $q = Get-ADDefaultDomainPasswordPolicy -ErrorAction Stop
+    $is = @{ MinimumPasswordAge = [int]$q.MinPasswordAge.TotalDays; MaximumPasswordAge = [int]$q.MaxPasswordAge.TotalDays; MinimumPasswordLength = $q.MinPasswordLength
+             PasswordComplexity = [int]$q.ComplexityEnabled; PasswordHistorySize = $q.PasswordHistoryCount; ClearTextPassword = [int]$q.ReversibleEncryptionEnabled
+             LockoutBadCount = $q.LockoutThreshold; ResetLockoutCount = [int]$q.LockoutObservationWindow.TotalMinutes; LockoutDuration = [int]$q.LockoutDuration.TotalMinutes }
+    foreach ($k in $w.Keys) { if ("$($is[$k])" -ne "$($w[$k])") { "in the domain: $k is $($is[$k]), not $($w[$k])" } }
+    foreach ($c in @(Edit-DomainPolicyFile -Preview)) { "in the Default Domain Policy: $c is missing" }
+}
 # Domain GPO objects in AD (status, links, filters, permissions): with -SkipDomainGpo only say what would change.
 function RunGpo([string]$what, [scriptblock]$action) {
     if ($SkipDomainGpo) { Say "  left alone (-SkipDomainGpo): $what" 'Yellow'; return }
@@ -462,32 +518,14 @@ if ($isDC) {
             Say "  This DC is not the PDC emulator ($($domObj.PDCEmulator)). The GPO edits below are made here and replicate from here; do not edit the same GPOs on another DC meanwhile." 'Yellow'
         }
         $gpoDN  = "CN=$ddp,CN=Policies,CN=System,$($domObj.DistinguishedName)"
-        $gpoAD  = Get-ADObject -Identity $gpoDN -Properties versionNumber -ErrorAction Stop
+        [void](Get-ADObject -Identity $gpoDN -ErrorAction Stop)
         $sysvol = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' -ErrorAction Stop).SysVol
         $gpoDir = Join-Path $sysvol "$($domObj.DNSRoot)\Policies\$ddp"
         $tmpl   = Join-Path $gpoDir 'MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf'
         $gptIni = Join-Path $gpoDir 'GPT.INI'
         if (-not (Test-Path $tmpl)) { throw "not found: $tmpl" }
-        $text  = [IO.File]::ReadAllText($tmpl)          # usually UTF-16 with a BOM; ReadAllText detects it
-        $lines = New-Object System.Collections.Generic.List[string]
-        $text -split "`r?`n" | ForEach-Object { $lines.Add($_) }
-        $changed = @()
-        foreach ($sec in $want.Keys) {
-            $hdr = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -ieq "[$sec]") { $hdr = $i; break } }
-            if ($hdr -lt 0) { $lines.Add("[$sec]"); $hdr = $lines.Count - 1 }
-            $end = $lines.Count; for ($i = $hdr + 1; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim().StartsWith('[')) { $end = $i; break } }
-            foreach ($k in $want[$sec].Keys) {
-                $v = $want[$sec][$k]; $found = $false
-                for ($i = $hdr + 1; $i -lt $end; $i++) {
-                    if ($lines[$i] -match "^\s*$k\s*=\s*(.*)$") {
-                        $found = $true
-                        if ($Matches[1].Trim() -ne "$v") { $changed += "$k $($Matches[1].Trim()) -> $v"; $lines[$i] = "$k = $v" }
-                        break
-                    }
-                }
-                if (-not $found) { $lines.Insert($end, "$k = $v"); $end++; $changed += "$k (not set) -> $v" }
-            }
-        }
+        $script:domPol = @{ Want = $want; Dir = $gpoDir; Tmpl = $tmpl; GptIni = $gptIni; DN = $gpoDN; Version = '' }
+        $changed = @(Edit-DomainPolicyFile -Preview)
         if ($changed.Count -eq 0) { Say '  Default Domain Policy already has the recommended password, lockout and Kerberos values' 'Green' }
         elseif ($SkipDomainGpo) {
             foreach ($c in $changed) { Say "  left alone (-SkipDomainGpo): Default Domain Policy $c" 'Yellow' }
@@ -496,17 +534,12 @@ if ($isDC) {
         }
         elseif ($DryRun) { foreach ($c in $changed) { Say "  would set Default Domain Policy $c" 'Yellow' }; Say "  (it would first copy this GPO's files to $backup\domain-GPOs\$ddp)" 'Yellow' }
         else {
-            Backup-GpoFiles $gpoDir   # GptTmpl.inf and GPT.INI; throws if a copy fails, and then nothing below is edited
-            [IO.File]::WriteAllText($tmpl, ($lines -join "`r`n"), [Text.Encoding]::Unicode)
-            $ini = if (Test-Path -LiteralPath $gptIni) { [IO.File]::ReadAllText($gptIni) } else { "[General]`r`n" }
-            $fileVer = if ($ini -match '(?im)^\s*Version\s*=\s*(\d+)') { [int]$Matches[1] } else { 0 }
-            $newVer = [Math]::Max($fileVer, [int]$gpoAD.versionNumber) + 1      # +1 = computer-side version
-            if ($ini -match '(?im)^\s*Version\s*=') { $ini = [regex]::Replace($ini, '(?im)^(\s*Version\s*=\s*)\d+', "`${1}$newVer") } else { $ini = $ini.TrimEnd() + "`r`nVersion=$newVer`r`n" }
-            [IO.File]::WriteAllText($gptIni, $ini, [Text.Encoding]::ASCII)
-            Set-ADObject -Identity $gpoDN -Replace @{ versionNumber = $newVer } -ErrorAction Stop
+            $changed = @(Edit-DomainPolicyFile)
             foreach ($c in $changed) { Say "  Default Domain Policy: $c" 'Green' }
-            Say "  GPO version $fileVer -> $newVer (GPT.INI and AD). gpupdate /force at the end applies it; check with: net accounts" 'Green'
+            Say "  GPO version $($script:domPol.Version) (GPT.INI and AD)" 'Green'
         }
+        if ($SkipDomainGpo -or $DryRun) { $script:domPol = $null }
+        else { Run 'the same password and lockout rules in the domain itself, so they count now (check with: net accounts)' { Set-DomainPolicyNow } }
     } catch {
         Say "  FAILED to edit the Default Domain Policy automatically: $($_.Exception.Message)" 'Red'
         Say '  Do it by hand: gpmc.msc > Default Domain Policy > Edit > Computer Configuration > Policies > Windows Settings >' 'Yellow'
@@ -1524,6 +1557,20 @@ if (-not $DryRun) {
     # Its output is hidden, so answer N if it asks "OK to log off / restart? (Y/N)" (user-side folder redirection or software
     # installation in a GPO); unanswered, that invisible question would hang the script here.
     Run 'gpupdate /force' { 'N', 'N' | gpupdate /force | Out-Null }
+    if ($isDC -and $script:domPol) {
+        # Do both places hold the new rules? A later step, or another program, can have brought the old ones back.
+        try {
+            foreach ($try in 1..4) {
+                $gaps = @(Get-DomainPolicyGaps)
+                if (-not $gaps.Count) { break }
+                if ($try -eq 4) { break }
+                foreach ($g in $gaps) { Say "  old value found $g - setting it again" 'Yellow' }
+                [void](Edit-DomainPolicyFile); Set-DomainPolicyNow; Start-Sleep -Seconds 10
+            }
+            if ($gaps.Count) { foreach ($g in $gaps) { Say "  WARNING, still wrong $g" 'Red' }; Say '  Set it by hand: gpmc.msc > Default Domain Policy > Edit > Computer Configuration > Policies > Windows Settings > Security Settings > Account Policies' 'Yellow' }
+            else { Say '  checked: the domain and the Default Domain Policy both hold the new password and lockout rules' 'Green' }
+        } catch { Say "  FAILED to check the domain's password rules: $($_.Exception.Message). Look at: net accounts" 'Red' }
+    }
     if ($isDC) {
         # Check the domain password policy really took effect. If not, say why (gpresult lists filtered-out GPOs with the reason).
         secedit /export /cfg "$backup\secpol-after.inf" /areas SECURITYPOLICY /quiet | Out-Null
