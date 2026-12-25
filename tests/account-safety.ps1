@@ -13,7 +13,7 @@ function Throws([scriptblock]$action) {
 }
 $include = @{
     'Harden' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse','Get-SignInState','Protect-SignIns','Restart-PasswordAge','Set-NeverExpires','Clear-NeverExpires','Restore-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
-    'Users' = 'Read-AccountList','Get-KeepReason','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Show-Caution','Get-Label','Ask',
+    'Users' = 'Read-AccountList','Get-KeepReason','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Show-Caution','Show-ResetCaution','Get-Label','Ask',
               'Confirm-RecoveryAcl','Write-RecoveryRecord','Invoke-PasswordChange','Set-NewPassword','Test-InUsers','Ensure-UsersMembership','Try-Change',
               'Invoke-LocalReview','Invoke-DomainReview'
 }
@@ -75,9 +75,9 @@ $tasks=@((Task $job.SID.Value),(Task 'LAB\old' 1),(Task '.\off' 'InteractiveOrPa
     (Task 'FOREST\other'),(Task 'foreign@corp.invalid'),(Task 'S-1-5-21-9-9-9-704'),(Task 'other' 'S4U'))
 $fakeXml="<configuration><location path='Example'><identity`n userName='LAB\web' password='synthetic-marker' /><other userName='CORP\other'/></location></configuration>"
 $usedAccounts = Get-AccountUse $accounts $false 'LAB' $meSid
-$uncertain=@{}
+$uncertain=@{}; $defaultSignIn='is the default sign-in account'
 Check ((Get-AppUse job) -match 'scheduled task nightly' -and (Get-AppUse old) -and (Get-AppUse off)) 'task SID, qualified name, numeric and interactive password logons'
-Check ((Get-AppUse web) -match 'web site Example' -and (Get-AppUse svc) -match 'service export' -and (Get-AppUse auto)) 'multiline IIS XML, service and qualified default user'
+Check ((Get-AppUse web) -match 'web site Example' -and (Get-AppUse svc) -match 'service export' -and $usedAccounts.auto) 'multiline IIS XML, service and qualified default user'
 Check ((Get-AppUse operator) -and (Get-AppUse Magistrate) -and -not (Get-AppUse other) -and -not (Get-AppUse foreign)) 'operator by SID, reserved name, no foreign short-name or S4U collision'
 $services=@(@{Name='export';StartName='CORP\svc'})
 $tasks=@((Task 'job' 6),(Task 'CORP\old'),(Task 'corp.invalid\off'),(Task 'LAB\foreign'),(Task 'web.alias@partner.invalid'))
@@ -126,11 +126,13 @@ function Set-LocalUser($SID,$PasswordNeverExpires,$UserMayChangePassword) {
     Expire $a
 }
 # What Windows does with the age limit once the policy is on
-function Expire($a) { $a.PasswordExpired=[int]($policyOn -and $a.UserFlags -eq 0 -and $a.PasswordLastSet.AddDays($maxAge) -le (Get-Date)) }
+function Expire($a) { $a.PasswordExpired=[int]($a.UserFlags -eq 0 -and -not $a.PasswordLastSet -or $policyOn -and $a.UserFlags -eq 0 -and $a.PasswordLastSet.AddDays($maxAge) -le (Get-Date)) }
 function net {
     $a=Get-LocalUser -Name $args[1]
     $script:LASTEXITCODE=0
-    if ($args[2] -like '/logonpasswordchg*') { $events.Add("restart $($a.Name)"); if (-not $noRestart) { $a.PasswordLastSet=Get-Date; Expire $a }; return }
+    # like Windows: only taking back "must change" sets the date, an expiry by age stays
+    if ($args[2] -eq '/logonpasswordchg:yes') { $events.Add("restart $($a.Name) $($a.UserFlags)"); if (-not $noRestart) { $a.PasswordLastSet=$null }; Expire $a; return }
+    if ($args[2] -eq '/logonpasswordchg:no') { if (-not $a.PasswordLastSet) { $a.PasswordLastSet=Get-Date }; Expire $a; return }
     $events.Add("required $($a.Name)")
     $a.PasswordRequired=$true
 }
@@ -160,14 +162,14 @@ Check ($events.IndexOf('required other') -ge 0 -and $events.IndexOf('required ot
     $harden -match '(?s)Protect-SignIns \$accounts\s+Set-OrdinaryUserFlags \$accounts.*?secedit /configure /db \$dbPath.*?gpupdate /force.*?Repair-AfterPolicy\s+Restore-SignIns \$watch') 'flags and protection come before the policy, the clean-up after the last refresh'
 Check ($harden -notmatch '\bthrow ''(Guest|Required account|Cannot (safely|verify))') 'no account state stops Harden halfway'
 Restore-SignIns $watch
-Check (-not (@($job,$web,$svc,$auto) | Where-Object { $_.PasswordExpired -or $_.UserFlags -or $_.PasswordLastSet -lt (Get-Date).AddDays(-1) })) 'afterwards needed accounts can sign in and "never expires" is off, also for the default sign-in account'
+Check (-not (@($job,$web,$svc,$auto) | Where-Object { $_.PasswordExpired -or $_.UserFlags -or $_.PasswordLastSet -lt (Get-Date).AddDays(-1) }) -and -not ($events -match '^restart .* 0$')) 'afterwards needed accounts can sign in and "never expires" is off, also for the default sign-in account'
 Check ($old.PasswordExpired -eq 1 -and -not $off.Enabled -and -not ($events -match ' (old|off|Magistrate)\b')) 'expired, disabled and reserved accounts are not touched'
 $events.Clear()
 $watch=Protect-SignIns $accounts; Set-OrdinaryUserFlags $accounts; Restore-SignIns $watch
 Check (-not ($events -match 'restart|flag (job|web|svc|auto)')) 'a second run has nothing left to do for needed accounts'
 $web.PasswordLastSet=(Get-Date).AddDays(-90); $noRestart=$true; $log.Clear()
 $watch=Protect-SignIns $accounts; Restore-SignIns $watch
-Check ($web.UserFlags -and -not $web.PasswordExpired -and ($log -match 'FAILED: web')) 'when the days cannot start again the account keeps "never expires" and it is reported'
+Check ($web.UserFlags -and -not $web.PasswordExpired -and ($log -match '\[!\] web .*By hand') -and -not ($log -match 'FAILED')) 'when the days cannot start again the account keeps "never expires" and it is a point to check by hand'
 $noRestart=$false; $web.UserFlags=0; $SkipUserFlags=$true; $auto.UserFlags=65536; $policyOn=$false; $web.PasswordExpired=0; $events.Clear()
 $watch=Protect-SignIns $accounts; Set-OrdinaryUserFlags $accounts; Apply-Policy; Restore-SignIns $watch
 Check (-not $web.PasswordExpired -and -not $web.UserFlags -and $auto.UserFlags -and -not ($events -match 'required')) '-SkipUserFlags still saves a needed account, and leaves its own flags as they were'
@@ -188,7 +190,7 @@ Check ($log -match '\[!\] The Guest account' -and -not $watch.ContainsKey('visit
     }
     $svc.PasswordLastSet=(Get-Date).AddDays(-90); $svc.PasswordExpired=0; $svc.UserFlags=65536; $script:policyOn=$true
     $watch=Protect-SignIns $accounts
-    Clear-NeverExpires $svc
+    Clear-NeverExpires $svc 'svc'
     Check (-not $svc.UserFlags -and -not $svc.PasswordExpired) 'domain: a needed account loses "never expires" without expiring'
     $svc.PasswordLastSet=(Get-Date).AddDays(-90); $svc.PasswordExpired=1
     Restore-SignIns $watch
@@ -335,7 +337,12 @@ Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|jsmith|mr.stev
     foreach ($isDC in $true,$false) {
         $events.Clear()
         if ($isDC) { Invoke-DomainReview *> $null } else { Invoke-LocalReview *> $null }
-        Check ((($events -match '^reset ') -join ',') -eq 'reset member01') "bulk reset protects dependencies, operator, reserved and ambiguous accounts (domain $isDC)"
+        $usedAccounts.member01=$defaultSignIn; $events.Clear()
+        $out=Said { if ($isDC) { Invoke-DomainReview } else { Invoke-LocalReview } }
+        Check (($events -contains 'reset member01') -and ($out -match 'Careful: member01 is the default sign-in account. With')) "the default sign-in account gets a new password, with a warning (domain $isDC)"
+        $usedAccounts.Remove('member01')
+        $events=[Collections.Generic.List[string]]@($events | Where-Object { $_ -like 'reset *' })
+        Check (($events -join ',') -eq 'reset member01') "bulk reset protects dependencies, operator, reserved and ambiguous accounts (domain $isDC)"
     }
 }
 $isDC=$false

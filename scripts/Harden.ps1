@@ -351,11 +351,17 @@ function Protect-SignIns($Accounts) {
     return $watch
 }
 
+# Windows does not take back an expiry by age: "no" alone does nothing. It has to be
+# "must change" for a moment, and taking that back sets the date to today. Call this
+# only while "never expires" is on, so the account can sign in all the time.
 function Restart-PasswordAge($Account) {
     if ($isDC) {
         Set-ADUser -Identity $Account.SID.Value -Replace @{ pwdLastSet = 0 } -ErrorAction Stop
         Set-ADUser -Identity $Account.SID.Value -Replace @{ pwdLastSet = -1 } -ErrorAction Stop
-    } else { net user "$($Account.Name)" /logonpasswordchg:no 2>&1 | Out-Null }
+        return
+    }
+    net user "$($Account.Name)" /logonpasswordchg:yes | Out-Null
+    foreach ($try in 1..2) { net user "$($Account.Name)" /logonpasswordchg:no | Out-Null; if ($LASTEXITCODE -eq 0) { break } }
 }
 
 function Set-NeverExpires($Account, [bool]$Value) {
@@ -363,21 +369,27 @@ function Set-NeverExpires($Account, [bool]$Value) {
     else { Set-LocalUser -SID $Account.SID -PasswordNeverExpires $Value -ErrorAction Stop }
 }
 
-# The password may expire again, but not today. If that does not work, "never
-# expires" comes back: a flag that is off costs less than a dead web site.
-function Clear-NeverExpires($Account) {
+# The password may expire again, but not today. If Windows does not do that, "never
+# expires" stays on: a flag that is on costs less than a dead web site.
+function Clear-NeverExpires($Account, [string]$Text) {
     $ErrorActionPreference = 'Stop'
     try {
-        Set-NeverExpires $Account $false
-        if ((Get-SignInState $Account) -ne 'active') {
-            Restart-PasswordAge $Account
-            if ((Get-SignInState $Account) -ne 'active') { throw 'its days did not start again' }
+        try {
+            Set-NeverExpires $Account $false
+            if ((Get-SignInState $Account) -ne 'active') {
+                Set-NeverExpires $Account $true
+                Restart-PasswordAge $Account
+                Set-NeverExpires $Account $false
+                if ((Get-SignInState $Account) -ne 'active') { throw 'Windows did not start its password days again' }
+            }
+            Say "  ${Text}: the password can expire again, but not now, so it can still sign in" 'Green'
+        } catch {
+            $reason = $_.Exception.Message
+            Set-NeverExpires $Account $true
+            if ((Get-SignInState $Account) -notin 'active','exempt') { throw "$reason, and it cannot sign in now" }
+            Say "  [!] ${Text}: it can still sign in, but 'password never expires' is on now ($reason). By hand: give it a new password, also where it is saved, and turn that off." 'Yellow'
         }
-    } catch {
-        $reason = $_.Exception.Message
-        Set-NeverExpires $Account $true
-        throw "$reason. It has 'password never expires' now. Change the password, also where it is saved, and then turn that off"
-    }
+    } catch { Say "  FAILED: ${Text}: $($_.Exception.Message). Give it a new password, also where it is saved." 'Red' }
 }
 
 function Restore-SignIns($Watch) {
@@ -387,9 +399,8 @@ function Restore-SignIns($Watch) {
         try { $state = Get-SignInState $w.Account } catch { $state = 'unknown' }
         if ($state -eq 'active') { continue }
         if ($state -eq 'exempt' -and $w.WasExempt -and ($SkipUserFlags -or $w.Account.SID.Value -match '-500$')) { continue }
-        if ($state -in 'expired','exempt','at risk') {
-            Run "$name ($($usedAccounts[$name])): the password can expire again, but not now, so it can still sign in" { Clear-NeverExpires $w.Account }
-        } else { Say "  FAILED: $name ($($usedAccounts[$name])) is $state now. Check that it can still sign in." 'Red' }
+        if ($state -in 'expired','exempt','at risk') { Clear-NeverExpires $w.Account "$name ($($usedAccounts[$name]))" }
+        else { Say "  FAILED: $name ($($usedAccounts[$name])) is $state now. Check that it can still sign in." 'Red' }
     }
 }
 
@@ -915,7 +926,10 @@ if (-not $isDC) {
             if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
             if (-not $u.PasswordNeverExpires) { continue }
             if ($u.ServicePrincipalName) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
-            elseif ($watch.ContainsKey($u.SamAccountName)) { Run "AD $($u.SamAccountName) ($($usedAccounts[$u.SamAccountName])): password expires, but not today" { Clear-NeverExpires $u } }
+            elseif ($watch.ContainsKey($u.SamAccountName)) {
+                $t = "AD $($u.SamAccountName) ($($usedAccounts[$u.SamAccountName]))"
+                if ($DryRun) { Say "  would ${t}: password expires, but not today" 'Yellow' } else { Clear-NeverExpires $u $t }
+            }
             else { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
         }
     }

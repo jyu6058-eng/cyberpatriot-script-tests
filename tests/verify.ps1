@@ -156,6 +156,8 @@ if (Planted 'site-old-password') {
     $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
     Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
     Rec 'Harden.ps1' 'Reports keeping the old password usable' (Has (Read-Report out\harden-1.txt) 'webuser .*the web site CI OldPw|webuser already has no password expiry')
+    $w = U 'webuser'
+    Rec 'Harden.ps1' 'Its password days started again, and "never expires" is off' ($w.PasswordExpires -and $w.PasswordLastSet -gt (Get-Date).AddDays(-2)) "last set $($w.PasswordLastSet), expires $($w.PasswordExpires)"
     Rec 'Users.ps1' 'Account a web site uses is not offered for deletion' ((Has (Read-Report out\users-apply.txt) '\[\?\] webuser signs in for the web site CI OldPw') -and [bool](U 'webuser'))
 }
 if (Planted 'old-password-user') {

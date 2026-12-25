@@ -307,17 +307,24 @@ function Get-UncertainNames($Accounts) {
     return $guard
 }
 
+$defaultSignIn = 'is the default sign-in account'
 # '' or the reason why an account is not deleted and gets no new password here
 function Get-AppUse([string]$acct) {
-    if ($usedAccounts.ContainsKey($acct)) { return $usedAccounts[$acct] }
+    # Being the default sign-in is a person's account, or the last one that signed in: no reason to keep it as it is.
+    if ($usedAccounts.ContainsKey($acct) -and $usedAccounts[$acct] -ne $defaultSignIn) { return $usedAccounts[$acct] }
     if (Test-ReservedAccount $acct) { return 'is reserved' }
     if ($uncertain.ContainsKey($acct)) { return $uncertain[$acct] }
     return ''
 }
 # The other changes can be put back, so they are offered. This says first what they can break.
 function Show-Caution([string]$acct) {
-    $use = Get-AppUse $acct
+    $use = if ($usedAccounts.ContainsKey($acct)) { $usedAccounts[$acct] } else { Get-AppUse $acct }
     if ($use) { Write-Host "    Careful: $acct $use. Check that before you answer." -ForegroundColor Yellow }
+}
+function Show-ResetCaution {
+    foreach ($n in $authorized) {
+        if ($n -ne $me -and $usedAccounts[$n] -eq $defaultSignIn) { Write-Host "    Careful: $n $defaultSignIn. With a new password an automatic sign-in stops (Harden.ps1 turns that off anyway). $n then needs the new password from the recovery file." -ForegroundColor Yellow }
+    }
 }
 function Get-Label($u) { return "(enabled: $($u.Enabled))$(if ($u.Description) { "  description: $($u.Description)" })" }
 
@@ -553,6 +560,7 @@ function Invoke-LocalReview {
             $use = Get-AppUse $u.Name
             if ($use) { Write-Host "[?] $($u.Name) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
             Write-Host "[!] $($u.Name)  $(Get-Label $u)" -ForegroundColor Red
+            if (-not $keepReason) { Show-Caution $u.Name }
             if (-not $keepReason -and (Ask "    Delete local user '$($u.Name)'$($unknownUse)?")) { if (Try-Change { Remove-LocalUser -SID $u.SID -ErrorAction Stop } 'deleted') { [void]$deleted.Add($u.SID.Value) } }
         }
     }
@@ -651,6 +659,7 @@ function Invoke-LocalReview {
 
     if ($ResetPasswords) {
         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
+        Show-ResetCaution
         if (Ask "Give every authorized user except '$me' who is eligible a new protected random password$($unknownUse)?") {
             foreach ($u in (Get-LocalUser -ErrorAction Stop)) {
                 $n = $u.Name
@@ -675,6 +684,7 @@ function Invoke-DomainReview {
             $use = Get-AppUse $u.SamAccountName
             if ($use) { Write-Host "[?] $($u.SamAccountName) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
             Write-Host "[!] $($u.SamAccountName)  $(Get-Label $u)" -ForegroundColor Red
+            if (-not $keepReason) { Show-Caution $u.SamAccountName }
             if (-not $keepReason -and (Ask "    Delete AD user '$($u.SamAccountName)'$($unknownUse)?")) { if (Try-Change { Remove-ADUser -Identity $u -Confirm:$false -ErrorAction Stop } 'deleted') { [void]$deleted.Add($u.SID.Value) } }
         }
     }
@@ -733,6 +743,7 @@ function Invoke-DomainReview {
 
     if ($ResetPasswords) {
         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
+        Show-ResetCaution
         if (Ask "Give every authorized AD user except '$me' who is eligible a new protected random password$($unknownUse)?") {
             foreach ($u in $adUsers) {
                 $n = $u.SamAccountName
