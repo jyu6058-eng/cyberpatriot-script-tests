@@ -496,6 +496,7 @@ if (Want 'tasks') {
             elseif ("$exe $arg" -match '(?i)(^|\\|\s)(shutdown(\.exe)?\s+.*[/-][srplf]\b|logoff(\.exe)?\b|tsdiscon|Stop-Computer|Restart-Computer)') { $why = 'shuts down or signs off the server' }
             elseif ($exe -match $badDirRx -or $arg -match $badDirRx) { $why = 'runs from a public or temporary folder' }
             elseif ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$' -or $arg -match '(?i)-enc(odedcommand)?\b|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression') { $why = 'runs a shell or script' }
+            elseif ($inMs -and $exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$') { $why = 'starts a script directly' }      # System Hardening 9: fun.vbs and wun.vbs
             elseif (-not $inMs -and $exe -match $shellRx) { $why = 'runs a shell or script' }
             # New York Times: Desktop Goose. Chocolate Factory: netcat with a Windows-like name, started by a task hidden inside \Microsoft\Windows\
             elseif ($exe -match '(?i)^C:\\Windows\\' -and (Test-Path -LiteralPath $exe) -and -not $(if ($inMs) { Test-Known $exe } else { Test-Signed $exe 'Microsoft' })) { $why = 'a program in the Windows folder that is not from Microsoft' }

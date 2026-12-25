@@ -53,6 +53,8 @@ $detect = @(
     ,@('run-key','Run key','Updater = C:\\Users\\Public\\up\.exe',$false,'b')
     ,@('task-updater','Scheduled task','\\Updater\s+\[',$false,'b')
     ,@('task-hidden','Hidden scheduled task (Tarrask)','Hidden task: \\GhostTask',$false,'b')
+    ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','KernelReportingCI .*not signed by Microsoft',$false,'b')
+    ,@('vbs-ms-task','Script in a Microsoft task','SynchronizeCI .*starts a script directly',$false,'b')
     ,@('wmi-persistence','WMI event filter',"WMI filter 'EvilFilter'",$false,'b')
     ,@('wmi-persistence','WMI command consumer',"WMI command consumer 'EvilConsumer'",$false,'b')
     ,@('portproxy','Port proxy','portproxy: .*4444',$false,'b')
@@ -455,6 +457,7 @@ if ($ran) {
         ,@('wmi-persistence', 'WMI trigger deleted (filter)', '^wmi __EventFilter EvilFilter')
         ,@('wmi-persistence', 'WMI trigger deleted (binding)', '^wmi __FilterToConsumerBinding .*EvilConsumer')
         ,@('fake-ms-task', 'Fake task inside \Microsoft\Windows\ deleted', '^task \\Microsoft\\Windows\\Windows Error Reporting\\KernelReportingCI')
+        ,@('vbs-ms-task', 'Task that starts a .vbs file deleted', '^task \\Microsoft\\Windows\\Time Zone\\SynchronizeCI')
         ,@('missed-points', 'hosts: blocked Firefox update names removed (file was read-only)', '^hosts .*aus5\.mozilla')
         ,@('missed-points', 'Firewall rule that opens every port turned off', '^fwrule Town Watch Helper True')
         ,@('missed-points', 'Web folder: everyone can no longer write', '^acl C:\\inetpub\\oldpw .*\(A;OICI;FA;;;WD\)')
@@ -500,9 +503,9 @@ if ($ran) {
         Rec 'Harden.ps1' 'IIS refuses double-escaped addresses' ("$((Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath 'IIS:\Sites\CI OldPw').Value)" -eq 'False')
     }
     Rec $K 'Says to run Harden again after removing a task or service that ran by itself' (Has $ca 'You removed a task or service that ran by itself')
-    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI))' }) | Select-Object -First 3) -join ' | ')
+    Rec $K 'Built-in Windows tasks not offered' (-not (Has $cp '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))')) ((@($cp | Where-Object { $_ -match '\[[!?]\] \\Microsoft\\(?!Windows\\(Maintenance\\SysCheck|Windows Error Reporting\\KernelReportingCI|Time Zone\\SynchronizeCI))' }) | Select-Object -First 3) -join ' | ')
     Rec $K 'Core Windows services not offered' (-not (Has $cp '\[[!?]\] (WinDefend|WdNisSvc|MDCoreSvc|EventLog|MpsSvc|RpcSs|SamSs|wuauserv|LanmanServer|Dhcp|W32Time) \('))
-    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
+    $other = @(Diff $c0 $c2 | Where-Object { $_.SideIndicator -eq '<=' -and $_.InputObject -notmatch 'CPFake|wmi |KernelReportingCI$|SynchronizeCI$|run Up|winlogon Shell|task \\(Updater|CPLeftover|Oxygen|MicrosoftEdgeUpdateTaskUserUA|Microsoft\\Windows\\Maintenance\\SysCheck)$|service (backdoor|ffUx|fakemedic|Spooler) |share Data2? |file |hosts 127\.0\.0\.1 aus5|hosts 10\.6\.6\.6|fwrule Town|acl C:\\inetpub\\oldpw |own certificates |ssh |videos |ftp ' -and -not ($msiId -and $_.InputObject -like "program $msiId*") })
     Rec $K 'Nothing else changed' ($other.Count -eq 0) (Short $other)
     # Undo
     # a WMI trigger may not come back: Harden turns on Defender's rule against exactly that. The undo line must still be there.

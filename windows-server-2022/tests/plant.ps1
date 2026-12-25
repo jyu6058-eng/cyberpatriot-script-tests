@@ -168,6 +168,11 @@ Plant 'fake-ms-task' {
     $s = New-ScheduledTaskSettingsSet -Hidden; $a = New-ScheduledTaskAction -Execute "$sys32\SystemPropertiesCI.exe" -Argument '/c exit'
     Register-ScheduledTask -TaskName KernelReportingCI -TaskPath '\Microsoft\Windows\Windows Error Reporting\' -Action $a -Settings $s -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -User SYSTEM | Out-Null
 }
+# System Hardening 9: a hidden task between Windows' own that starts a .vbs file, without wscript in front
+Plant 'vbs-ms-task' {
+    New-Item -ItemType Directory -Force C:\Windows\schemas\cpci | Out-Null; Set-Content C:\Windows\schemas\cpci\wun.vbs 'WScript.Quit'
+    Register-ScheduledTask -TaskName SynchronizeCI -TaskPath '\Microsoft\Windows\Time Zone\' -Action (New-ScheduledTaskAction -Execute 'C:\Windows\schemas\cpci\wun.vbs') -Settings (New-ScheduledTaskSettingsSet -Hidden) -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -User SYSTEM | Out-Null
+}
 Plant 'wmi-persistence' {
     $f = Set-WmiInstance -Namespace root\subscription -Class __EventFilter -Arguments @{ Name = 'EvilFilter'; EventNamespace = 'root\cimv2'; QueryLanguage = 'WQL'; Query = "SELECT * FROM __InstanceModificationEvent WITHIN 600 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'" }
     $c = Set-WmiInstance -Namespace root\subscription -Class CommandLineEventConsumer -Arguments @{ Name = 'EvilConsumer'; CommandLineTemplate = 'cmd.exe /c echo wmi > C:\Windows\Temp\wmi.txt' }

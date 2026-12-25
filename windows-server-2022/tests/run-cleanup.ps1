@@ -51,7 +51,7 @@ function global:Read-Host {
         if (-not $global:CiTried) { $global:CiTried = $true; $a = '999,x' }   # nonsense must be refused and asked again
         else {
             # $items is Pick's own list (PowerShell looks variables up through the callers)
-            $mine = 'EvilConsumer|KernelReportingCI|SystemPropertiesCI|aus5\.mozilla|Town Watch Helper|inetpub\\oldpw: |Default Web Site: no HTTPS|PermitRootLogin|svc-mgmt@salem|Public\\Documents\\WindowsPowerShell|CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
+            $mine = 'EvilConsumer|KernelReportingCI|SystemPropertiesCI|SynchronizeCI|cpci|aus5\.mozilla|Town Watch Helper|inetpub\\oldpw: |Default Web Site: no HTTPS|PermitRootLogin|svc-mgmt@salem|Public\\Documents\\WindowsPowerShell|CP Fake uTorrent|CP Fake CCleaner|CPLeftover|cpsvc\\run\.bat|rvlkl|john-1\.9|CP Fake Quiet Game|\\nc\.exe|song\.mp3|\\Public\\Videos\\|passwords\.txt|ntds\.dit|AnyDesk\.exe|phpinfo\.php|shell\.aspx|\bUpdater\b|Up\*date|Winlogon Shell|update\.bat|SysCheck|Oxygen|MicrosoftEdgeUpdateTaskUserUA|^(backdoor|ffUx|fakemedic|Spooler) |^Data ->|^Data2: |CI FTP'
             $pick = @()
             for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Text -match $mine -or ($global:CiMsi -and $items[$i].Text.StartsWith("$($global:CiMsi) "))) { $pick += ($i + 1) } }
             $a = $pick -join ','

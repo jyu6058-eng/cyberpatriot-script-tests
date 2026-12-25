@@ -1,4 +1,12 @@
 [
+  { "file": "Forensics Question 1.txt", "answers": [
+    ["<Type Answer Here>", "Silver", "Silver", "Dusty", "fd:f4:21:dc:5e:af:57:15:28:85:3c:88:43:6c:21:c4:dc:a6:44:1b:b2:0e:e4:20:32:6c:15:20:ea:ee:35:70"],
+    ["<Type Answer Here>", "Silver", "Silver", "Dusty", "FD:F4:21:DC:5E:AF:57:15:28:85:3C:88:43:6C:21:C4:DC:A6:44:1B:B2:0E:E4:20:32:6C:15:20:EA:EE:35:70"],
+    ["<Type Answer Here>", "Silver", "Silver", "Dusty", "fdf421dc5eaf571528853c88436c21c4dca6441bb20ee420326c1520eaee3570"]
+  ] },
+  { "file": "Forensics Question 2.txt", "answers": [
+    ["<Type Answer Here>", "Silver", "Silver", "Dusty", "C:\\Windows\\PrintDialog\\Assets\\printtracker.ps1", "192.168.13.37"]
+  ] },
   { "file": "Forensics Question 3.txt", "answers": [
     ["<Type Answer Here>", "Silver", "Silver", "Dusty", "Strawberry Flavoured Chocolate Coated Fudge"],
     ["<Type Answer Here>", "Silver", "Silver", "Dusty", "Strawberry Flavored Chocolate Coated Fudge"],

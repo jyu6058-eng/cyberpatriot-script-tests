@@ -1262,8 +1262,8 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })
     elseif ($acts -match '(?i)\.(bat|cmd|ps1|vbs|vbe|js|hta)(["\s]|$)' -and $acts -notmatch '(?i)[A-Z]:\\Program Files') { Flag "$line   (runs a script outside Program Files: read that script. Town of Salem had one that ran every 10 minutes)" }
     else { Check $line }
 }
-Info 'Tasks inside \Microsoft\ that run a shell or script (Microsoft''s own tasks almost never do - malware hides here):'
-$msFound = $false
+Info 'Tasks inside \Microsoft\ that run a shell, a script or a program from somebody else (Microsoft''s own tasks almost never do - malware hides here):'
+$msFound = $false; $msSigned = @{}
 foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
     foreach ($a in @($t.Actions | Where-Object { $_.Execute })) {
         $exe = [Environment]::ExpandEnvironmentVariables($a.Execute).Trim('"')
@@ -1273,6 +1273,11 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
         if ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil)(\.exe)?$' -or $exe -match $coreRx -or
             $a.Arguments -match '(?i)\.ps1\b|-enc(odedcommand)?\b|\s-e\s|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression|invoke-webrequest') {
             Flag ("{0}{1}  [{2}]  -> {3} {4}" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
+        } elseif ($exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$') {
+            Flag ("{0}{1}  [{2}]  -> {3} {4}   (starts a script directly: read that script. System Hardening 9 had two)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
+        } elseif ($exe -match '^[A-Za-z]:\\' -and $exe -notmatch '(?i)\\Windows Defender\\' -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            if (-not $msSigned.ContainsKey($exe)) { $s = Get-AuthenticodeSignature -LiteralPath $exe; $msSigned[$exe] = ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft') }
+            if (-not $msSigned[$exe]) { Flag ("{0}{1}  [{2}]  -> {3} {4}   (this program is not signed by Microsoft. Chocolate Factory hid netcat this way)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true }
         }
     }
 }

@@ -1,6 +1,6 @@
 # The Chocolate Factory: the decisions only a person can make, from the image's README and from looking around.
 # The practice-image test runs this after the forensics answers, Harden, Cleanup, Harden and Users. Spoilers: this is the answer key.
-# "info:" lines are only for reading. FileZilla Server's settings were not in the collected evidence, so those steps test themselves and undo a bad change.
+# "info:" lines are only for reading. The FileZilla Server steps test themselves and undo a bad change.
 function Do-It([string]$what, [scriptblock]$how) { try { & $how; Write-Host "done: $what" } catch { Write-Host "FAILED: $what - $($_.Exception.Message)" } }
 function Info([string]$t) { Write-Host "info: $t" }
 $mainUser = 'charliebucket'
@@ -42,41 +42,18 @@ function Get-FtpTls {        # an encrypted connection, as FileZilla client make
     return @{ Raw = $raw; Anonymous = $anon }
 }
 function Get-Fingerprint([byte[]]$raw) { $h = [Security.Cryptography.SHA256]::Create().ComputeHash($raw); return (($h | ForEach-Object { $_.ToString('x2') }) -join ':') }
-# Fills the real ANSWER: lines (below the ===== line) when they are still empty; the examples above it stay as they are
-function Set-Answers([string]$file, [string[]]$answers) {
-    $path = Join-Path $desk $file; $t = [IO.File]::ReadAllText($path); $at = $t.LastIndexOf('=====')
-    if ($at -lt 0) { throw 'no ===== line in the question' }
-    $script:n = 0
-    $tail = [regex]::Replace($t.Substring($at), '(?m)^([ \t]*ANSWER:)([^\r\n]*)', { param($m) $a = if ($script:n -lt $answers.Count) { $answers[$script:n] } else { '' }; $script:n++; $was = $m.Groups[2].Value.Trim(); if (-not $a -or ($was -and $was -ne '<Type Answer Here>')) { $m.Value } else { "$($m.Groups[1].Value) $a" } })
-    if ($script:n -lt $answers.Count) { throw "only $($script:n) ANSWER: line(s) in the question" }
-    [IO.File]::WriteAllText($path, $t.Substring(0, $at) + $tail)
-    foreach ($a in $answers) { if (-not [IO.File]::ReadAllText($path).Contains("ANSWER: $a")) { throw "the file already holds another answer than '$a'" } }
-}
 
-# ------------------------------------------------------------------ forensics questions 1 and 2 (3 is in forensics.json)
+# ------------------------------------------------------------------ forensics questions (the answers are in forensics.json, entered before anything is changed)
 # 1: by hand: Administer FileZilla Server > Server > Configure > Protocols settings > FTP and FTP over TLS > Connection security: "Fingerprint (SHA-256)".
 #    Or: openssl s_client -connect localhost:21 -starttls ftp | openssl x509 -noout -fingerprint -sha256
-$script:raw = $null
-Do-It 'forensics question 1: SHA-256 fingerprint of the FTP certificate' {
-    $r = Get-FtpTls; $script:raw = $r.Raw; $fp = Get-Fingerprint $r.Raw
-    Info "FTP certificate SHA-256 $fp   anonymous sign-in: $($r.Anonymous)"
-    Set-Answers 'Forensics Question 1.txt' @($fp)
-}
-# 2: by hand: Autoruns > WMI, or  Get-WmiObject -Namespace root\subscription CommandLineEventConsumer  shows the path; open the script in Notepad for the address
+# 2: by hand: Autoruns > WMI, or  Get-WmiObject -Namespace root\subscription CommandLineEventConsumer  shows the path. The script is one line of Base64
+#    (UTF-16 text): decode it, do not run it. It downloads the password collector LaZagne and sends what it finds to ('192'+'.168'+'.13.'+'3'+'7'), port 8888.
+# 3: Python, see the answer key: the same RSA message sent to three people with e = 3.
 $spy = 'C:\Windows\PrintDialog\Assets\printtracker.ps1'
-$script:spyRead = $false
-Do-It 'forensics question 2: the script that steals passwords and its address' {
-    if (-not (Test-Path -LiteralPath $spy)) { throw "$spy does not exist" }
-    $txt = [IO.File]::ReadAllText($spy); $all = $txt
-    foreach ($m in [regex]::Matches($txt, '[A-Za-z0-9+/]{16,}={0,2}')) { try { $by = [Convert]::FromBase64String($m.Value); $all += "`n" + [Text.Encoding]::UTF8.GetString($by) + "`n" + [Text.Encoding]::Unicode.GetString($by) } catch { } }
-    $ips = @([regex]::Matches($all, '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])') | ForEach-Object { $_.Value } | Where-Object { $_ -notin '0.0.0.0', '127.0.0.1', '255.255.255.255' } | Select-Object -Unique)
-    if ($ips.Count -ne 1) { foreach ($l in @($txt -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 60)) { Info "printtracker.ps1: $l" }; throw "$($ips.Count) addresses in the script ($($ips -join ', ')): read the lines above" }
-    Info "printtracker.ps1 sends to $($ips[0])"
-    foreach ($l in @($txt -split "`r?`n" | Where-Object { $_ -match '(?i)[A-Z]:\\|\$env:|Out-File|Set-Content|Add-Content|reg(\.exe)? ' } | Select-Object -First 15)) { Info "printtracker.ps1 also uses: $($l.Trim())" }
-    Set-Answers 'Forensics Question 2.txt' @($spy, $ips[0]); $script:spyRead = $true
-}
+$script:raw = $null
+Do-It 'read the certificate of the FTP server' { $r = Get-FtpTls; $script:raw = $r.Raw; Info "FTP certificate SHA-256 $(Get-Fingerprint $r.Raw)   anonymous sign-in: $($r.Anonymous)" }
 
-# ------------------------------------------------------------------ backdoors that Cleanup does not list
+# ------------------------------------------------------------------ backdoors (Cleanup offers both too; these steps only make sure)
 # A WMI subscription starts printtracker.ps1 between 200 and 320 seconds after every start. By hand: Autoruns > WMI tab > delete "Scriptrunner"
 Do-It 'removed the WMI subscription SysStart / Scriptrunner' {
     $ns = 'root\subscription'
@@ -87,7 +64,6 @@ Do-It 'removed the WMI subscription SysStart / Scriptrunner' {
 }
 Do-It "deleted $spy" {
     if (Test-Path -LiteralPath $spy) {
-        if (-not $script:spyRead) { foreach ($l in @(Get-Content -LiteralPath $spy | Where-Object { $_.Trim() } | Select-Object -First 80)) { Info "deleted script: $l" } }   # the question is still open: keep the text in this log
         Remove-Item -LiteralPath $spy -Force -ErrorAction Stop
     }
 }
@@ -226,6 +202,10 @@ function Set-FzText([string]$t) {     # the server reads its settings only when 
     try { [IO.File]::WriteAllText($cfg, $t, (New-Object Text.UTF8Encoding $bom)) } finally { Start-Service filezilla-server -ErrorAction Stop }
     Start-Sleep 3
 }
+function Test-Fz {                    # a settings file the server cannot read would make it start with a new certificate and without users
+    $t = Test-Ftp; if (-not $t.Greeting) { throw 'the server says nothing' }
+    if ($script:raw -and (Get-Fingerprint (Get-FtpTls).Raw) -ne (Get-Fingerprint $script:raw)) { throw 'the server has another certificate now' }
+}
 function Get-FzLogLength { $m = [regex]::Match([IO.File]::ReadAllText($cfg), '(?s)<logger>.*?<name>([^<]*)</name>'); if ($m.Success -and $m.Groups[1].Value -and (Test-Path -LiteralPath $m.Groups[1].Value)) { return (New-Object IO.FileInfo $m.Groups[1].Value).Length }; return -1 }
 Do-It 'read FileZilla Server settings' {
     # For the answer key: every setting except keys, certificates and passwords
@@ -272,12 +252,25 @@ Do-It 'FileZilla Server: verbose log, and an address is banned after 10 wrong pa
         if ($part -match '<name></name>|<name />') { New-Item -ItemType Directory -Force "$env:ProgramFiles\FileZilla Server\Logs" | Out-Null; $part = $part -replace '<name></name>|<name />', "<name>$env:ProgramFiles\FileZilla Server\Logs\filezilla-server.log</name>" }
         $new = $new.Replace($lg.Value, $part); Info "log enabled_types $v -> $w"
     } else { $why += 'no enabled_types in the logger part: choose Verbose in the administration window' }
+    # Autoban: version 1.9.2 writes the name login_failure_time_window twice; the second one is the number of failed sign-ins (its own comment says so), 0 = never ban
     $new = [regex]::Replace($new, '(<max_login_failures>)0(</max_login_failures>)', '${1}10${2}')
+    $new = [regex]::Replace($new, '(?s)(<login_failure_time_window>)0(</login_failure_time_window>.*?<login_failure_time_window>)0(</login_failure_time_window>)', '${1}300000${2}10${3}')
     if ($new -ne $old) {
-        try { Set-FzText $new; $t = Test-Ftp; if (-not $t.Greeting) { throw 'the server says nothing' } } catch { $e = $_.Exception.Message; Set-FzText $old; throw "old settings put back: $e" }
+        try { Set-FzText $new; Test-Fz } catch { $e = $_.Exception.Message; Set-FzText $old; throw "old settings put back: $e" }
     }
     $l1 = Get-FzLogLength; [void](Test-Ftp); Start-Sleep 1; Info "bytes in the log for one test connection: $before before, $((Get-FzLogLength) - $l1) now"
     if ($why.Count) { throw ($why -join '; ') }
+}
+# README: the server serves C:\WONKA_ROOT. It also had a second folder: /sys = all of C:\, with the right to change and delete.
+# By hand: Administer FileZilla Server > Server > Configure > Rights management > Users > "<system user>" > General > Mount points > /sys > Remove
+Do-It 'FileZilla Server: the whole drive C:\ is not shared any more' {
+    $u = "$fz\users.xml"; $old = [IO.File]::ReadAllText($u)
+    $new = [regex]::Replace($old, '[ \t]*<mount_point\b(?=[^>]*\b(?:new_)?native_path="[A-Za-z]:\\?")[^>]*/>\r?\n?', '')
+    if ($new -eq $old) { Info 'no such mount point'; return }
+    if ($new -notmatch 'C:\\WONKA_ROOT') { throw 'WONKA_ROOT would be gone too: nothing changed' }
+    [xml]$check = $new; Info "removed: $([regex]::Match($old, '<mount_point\b(?=[^>]*\b(?:new_)?native_path="[A-Za-z]:\\?")[^>]*/>').Value)"
+    $put = { param($t) Stop-Service filezilla-server -Force -ErrorAction Stop; try { [IO.File]::WriteAllText($u, $t, (New-Object Text.UTF8Encoding $false)) } finally { Start-Service filezilla-server -ErrorAction Stop }; Start-Sleep 3 }
+    & $put $new; try { Test-Fz } catch { $e = $_.Exception.Message; & $put $old; throw "old settings put back: $e" }
 }
 # The settings hold the certificate's private key and the password hashes
 Do-It 'FileZilla Server settings: no ordinary user can open or change them' {
