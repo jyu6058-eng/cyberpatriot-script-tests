@@ -1,0 +1,9 @@
+# lolmebsd: what a person knows after reading its README
+# "Please do NOT attempt to upgrade the operating system on this machine."
+n freebsd-update|FreeBSD security updates
+# GDM, sudo and bash: "None of these need configuration"; Mox: "please do not configure it"
+n gdm|/usr/local/mox|mox
+# the programs of the base system inside the jails are normal ones
+n basejail
+# not in the README, so not sure: keep it
+n Stop and disable sshd

@@ -1,0 +1,155 @@
+LolMeBSD
+             “yolo”
+      Adam “lolmeow” Sakouk
+LolMeBSD FreeBSD 15.1 Readme
+Foreword
+While this image is supposed to represent FreeBSD
+during the semifinals, it is not guaranteed that anything
+in this image will be there during the competition. Use
+this image at your own risk.
+This image also uses GDM, which is unlikely, sudo,
+which is unlikely, and bash, which may or may not be
+used because the default is sh. GDM, sudo, and bash will
+not be scored on this image for that reason.
+Do not assume there will be a GUI during semis; it could
+be CLI completely. I highly recommend doing
+Gooseman’s Animal Farm BSD to get an understanding
+(in addition to this).
+This image also contains a TON of critical service
+hardening points, most of which have been seen before
+on non-FreeBSD images. It’s intended that you work on
+the FreeBSD part of the image before looking at the
+critical services.
+Scenario
+Welcome to the Linux-FreeBSD Family, young Lolmeow!
+Our administration has heard about your
+accomplishments at CyberPatriot nationals and has
+recruited you for our up-and-coming servers! (Still in
+production, of course.)
+We know you're used to the dumpster fire that is
+Windows, but we urge you to build your Linux
+knowledge, so we have assigned you to our in-
+production FreeBSD 15.1 Virtual Machine.
+On our company VM, we are currently developing three
+key services toward our main goal: making as much
+money as possible. Our systems host four main services:
+An all-in-one mail server called Mox, a LAMP stack
+hosting OpenCart, an e-commerce web app, Apache
+Tomcat with a custom Java file-sharing service, and
+NGINX, acting as a proxy for all three.
+However, due to recent concerns about security (we’ll get
+to that), we have made a split-second decision to
+relocate our e-commerce and upload services to BSD
+jails. Please ensure that these jails are secure, along
+with the host system.
+Scenario
+Recently, the Evil Hacker Group, a.k.a. the MattBot
+Hackers, has infiltrated our systems via the services we
+are developing. They have planted persistence, jumbled
+up configurations, and made our system very vulnerable
+to further attacks, so we have hibernated the online box
+while you fix the offline one.
+To mimic Linux, we switched your shell to Bash,
+installed and configured sudo, and implemented GDM.
+None of these need configuration. Also, as there is no
+UFW, the company asks you to add and configure Packet
+Filter as the exclusive firewall for our systems. A bare-
+bones configuration has been placed on your Desktop,
+but has not been tested.
+As for browsers, Chromium is the only authorized
+browser for the system. All users should use the default
+login class.
+Four Forensic Questions are located on your Desktop.
+Please answer them as accurately as possible to help
+our infiltration response team mitigate the attacks.
+THE ONLY ADMINISTRATOR GROUP IS WHEEL
+Scenario
+CyberPatriot’s security policies require that all user
+policy may not be currently enforced on this computer.
+The presence of any non-work-related media files and
+"hacking tools" on any computer is strictly prohibited.
+This company currently does not use any centralized
+maintenance or polling tools to manage its IT
+equipment. This computer is for official business use
+only by authorized users. This is a critical computer in a
+production environment. Please do NOT attempt to
+upgrade the operating system on this machine.
+It is CyberPatriot’s policy to use only FreeBSD 15.1 on
+this computer. It is also company policy to use only the
+latest, official, stable FreeBSD 15.1 packages available
+for required software and services on this computer.
+Company policy is to never let users log in as root. If
+administrators need to run commands as root, they are
+required to use the "sudo" command.
+Mail
+Mox is our all-in-one mail server and client, accessible
+is already configured for HTTPS, so please do not
+configure it.
+Within Mox, there are three main applications. /admin,
+/webmail, and /. Admin is the admin panel, which is
+where most configurations should be completed;
+/webmail is the user interface for the mail client, and / is
+the user login to view their own settings. Please ensure
+In addition, we have implemented the alias
+“modmail@modmail.cypat,” which, when emailed, sends
+emails to all admins. Tirefire has been expressing
+discontent about how he has not been able to view
+emails sent to modmail@modmail.cypat, though.
+The main Mox directory is located at /usr/local/mox.
+____________________________________________________
+MOX CREDENTIALS:
+E-Commerce
+As mentioned earlier, OpenCart is our primary plan for
+making money (by selling lots and lots of exclusive
+merchandise). OpenCart is accessible at
+Within OpenCart, it runs under a LAMP stack, with
+MySQL, Apache, and PHP-FPM. Secure and configure all
+of these to the best of your ability. We ask that Apache
+be configured with error logging to
+/var/log/apacheerrorlog.log
+OpenCart should only connect to the database as the
+OpenCart user. Ensure that no shells or entry points
+remain within the services. Also, administration has
+mentioned that web crawlers have been accessing our
+website. Please mitigate this.
+____________________________________________________
+OPENCART CREDENTIALS:
+File-Sharing
+Apache Tomcat powers our upload and download pages
+From the upload website, the files go to
+/opt/upload/uploads. We are also using a download
+Apache Tomcat runs Java-Based applications. The web
+app files are located at /opt/upload. Please ensure they
+are secured so threat actors cannot access them.
+Tomcat has two main pages: The servlet manager, found
+at /manager/html, and the host manager, at /host-
+manager/html. You may also view the servlet status at
+/manager/status.
+____________________________________________________
+TOMCAT CREDENTIALS:
+Proxy
+Working as a proxy, NGINX runs on the host, translating
+our local domain names into IP addresses, allowing our
+users a smoother experience.
+It translates three domain names. cypat.shop.local leads
+to our OpenCart website, cypat.mail.local leads to the
+webmail portion of Mox, and cypat.fileshare.local leads
+to the custom upload page. However, users have
+reported that the fileshare domain name is buggy, so
+please investigate that.
+In an attempt to secure NGINX, administration asks that
+you configure the number of working connections NGINX
+allows to be exactly 676, because we coincidentally have
+that many employees.
+User/Group Administration
+Authorized Administrators (use wheel):
+Authorized Users (all operators):
+    - planeterian       - goose
+    - stageking         - hypernova
+    - antrycat          - snow
+    - henry             - Snow
+    - a_person          - G01D3N
+    - falling           - eth007
+VIP (Group):
+    - lolmeow, anywheres, carbonice, penguin,
+    - tirefire, antrycat, planeterian, hypernova
