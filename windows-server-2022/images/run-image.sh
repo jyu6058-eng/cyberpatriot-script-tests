@@ -372,6 +372,8 @@ if [ -d "$OUT/guest/evidence" ]; then
         && openssl pkeyutl -encrypt -pubin -inkey "$REPO/images/evidence-key.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k.txt" -out "$OUT/evidence.key.enc" || log "encrypting the evidence failed"
     rm -rf "$OUT/guest/evidence"; shred -u "$W/k.txt"; log "evidence: $(stat -c %s "$OUT/evidence.tgz.enc") bytes, encrypted"
 fi
+# Results are public: hide Windows product keys (System Hardening 9 asks for one, and a correct answer stands in the score report)
+grep -rlaE '\b([A-Z0-9]{5}-){4}[A-Z0-9]{5}\b' "$OUT" --include='*.txt' --include='*.log' --include='*.html' --include='*.md' 2>/dev/null | while read -r f; do sed -i -E 's/\b([B-DF-HJKMNP-RTV-Y2346-9]{5}-)([B-DF-HJKMNP-RTV-Y2346-9]{5}-){3}[B-DF-HJKMNP-RTV-Y2346-9]{5}\b/\1(hidden)/g' "$f"; done
 "$PY" "$REPO/images/summarize.py" "$OUT" "$TITLE" | tee "$OUT/summary.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 cat "$OUT/summary.md"
 log "done"

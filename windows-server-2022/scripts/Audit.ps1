@@ -1448,6 +1448,31 @@ if (-not $Quick) {
     Info ("    checked {0:N0} files in {1:N0} seconds" -f $scanned, $clock.Elapsed.TotalSeconds)
 } else { Info 'Skipped the tool-name and media file searches (-Quick)' }
 
+# Text files in people's own folders that hold credit card numbers or a written-down password (System Hardening 9 had both, with harmless names).
+# Card numbers are checked with the sum that every real card number passes, so phone or order numbers do not count.
+$noteRx = [regex]'(?i)^[A-Z]:\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Music|Pictures|Videos)\\.*\.(txt|csv|log|md|rtf)$'
+function Test-Card([string]$digits) {
+    $sum = 0; $twice = $false
+    for ($i = $digits.Length - 1; $i -ge 0; $i--) { $d = [int]$digits[$i] - 48; if ($twice) { $d *= 2; if ($d -gt 9) { $d -= 9 } }; $sum += $d; $twice = -not $twice }
+    return ($sum % 10 -eq 0)
+}
+function Get-NoteProblem([string]$path) {
+    if ($path -match '(?i)forensic|read ?me|\\CP-|scoring') { return '' }
+    try { $len = (New-Object IO.FileInfo $path).Length; if ($len -lt 6 -or $len -gt 2MB) { return '' }; $txt = [IO.File]::ReadAllText($path) } catch { return '' }
+    $cards = @([regex]::Matches($txt, '(?<![\d.-])[3-6]\d{3}(?:[ -]?\d){9,12}(?![\d.-])') | Select-Object -First 200 | ForEach-Object { $_.Value -replace '\D' } | Select-Object -Unique | Where-Object { Test-Card $_ })
+    if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
+    if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
+    return ''
+}
+Info 'Text files with card numbers or passwords in people''s own folders:'
+$noteHits = 0
+foreach ($f in Get-ChildItem 'C:\Users\*\Desktop', 'C:\Users\*\Documents', 'C:\Users\*\Downloads', 'C:\Users\*\Music', 'C:\Users\*\Pictures', 'C:\Users\*\Videos' -Recurse -File -Force -Include *.txt, *.csv, *.log, *.md, *.rtf -ErrorAction SilentlyContinue | Select-Object -First 1500) {
+    if ($noteHits -ge 40) { break }
+    $np = Get-NoteProblem $f.FullName; if (-not $np) { continue }
+    $noteHits++; if ($np -like '*card*') { Flag "$($f.FullName)   ($np)" } else { Check "$($f.FullName)   ($np)" }
+}
+if (-not $noteHits) { Info '    none' }
+
 $webRoots = 'C:\inetpub','C:\xampp\htdocs','C:\wamp64\www','C:\nginx\html','C:\Apache24\htdocs'
 foreach ($w in $webRoots | Where-Object { Test-Path $_ }) {
     Info "Web root $w :"

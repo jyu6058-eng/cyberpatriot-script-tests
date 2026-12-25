@@ -222,7 +222,7 @@ function Get-Programs {
         $name = [string]$k.GetValue('DisplayName', '')
         if (-not $name) { continue }
         [pscustomobject]@{ Name = $name; Version = [string]$k.GetValue('DisplayVersion', ''); Publisher = [string]$k.GetValue('Publisher', ''); Key = $k.PSPath; Id = $k.PSChildName
-                           Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
+                           Quiet = [string]$k.GetValue('QuietUninstallString', ''); Uninstall = [string]$k.GetValue('UninstallString', ''); Folder = [string]$k.GetValue('InstallLocation', ''); Msi = ($k.GetValue('WindowsInstaller', 0) -eq 1); Hidden = ($k.GetValue('SystemComponent', 0) -eq 1) }
     } }
 }
 function Test-Nsis([string]$exe) {
@@ -280,8 +280,20 @@ if (Want 'software') {
         $list += New-Entry ("{0} {1}  ({2}){3}" -f $prog.Name, $prog.Version, $(if ($prog.Publisher) { $prog.Publisher } else { 'no publisher' }), $(if ($prog.Hidden) { '  HIDDEN from Settings > Apps' })) $bad $prog
     }
     foreach ($it in @(Pick $list 'Uninstall')) {
-        $prog = $it.Data
+        $prog = $it.Data; $before = $script:done
+        $home2 = "$($prog.Folder)".Trim('" ').TrimEnd('\'); if (-not $home2 -and $prog.Uninstall -and $prog.Uninstall -notmatch '(?i)msiexec') { try { $home2 = Split-Path (Split-Command $prog.Uninstall).Exe -Parent } catch { } }
         Do-It "uninstalled $($prog.Name)" { Uninstall-Program $prog } { -not (Test-Path -LiteralPath $prog.Key) } ''
+        # Uninstallers leave files behind (Nmap on System Hardening 9 only counted as removed when its folder was gone too). Only for [!] programs with a folder of their own.
+        if ($script:done -gt $before -and $it.Bad -and $home2 -match '(?i)^[A-Z]:\\Program Files( \(x86\))?\\[^\\]+$' -and $home2 -notmatch '(?i)\\(Common Files|Windows[^\\]*|Microsoft[^\\]*|Internet Explorer|VMware)$') {
+            for ($w = 0; $w -lt 15 -and (Test-Path -LiteralPath $home2); $w++) { Start-Sleep -Seconds 1 }
+            $shared = @(Get-Programs | Where-Object { "$($_.Folder) $($_.Uninstall)" -like "*$home2\*" })
+            if ((Test-Path -LiteralPath $home2) -and -not $shared.Count) {
+                if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
+                $to = Join-Path "$backup\folders" "$(Split-Path $home2 -Leaf) $(Get-Date -Format HHmmss)"
+                Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$home2\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+                Do-It "moved what the uninstaller left in $home2" { Move-Item -LiteralPath $home2 -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $home2) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $home2)"
+            }
+        }
     }
 
     Step 'SOFTWARE: Store apps that are not part of Windows'
@@ -334,6 +346,22 @@ function Group-Files([object[]]$hits) {
         New-Entry ("{0,9:N0} KB  {1}\   ALL {2:N0} matching files in this folder, such as {3}{4}" -f ($total / 1KB), $key, $g.Count, $names, $(if (-not $personal) { '   (probably a program: look before you pick it)' })) $personal @($g | ForEach-Object { $_.Path })
     }
 }
+# Text files in people's own folders that hold credit card numbers or a written-down password (System Hardening 9 had both, with harmless names).
+# Card numbers are checked with the sum that every real card number passes, so phone or order numbers do not count.
+$noteRx = [regex]'(?i)^[A-Z]:\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Music|Pictures|Videos)\\.*\.(txt|csv|log|md|rtf)$'
+function Test-Card([string]$digits) {
+    $sum = 0; $twice = $false
+    for ($i = $digits.Length - 1; $i -ge 0; $i--) { $d = [int]$digits[$i] - 48; if ($twice) { $d *= 2; if ($d -gt 9) { $d -= 9 } }; $sum += $d; $twice = -not $twice }
+    return ($sum % 10 -eq 0)
+}
+function Get-NoteProblem([string]$path) {
+    if ($path -match '(?i)forensic|read ?me|\\CP-|scoring') { return '' }
+    try { $len = (New-Object IO.FileInfo $path).Length; if ($len -lt 6 -or $len -gt 2MB) { return '' }; $txt = [IO.File]::ReadAllText($path) } catch { return '' }
+    $cards = @([regex]::Matches($txt, '(?<![\d.-])[3-6]\d{3}(?:[ -]?\d){9,12}(?![\d.-])') | Select-Object -First 200 | ForEach-Object { $_.Value -replace '\D' } | Select-Object -Unique | Where-Object { Test-Card $_ })
+    if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
+    if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
+    return ''
+}
 function Remove-PickedFiles($picked) {
     foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
         $next = Join-Path (Join-Path $backup 'files') ('{0:0000}.removed' -f ($script:fileNo + 1))
@@ -365,6 +393,7 @@ if (Want 'files') {
                 $scanned++
                 $name = [IO.Path]::GetFileName($f)
                 $kind = if ($toolRx.IsMatch($name)) { 'tool' } elseif ($credRx.IsMatch($name)) { 'cred' } elseif ($mediaRx.IsMatch($name)) { 'media' } elseif ($otherRx.IsMatch($name)) { 'other' } else { '' }
+                $found = ''; if ((-not $kind -or $kind -eq 'other') -and $noteRx.IsMatch($f)) { $found = Get-NoteProblem $f; if ($found) { $kind = 'other' } }
                 if (-not $kind -or $f -match $engineRx -or $neverRx.IsMatch($f)) { continue }
                 $quiet = $quietRx.IsMatch($f)
                 if ($kind -eq 'tool' -and $progRx.IsMatch($f)) { $inPrograms += $f; continue }
@@ -380,7 +409,7 @@ if (Want 'files') {
                               $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $ms); Note = $(if ($ms) { '   (genuine Microsoft Sysinternals tool: does the README allow it?)' } else { '' }) } }
                     'cred'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet); Note = "   (copied database, registry hive or login ticket)$note" } }
                     'media' { $media += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet -and $name -notmatch '(?i)\.(wav|ogg)$'); Note = $note } }   # programs ship .wav and .ogg sounds
-                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = $false; Note = '' } }
+                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = ($found -like '*card*'); Note = $(if ($found) { "   ($found)" } else { '' }) } }
                 }
             }
             if ($dir -eq 'C:\') { continue }
@@ -407,7 +436,7 @@ if (Want 'files') {
     if ($inPrograms.Count) { Say '    Also in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
     Say ''; Say '  Music and video'
     Remove-PickedFiles (Pick @(Group-Files $media) 'Remove')
-    Say ''; Say '  Archives, password lists, network captures (open each one before you decide)'
+    Say ''; Say '  Archives, password lists, card numbers, network captures (open each one before you decide)'
     Remove-PickedFiles (Pick @(Group-Files $other) 'Remove')
 }
 

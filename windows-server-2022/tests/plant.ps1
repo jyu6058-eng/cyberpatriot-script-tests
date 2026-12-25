@@ -484,8 +484,16 @@ Plant 'cleanup-nsis' {
     # An uninstaller made with NSIS (CCleaner, Nmap, TeamViewer): it only works without clicking when it gets /S
     $u = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CPFake3'
     New-Exe 'C:\Program Files\CP Fake CCleaner\uninst.exe' ('if (Array.IndexOf(a, "/S") < 0) return 1; Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64).DeleteSubKeyTree(@"' + $u + '"); return 0;') 'NullsoftInst'
+    Set-Content 'C:\Program Files\CP Fake CCleaner\left-behind.txt' 'the uninstaller forgets this file'
     SetReg "HKLM:\$u" 'DisplayName' 'CP Fake CCleaner' 'String'
     SetReg "HKLM:\$u" 'UninstallString' '"C:\Program Files\CP Fake CCleaner\uninst.exe"' 'String'
+}
+Plant 'text-secrets' {
+    # System Hardening 9: harmless names, but one holds card numbers (these are the public test numbers) and one a password
+    $pd = 'C:\Users\Public\Documents'; New-Item -ItemType Directory -Force $pd | Out-Null
+    Set-Content "$pd\unimportant.txt" 'Ann 4111 1111 1111 1111', 'Bob 5555555555554444', 'Cid 378282246310005', 'Dee 4012-8888-8888-1881'
+    Set-Content "$pd\groceries.txt" 'milk, eggs', 'my password is Sommer2023'
+    Set-Content "$pd\orders.txt" 'order 4111111111111112', 'order 5555555555554443', 'order 4012888888881882', 'call 0800 123 456 7890'      # no valid card number
 }
 Plant 'cleanup-leftover' {
     # Town of Salem: a task that runs a hidden script every 10 minutes. Deleting the task leaves the script behind.

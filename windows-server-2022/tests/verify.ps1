@@ -55,6 +55,8 @@ $detect = @(
     ,@('task-hidden','Hidden scheduled task (Tarrask)','Hidden task: \\GhostTask',$false,'b')
     ,@('fake-ms-task','Program in a Microsoft task that is not from Microsoft','\[!\] .*KernelReportingCI',$false,'b')
     ,@('vbs-ms-task','Script in a Microsoft task','\[!\] .*SynchronizeCI',$false,'b')
+    ,@('text-secrets','Text file with card numbers','\[!\] .*unimportant\.txt',$false,'b')
+    ,@('text-secrets','Text file with a password','\[\?\] .*groceries\.txt',$false,'b')
     ,@('wmi-persistence','WMI event filter',"WMI filter 'EvilFilter'",$false,'b')
     ,@('wmi-persistence','WMI command consumer',"WMI command consumer 'EvilConsumer'",$false,'b')
     ,@('portproxy','Port proxy','portproxy: .*4444',$false,'b')
@@ -329,6 +331,7 @@ if (Planted 'malware-exclusion') {
     Rec 'Harden.ps1' 'Defender exclusions for unsigned rvlkl.exe removed (path and process)' ((@($mpNow.ExclusionPath) -notcontains "$env:windir\System32\rvlkl.exe") -and (@($mpNow.ExclusionProcess) -notcontains "$env:windir\System32\rvlkl.exe")) "path: $($mpNow.ExclusionPath -join '; ') process: $($mpNow.ExclusionProcess -join '; ')"
 }
 if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defender exclusion removed' (@((Get-MpPreference).ExclusionPath) -notcontains 'C:\') }
+if (Planted 'text-secrets') { Rec 'Audit detects' 'Order numbers are not taken for card numbers' (-not (Has $before 'orders\.txt')) }
 if (Planted 'vbs-ms-task') { Rec 'Audit detects' 'Windows'' own script task (GatherNetworkInfo) is not reported' (-not (Has $before 'GatherNetworkInfo')) }
 if (Planted 'dfs-namespace') { Restart-Service Dfs -Force -ErrorAction SilentlyContinue; $df = Get-Service Dfs; Rec 'Harden.ps1' 'DFS Namespace starts without Remote Registry' ($df.Status -eq 'Running' -and $df.StartType -eq 'Automatic' -and (Get-Service RemoteRegistry).Status -eq 'Stopped') "$($df.StartType)/$($df.Status)" }
 if (Planted 'remote-registry-on') { $rr = Get-Service RemoteRegistry; Rec 'Harden.ps1' 'Remote Registry stopped and disabled' ($rr.StartType -eq 'Disabled' -and $rr.Status -eq 'Stopped') "$($rr.StartType)/$($rr.Status)" }
@@ -459,6 +462,9 @@ if ($ran) {
         ,@('wmi-persistence', 'WMI trigger deleted (filter)', '^wmi __EventFilter EvilFilter')
         ,@('wmi-persistence', 'WMI trigger deleted (binding)', '^wmi __FilterToConsumerBinding .*EvilConsumer')
         ,@('fake-ms-task', 'Fake task inside \Microsoft\Windows\ deleted', '^task \\Microsoft\\Windows\\Windows Error Reporting\\KernelReportingCI')
+        ,@('text-secrets', 'Text file with card numbers moved', '^file .*unimportant\.txt (?!missing)')
+        ,@('text-secrets', 'Text file with a password moved', '^file .*groceries\.txt (?!missing)')
+        ,@('cleanup-nsis', 'What the uninstaller left behind moved too', '^file .*left-behind\.txt (?!missing)')
         ,@('vbs-ms-task', 'Task that starts a .vbs file deleted', '^task \\Microsoft\\Windows\\Time Zone\\SynchronizeCI')
         ,@('missed-points', 'hosts: blocked Firefox update names removed (file was read-only)', '^hosts .*aus5\.mozilla')
         ,@('missed-points', 'Firewall rule that opens every port turned off', '^fwrule Town Watch Helper True')
