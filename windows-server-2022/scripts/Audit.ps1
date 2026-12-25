@@ -1155,12 +1155,12 @@ foreach ($s in $svcs | Where-Object { $_.PathName -match '(?i)\\(cmd|powershell|
 Out-Line ''
 Info 'Services that should be running (a stopped one may be the vulnerability, or will break things):'
 $mustRun = 'EventLog','MpsSvc','BFE','WinDefend','RpcSs','Dnscache','SamSs'
-if ($isDC) { $mustRun += 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','LanmanWorkstation','W32Time','DFSR'; if (Get-Service DNS) { $mustRun += 'DNS' } }
+if ($isDC) { $mustRun += 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','LanmanWorkstation','W32Time','DFSR','Dfs'; if (Get-Service DNS) { $mustRun += 'DNS' } }
 foreach ($n in $mustRun) {
     $s = Get-Service $n
     if (-not $s) { if ($n -ne 'WinDefend') { Flag "Service $n is missing" } else { Check 'Defender service (WinDefend) not present' }; continue }
     if ($s.StartType -eq 'Disabled' -or $s.Status -ne 'Running') {
-        Flag ("{0,-18} {1} / {2}  <- should be running{3}" -f $n, $s.Status, $s.StartType, $(if ($isDC -and $n -in 'NTDS','ADWS','Kdc','Netlogon','DNS','DFSR') {' (Active Directory needs it)'} else {''}))
+        Flag ("{0,-18} {1} / {2}  <- should be running{3}" -f $n, $s.Status, $s.StartType, $(if ($isDC -and $n -in 'NTDS','ADWS','Kdc','Netlogon','DNS','DFSR','Dfs') {' (Active Directory needs it)'} else {''}))
         # The Service Control Manager logs why a start failed (7000/7001/7023/7024); show the latest one for this service.
         $why = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000, 7001, 7003, 7023, 7024 } -MaxEvents 300 -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match [regex]::Escape($s.DisplayName) } | Select-Object -First 1

@@ -343,7 +343,7 @@ $steps = @(
     # A second Harden, because a planted task that ran until Cleanup may have switched settings back
     @{ n = 'harden-again';  a = { Run-Script 'harden-again' 'Harden.ps1' "$hardenArgs -SkipFeatures" 30 -allowed 0, 2 } }
     @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
-    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords -AllowDomainChanges" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
+    @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords -AllowDomainChanges" 15 $yesToAll -allowed 0, 2 } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' '-Apply -Minutes 110' 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }

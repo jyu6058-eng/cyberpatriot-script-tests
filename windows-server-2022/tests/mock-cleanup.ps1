@@ -9,7 +9,7 @@ foreach ($name in @(
     'Get-KeepWord','Get-ToolAliases','Get-KeptFile','Get-KeptShare','Get-KeptSite','Test-ProtectedFolder',
     'Get-ShareDescriptor','Get-ReadOnlyDescriptor','Get-ShareUndo','Q','Get-StartupUndo','Test-TaskNeedsPassword',
     'Get-ServiceBlockReason','Stop-SelectedService','New-Entry','Get-SshChanges','Get-SshReplacement','Do-It','Set-SshSelection','Get-UnverifiedKeep',
-    'Get-NamedKeep','Get-ProtectedChildren','Get-LooseKeyFiles','Get-RegData','Get-RunningDependents','Split-Command'
+    'Get-NamedKeep','Get-ProtectedChildren','Get-LooseKeyFiles','Get-RegData','Get-RunningDependents','Split-Command','Add-Failure'
 )) {
     $def = @($functions | Where-Object { $_.Name -eq $name })
     if ($def.Count -ne 1) { throw "Missing or duplicate function $name" }
@@ -106,7 +106,8 @@ Check (($journal -join '|') -eq '# STARTED partial|undo|action|rollback|# ROLLED
 Do-It 'unverified' { } { $false } 'recover'
 Check ($failed -eq 2 -and $done -eq 0 -and $journal -contains 'recover') 'Failed check lost its recovery command'
 $script:deny = $true
-try { Do-It 'blocked' { $script:journal += 'unsafe' } { $true } 'undo' } catch { Check ("$_" -match 'mock disk') 'Unexpected mock error' }
+Do-It 'blocked' { $script:journal += 'unsafe' } { $true } 'undo'
+Check ($failed -eq 3 -and $done -eq 0) 'A failed journal write must cost only its own item and be counted'
 Check ($journal -notcontains 'unsafe') 'Changed state after a failed journal write'
 $unknown = @(Get-UnverifiedKeep @('Print Server','prnit') @{ Spooler = @('Spooler',@('print'),$false) })
 Check ($unknown.Count -eq 1 -and $unknown[0] -eq 'prnit') 'Early role warning'

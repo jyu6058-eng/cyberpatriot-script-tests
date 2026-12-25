@@ -79,14 +79,14 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$script:started = $false   # true once the first change can have happened
-# An error that stops the script must also set the exit code: a caller in the same window would otherwise see the 0 of an earlier command.
-# Only a throw or a failed "-ErrorAction Stop" stops the run. Other errors are shown and the next line runs, as Windows does by default.
+$script:started = $false   # true once the backup folder exists
+# Every step handles its own errors (Run). What still gets through costs only the step it happened in: it is shown and counted (exit code 1)
+# and the next step runs. The larger blocks have the same line, because a trap goes on AFTER the whole block that it belongs to.
+# Before the first change an error stops the script with exit code 3.
 trap {
-    if ($_.Exception.WasThrownFromThrowStatement -or "$($_.InvocationInfo.Line)" -match '-ErrorAction Stop') {
-        Write-Host "STOPPED: $($_.Exception.Message) $(if ($script:started) { 'Changes above this line were made; the rest was not.' } else { 'Nothing was changed.' })" -ForegroundColor Red
-        exit $(if ($script:started) { 1 } else { 3 })
-    }
+    if (-not $script:started) { Write-Host "STOPPED: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)). Nothing was changed." -ForegroundColor Red; exit 3 }
+    Step-Error $_
+    continue
 }
 # Asks y or n. With nobody at the keyboard the answer is no. $canAsk is on when Harden runs without -ReviewedRequirements.
 $script:canAsk = -not $DryRun -and -not $ReviewedRequirements
@@ -139,6 +139,7 @@ $script:held = @()
 # A safeguard: says which one step is left out, and why. The run goes on and ends with exit code 2.
 function Hold([string]$what, [string]$why) { Say "  HELD BACK: $what. $why" 'Yellow'; $script:held += $what }
 function Step([string]$t) { Say ''; Say "== $t" 'Cyan' }
+function Step-Error($e, [string]$what = 'this step stopped early') { Say "  FAILED: $what (line $($e.InvocationInfo.ScriptLineNumber)): $($e.Exception.Message) The rest still runs." 'Red' }
 
 $script:Desired = @{}     # HKLM values Harden wants; Group Policy files that set them differently are fixed too
 $script:Undesired = @{}   # HKLM values Harden removes; Group Policy files that set them are fixed too
@@ -176,7 +177,7 @@ function Get-StricterValue([string]$name, $old, $value) {
             ($name -eq 'RunAsPPL' -and $old -eq 2 -and [int]$osInfo.BuildNumber -ge 22621) -or
             ($name -eq 'LDAPClientIntegrity' -and $old -eq 2) -or
             ($name -eq 'ConsentPromptBehaviorAdmin' -and $old -eq 1) -or
-            ($name -eq 'InactivityTimeoutSecs' -and [long]$old -gt 0 -and [long]$old -lt $value) -or
+            ($name -eq 'InactivityTimeoutSecs' -and [long]$old -ge 300 -and [long]$old -lt $value) -or
             ($name -eq 'MinEncryptionLevel' -and $old -eq 4) -or
             ($name -eq 'SafeBrowsingProtectionLevel' -and $old -eq 2)) { return [int]$old }
     }
@@ -410,7 +411,9 @@ function Get-IisAccounts {
     return $found
 }
 function Get-UsedAccounts {
-    $used = @{}; $script:unresolved = @(); $script:sharedNames = @()
+    # unreadable = a source that could not be read. The accounts found in the other sources are still protected.
+    # taskOwners = accounts whose tasks have no saved password. A new password does not break those, so they are only mentioned.
+    $used = @{}; $script:unresolved = @(); $script:sharedNames = @(); $script:unreadable = @(); $script:taskOwners = @{}
     if ($isDC) {
         $dom = Get-ADDomain -ErrorAction Stop
         $authorities = @('.',$env:COMPUTERNAME,$dom.NetBIOSName,$dom.DNSRoot)
@@ -429,20 +432,29 @@ function Get-UsedAccounts {
         if ($name -match $engineUserRx -or $name -match '^(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET|MSOL_.*|HealthMailbox.*|SM_[0-9a-f]+|SQLServer.*User.*)$' -or ($isDC -and $name.EndsWith('$'))) { $used[$name] = 'an application or managed identity' }
         if ($a.SID.Value -eq $meSid) { $used[$name] = 'you' }
     }
-    $services = @(Get-CimInstance Win32_Service -ErrorAction Stop)
-    if (-not $services.Count) { throw 'Service identity inventory unavailable.' }
-    foreach ($sv in $services) { Add-Identity $used $sv.StartName "the service $($sv.Name)" }
-    $tasks = @(Get-ScheduledTask -ErrorAction Stop)
-    if (-not $tasks.Count) { throw 'Scheduled task inventory unavailable.' }
-    foreach ($task in $tasks) {
-        if (-not $task.Principal -or ("$($task.Principal.LogonType)" -in 'Password','InteractiveOrPassword','1','6' -and -not $task.Principal.UserId)) {
-            Add-Unresolved "the account of scheduled task $($task.TaskName) cannot be read"; continue
+    try {
+        $services = @(Get-CimInstance Win32_Service -ErrorAction Stop)
+        if (-not $services.Count) { throw 'the list is empty' }
+        foreach ($sv in $services) { Add-Identity $used $sv.StartName "the service $($sv.Name)" }
+    } catch { $script:unreadable += "services ($($_.Exception.Message))" }
+    try {
+        $tasks = @(Get-ScheduledTask -ErrorAction Stop)
+        if (-not $tasks.Count) { throw 'the list is empty' }
+        foreach ($task in $tasks) {
+            $saved = "$($task.Principal.LogonType)" -in 'Password','InteractiveOrPassword','InteractiveTokenOrPassword','1','6'
+            if (-not $task.Principal -or ($saved -and -not $task.Principal.UserId)) { Add-Unresolved "the account of scheduled task $($task.TaskName) cannot be read"; continue }
+            if ($saved) { Add-Identity $used $task.Principal.UserId "scheduled task $($task.TaskName)" }
+            elseif ($task.Principal.UserId -and $identityIndex[[string]$task.Principal.UserId]) { $script:taskOwners[$identityIndex[[string]$task.Principal.UserId]] = "$($task.TaskPath)$($task.TaskName)" }
         }
-        Add-Identity $used $task.Principal.UserId "scheduled task $($task.TaskName)"
-    }
-    $ii = Get-IisAccounts
-    foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
-    $wk = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction Stop
+    } catch { $script:unreadable += "scheduled tasks ($($_.Exception.Message))" }
+    try {
+        $ii = Get-IisAccounts
+        foreach ($n in $ii.Keys) { $used[$n] = $ii[$n] }
+    } catch { $script:unreadable += "web sites ($($_.Exception.Message))" }
+    $wk = $null
+    try { $wk = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction Stop }
+    catch { $script:unreadable += "the sign-in settings ($($_.Exception.Message))" }
+    if (-not $wk) { if ($identityIndex[$meSid]) { $used[$identityIndex[$meSid]] = 'you' }; return $used }
     $defaultName = $wk.GetValue('DefaultUserName','')
     $defaultDomain = $wk.GetValue('DefaultDomainName','')
     if ($defaultName -and $defaultDomain -and $defaultName -notmatch '@|\\') { $defaultName = "$defaultDomain\$defaultName" }
@@ -700,6 +712,15 @@ function Restart-PasswordAge([string]$n) {
         Say "  $($n): its age could not be restarted, so its password is set to never expire. Give it a new password later." 'Yellow'
     }
 }
+# For you and the main user, after -ReviewedPasswordAge: "never expires" goes off and the days start today, in one go, so the sign-in keeps working.
+function Start-PasswordDays([string]$n) {
+    if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $false -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $false -ErrorAction Stop }
+    try { Restart-PasswordAge $n }
+    catch {
+        if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
+        throw
+    }
+}
 function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
 # The firewall service itself: damaged settings, planted dependencies or sign-in, disabled or stopped. This runs before the
 # preflight and never needs a firewall export, because a service that cannot run cannot be exported.
@@ -845,10 +866,38 @@ if (-not $DryRun) {
     Set-Acl -LiteralPath $backup -AclObject $acl -ErrorAction Stop
     $script:logFile = Join-Path $backup 'harden-log.txt'
     $log | ForEach-Object { Add-Content -LiteralPath $script:logFile -Value $_ -Encoding UTF8 }
-    secedit /export /cfg "$backup\secpol-before.inf" /quiet | Out-Null
-    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath "$backup\secpol-before.inf")) { throw 'Security policy backup failed.' }
-    auditpol /backup /file:"$backup\auditpol-before.csv" | Out-Null
-    Assert-Backup "$backup\auditpol-before.csv" $LASTEXITCODE
+}
+$script:started = $true   # from here on an unexpected error costs only its step
+
+# ------------------------------------------------------------------ 0b. missing core tools (first, because the backups below need secedit, auditpol, reg and netsh)
+# A "broken" image can delete Windows tools (My Little Pony deleted cmd.exe). sfc restores one file from Windows' own store.
+function Restore-WindowsFile([string]$file) { & (Join-Path $env:SystemRoot 'System32\sfc.exe') "/scanfile=$file" | Out-Null }
+$missingTools = @('System32\cmd.exe', 'System32\conhost.exe', 'regedit.exe', 'System32\taskmgr.exe', 'System32\mmc.exe', 'System32\sc.exe', 'System32\net.exe', 'System32\reg.exe', 'System32\secedit.exe', 'System32\auditpol.exe', 'System32\gpupdate.exe', 'System32\netsh.exe', 'System32\services.msc', 'System32\eventvwr.msc', 'System32\taskschd.msc' |
+    ForEach-Object { Join-Path $env:SystemRoot $_ } | Where-Object { -not (Test-Path -LiteralPath $_) })
+if ($missingTools.Count) {
+    Step 'Restore missing Windows tools'
+    $sfc = Join-Path $env:SystemRoot 'System32\sfc.exe'
+    foreach ($f in $missingTools) {
+        $f2 = $f
+        if (Test-Path -LiteralPath $sfc) { Run "restore $f2 (sfc /scanfile)" { Restore-WindowsFile $f2; if (-not (Test-Path -LiteralPath $f2)) { throw 'sfc could not restore it; try DISM /Online /Cleanup-Image /RestoreHealth, then sfc again' } } }
+        else { Say "  $f2 is missing and so is sfc.exe - run DISM /Online /Cleanup-Image /RestoreHealth" 'Yellow' }
+    }
+}
+
+# Without a copy of the old settings only the step that would overwrite them is held back.
+$policySaved = $auditSaved = $true
+if (-not $DryRun) {
+    try {
+        if ((Invoke-Native { secedit /export /cfg "$backup\secpol-before.inf" /quiet }) -or -not (Test-Path -LiteralPath "$backup\secpol-before.inf")) { throw 'secedit could not export the settings.' }
+    } catch {
+        $policySaved = $false
+        if ($isDC) { Say "  [?] The local security policy could not be saved ($($_.Exception.Message)). The domain policy files are copied before they are changed, so those steps go on." 'Yellow' }
+        else { Hold 'the account policy and user rights (passwords, lockout)' "The old settings could not be saved: $($_.Exception.Message) If secedit.exe is missing: DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scannow. Or set them by hand in secpol.msc." }
+    }
+    try {
+        $null = Invoke-Native { auditpol /backup /file:"$backup\auditpol-before.csv" }
+        Assert-Backup "$backup\auditpol-before.csv" $LASTEXITCODE
+    } catch { $auditSaved = $false; Hold 'the audit policy' "The old settings could not be saved: $($_.Exception.Message) Set it by hand in secpol.msc > Advanced Audit Policy Configuration." }
     # Back up only the values being written. Bulk exports of unrelated keys can
     # capture credentials and cannot undo additions.
     @'
@@ -880,11 +929,10 @@ foreach ($e in Import-Clixml -LiteralPath $xml) {
 }
 if ($failed) { exit 1 }
 '@ | Set-Content -LiteralPath "$backup\undo-registry.ps1" -Encoding ASCII -ErrorAction Stop
-    Say "  Required backups in $backup. Restore a snapshot for full recovery." 'Green'
+    Say "  Backups in $backup. Restore a snapshot for full recovery." 'Green'
     Say '  For local policy restore secpol-undo.inf with secedit /configure using a fresh database. For domain policy use the lab recovery plan.' 'DarkGray'
     Say '  To undo audit policy:    auditpol /restore /file:"<backup>\auditpol-before.csv"' 'DarkGray'
     Say '  To undo tracked registry values: run undo-registry.ps1 from this backup as the same user. Snapshot required for a full rollback.' 'DarkGray'
-    $script:started = $true
 } else { Say '  (skipped in dry run)' 'Yellow' }
 
 # On a DC, GPOs and AD accounts belong to the whole domain. Without -AllowDomainChanges those steps are left out; this server is still hardened.
@@ -906,7 +954,7 @@ if (-not $firewallSaved -and -not $deferFirewall) {
 $webBefore = @{}
 if (-not $DryRun -and -not $KeepWeb) { try { $webBefore = Get-AllWebAnswers } catch { Say "  [?] Web sites could not be read, so they are not compared at the end: $($_.Exception.Message)" 'Yellow' } }   # compared again at the end: hardening must not take a web site down
 $beforePolicy = @()
-if (-not $DryRun) { $beforePolicy = @(Get-Content -LiteralPath "$backup\secpol-before.inf" -ErrorAction Stop) }
+if (-not $DryRun) { if ($policySaved) { try { $beforePolicy = @(Get-Content -LiteralPath "$backup\secpol-before.inf" -ErrorAction Stop) } catch { Step-Error $_ 'the saved policy could not be read, so the normal values are used' } } }
 else {
     # Read-only: the export goes to a temporary file that is removed again
     $tmpPol = Join-Path ([IO.Path]::GetTempPath()) "cp-$([guid]::NewGuid()).inf"
@@ -936,8 +984,13 @@ try {
     if (-not $isDC) { Add-NeverExpires $script:inventory }
     foreach ($x in $script:unresolved) { Say "  [?] $x. Check it by hand; everything else goes on." 'Yellow' }
     $risks = @(Get-AgeRisks $script:inventory $usedAccounts $targets.MaximumPasswordAge)
+    if ($script:unreadable.Count) {
+        Hold 'per-user flags' "It could not be read which accounts these use: $($script:unreadable -join '; ')"
+        $SkipUserFlags = $true
+        $risks += "accounts that something unreadable uses: $($script:unreadable -join '; ')"
+    }
 } catch {
-    Hold 'per-user flags' "The accounts that services, tasks and web sites use could not be listed: $($_.Exception.Message)"
+    Hold 'per-user flags' "The accounts could not be listed: $($_.Exception.Message)"
     $usedAccounts = @{}; $SkipUserFlags = $true
     $risks = @('every account (the list of used accounts is incomplete)')
 }
@@ -952,20 +1005,6 @@ if ($deferAge) {
     } else {
         Hold "maximum password age of $($targets.MaximumPasswordAge) days" 'The accounts named above could no longer sign in normally. Everything else in the policy is still set.'
         Say '      New passwords: Users.ps1 -Apply -ResetPasswords for README users; net user NAME * for one account. A service, task or web site has the old one saved: change it there too. Then run this again, or add -ReviewedPasswordAge.' 'Yellow'
-    }
-}
-
-# ------------------------------------------------------------------ 0b. missing core tools
-# A "broken" image can delete Windows tools (My Little Pony deleted cmd.exe). sfc restores one file from Windows' own store.
-$missingTools = @('System32\cmd.exe', 'System32\conhost.exe', 'regedit.exe', 'System32\taskmgr.exe', 'System32\mmc.exe', 'System32\sc.exe', 'System32\net.exe', 'System32\reg.exe', 'System32\secedit.exe', 'System32\auditpol.exe', 'System32\gpupdate.exe', 'System32\services.msc', 'System32\eventvwr.msc', 'System32\taskschd.msc' |
-    ForEach-Object { Join-Path $env:SystemRoot $_ } | Where-Object { -not (Test-Path -LiteralPath $_) })
-if ($missingTools.Count) {
-    Step 'Restore missing Windows tools'
-    $sfc = Join-Path $env:SystemRoot 'System32\sfc.exe'
-    foreach ($f in $missingTools) {
-        $f2 = $f
-        if (Test-Path $sfc) { Run "restore $f2 (sfc /scanfile)" { & $sfc "/scanfile=$f2" | Out-Null; if (-not (Test-Path -LiteralPath $f2)) { throw 'sfc could not restore it; try DISM /Online /Cleanup-Image /RestoreHealth, then sfc again' } } }
-        else { Say "  $f2 is missing and so is sfc.exe - run DISM /Online /Cleanup-Image /RestoreHealth" 'Yellow' }
     }
 }
 
@@ -986,26 +1025,30 @@ function Set-LocalUserFlags([switch]$Last) {
     # The flags come from Win32_UserAccount: Get-LocalUser shows no expiry DATE for a blank password, even when the flag is right
     $flag = @{}; foreach ($w in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE' -ErrorAction SilentlyContinue) { $flag["$($w.SID)"] = $w }
     foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
-        # An account that a service, task or web site uses keeps its password settings: nobody is there to change an expired password.
-        # The main user and you may expire, but not while the password is already too old. "Password required" is safe for all of them.
-        $use = $usedAccounts[$u.Name]
-        $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
-        $keepExpiry = $use -and ($use -notin 'you','the main user' -or $old)
-        if ($keepExpiry -and $Last) { Say "  $($u.Name): $use$(if ($use -in 'you','the main user') { ', with an old password' }), so 'password expires' stays as it is" 'Yellow' }
-        if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
-        $w = $flag[$u.SID.Value]
-        if (-not $keepExpiry -and (-not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -or -not $u.UserMayChangePassword)) {
-            $what = "user $($u.Name): password expires, user may change password"
-            if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
-            else {
-                try { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
-                catch { if ($Last) { Say "  FAILED: $what - $("$($_.Exception.Message)".Trim())" 'Red'; $script:blankPw += $u.Name } }
+        try {
+            # An account that a service, task or web site uses keeps its password settings: nobody is there to change an expired password.
+            # The main user and you may expire. With a password that is already too old that needs -ReviewedPasswordAge (or your yes): its days then
+            # start today. "Password required" is safe for all of them.
+            $use = $usedAccounts[$u.Name]
+            $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
+            $person = $use -in 'you','the main user'
+            $keepExpiry = $use -and (-not $person -or ($old -and -not $ReviewedPasswordAge))
+            if ($keepExpiry -and $Last) { Say "  $($u.Name): $use$(if ($use -in 'you','the main user') { ', with an old password' }), so 'password expires' stays as it is" 'Yellow' }
+            if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
+            $w = $flag[$u.SID.Value]
+            if (-not $keepExpiry -and (-not $(if ($w) { $w.PasswordExpires } else { $u.PasswordExpires }) -or -not $u.UserMayChangePassword)) {
+                $what = "user $($u.Name): password expires, user may change password"
+                if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
+                else {
+                    try { if ($person -and $old) { Start-PasswordDays $u.Name }; Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
+                    catch { if ($Last) { Say "  FAILED: $what - $("$($_.Exception.Message)".Trim())" 'Red'; $script:blankPw += $u.Name } }
+                }
             }
-        }
-        if ($Last -and -not $u.PasswordRequired) {
-            $n = $u.Name
-            Run "user ${n}: password required" { $code = Invoke-Native { net user "$n" /passwordreq:yes }; if ($code -ne 0) { $script:blankPw += $n; throw "net user exit $code (the account probably has a blank password)" } }
-        }
+            if ($Last -and -not $u.PasswordRequired) {
+                $n = $u.Name
+                Run "user ${n}: password required" { $code = Invoke-Native { net user "$n" /passwordreq:yes }; if ($code -ne 0) { $script:blankPw += $n; throw "net user exit $code (the account probably has a blank password)" } }
+            }
+        } catch { Step-Error $_ "user $($u.Name)" }
     }
 }
 $script:blankPw = @()
@@ -1015,6 +1058,7 @@ Step 'Account policy (password + lockout) and dangerous user rights'
 $ageByRefresh = $false   # DC: a refresh would bring in a maximum age that is held back
 if (-not $domainOk) { Say '  Left as it is: on a DC these are domain-wide GPO settings (see HELD BACK above).' 'Yellow' }
 elseif ($isDC) {
+    trap { Step-Error $_; continue }
     # The domain's password/lockout/Kerberos policy comes from the Default Domain Policy GPO: its GptTmpl.inf in SYSVOL.
     # Edit that file, then raise the GPO version in BOTH GPT.INI and the AD object, or the change is never applied.
     $ddp = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
@@ -1082,6 +1126,7 @@ elseif ($isDC) {
     }
     Say '  User Rights on a DC live in GPOs (Default Domain Controllers Policy). The "Domain GPOs" step near the end removes Everyone, Users and single users from the dangerous ones.' 'Yellow'
 } else {
+    trap { Step-Error $_; continue }
     $delegation = ''   # workstations and member servers: nobody
     $inf = @"
 [Unicode]
@@ -1126,7 +1171,9 @@ SeDenyServiceLogonRight = *S-1-5-32-546
     Say "  Password: min age $($targets.MinimumPasswordAge), max age $(if ($deferAge) { 'HELD BACK' } else { $targets.MaximumPasswordAge }), length $minLength, history $($targets.PasswordHistorySize), complexity on, reversible off"
     Say "  Lockout: $($targets.LockoutBadCount) attempts, $($targets.LockoutDuration) min duration, $($targets.ResetLockoutCount) min reset"
     Say '  Rights:   Act as OS / Credential Manager / Create token / Delegation = nobody; Debug, Take ownership, Load driver = Administrators; Guests denied logon'
-    if (-not $DryRun) {
+    if (-not $policySaved) { Say '  Left as it is (see HELD BACK above).' 'Yellow' }
+    elseif (-not $DryRun) {
+        trap { Step-Error $_; continue }
         $infPath = Join-Path $backup 'cp-hardened.inf'
         $dbPath  = Join-Path $backup 'cp-hardened.sdb'
         Run 'account policy and user rights applied (secedit). Audit.ps1 shows the result' {
@@ -1155,7 +1202,7 @@ $applyAudit = {
     }
 }
 
-Run 'enable Success+Failure auditing on every subcategory (auditpol)' $applyAudit
+if ($auditSaved) { Run 'enable Success+Failure auditing on every subcategory (auditpol)' $applyAudit }
 
 # ------------------------------------------------------------------ 3. security options
 Step 'Security options (Local Policies > Security Options)'
@@ -1175,6 +1222,7 @@ Set-Reg "$L\MSV1_0" 'NTLMMinClientSec' 537395200   # require NTLMv2 session secu
 Set-Reg "$L\MSV1_0" 'NTLMMinServerSec' 537395200
 Set-Reg "$L\MSV1_0" 'allownullsessionfallback' 0
 if (-not $KeepSMB) {
+    trap { Step-Error $_; continue }
 Set-Reg $LS 'RequireSecuritySignature' 1
 Set-Reg $LS 'EnableSecuritySignature' 1
 Set-Reg $LS 'RestrictNullSessAccess' 1
@@ -1219,6 +1267,7 @@ Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'SafeDllSearchM
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'DisablePasswordChange' 0
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' 'EnableUserControl' 0
 if (-not $KeepSMB) {
+    trap { Step-Error $_; continue }
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' 'AllowInsecureGuestAuth' 0
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation' 'AllowInsecureGuestAuth' 0
 Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' 'NullSessionShares' ([string[]]@()) 'MultiString'
@@ -1264,6 +1313,7 @@ if (-not $isDC) {
     Set-Reg $SY 'LocalAccountTokenFilterPolicy' 0   # UAC remote restrictions for local accounts (stops pass-the-hash with a local admin)
 }
 if ($isDC) {
+    trap { Step-Error $_; continue }
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LDAPServerIntegrity' 2   # require LDAP signing
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 2   # LDAPS channel binding: always (CIS DC)
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RefusePasswordChange' 0
@@ -1301,28 +1351,34 @@ $noDebugger = $accTools + @('cmd.exe', 'powershell.exe', 'powershell_ise.exe', '
     'MsMpEng.exe', 'MpCmdRun.exe', 'SecurityHealthService.exe', 'MSASCuiL.exe', 'taskmgr.exe', 'ServerManager.exe', 'sc.exe', 'net.exe', 'net1.exe', 'netsh.exe')
 $ifeoRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
 foreach ($k in Get-ChildItem $ifeoRoot -ErrorAction SilentlyContinue) {
-    $dbg = $k.GetValue('Debugger', $null)
-    if (-not $dbg) { continue }
-    $name = $k.PSChildName
-    if ($name -ieq 'taskmgr.exe' -and $dbg -match '(?i)procexp(64)?\.exe') { Say "  taskmgr.exe opens Process Explorer - left alone" 'DarkGray'; continue }
-    if ($noDebugger -contains $name) { Remove-RegValue "$ifeoRoot\$name" 'Debugger' }
-    else { Say "  IFEO debugger on $name (command omitted) (left alone: Notepad++ and debuggers use this too. Remove it if you do not trust it)" 'Yellow' }
+    try {
+        $dbg = $k.GetValue('Debugger', $null)
+        if (-not $dbg) { continue }
+        $name = $k.PSChildName
+        if ($name -ieq 'taskmgr.exe' -and $dbg -match '(?i)procexp(64)?\.exe') { Say "  taskmgr.exe opens Process Explorer - left alone" 'DarkGray'; continue }
+        if ($noDebugger -contains $name) { Remove-RegValue "$ifeoRoot\$name" 'Debugger' }
+        else { Say "  IFEO debugger on $name (command omitted) (left alone: Notepad++ and debuggers use this too. Remove it if you do not trust it)" 'Yellow' }
+    } catch { Step-Error $_ }
 }
 # Netsh helper DLLs load into netsh.exe, which admins (and Harden) run elevated. Beyond Journey's End (mshcfp.dll) and
 # King Arthur's Castle (flshpnt.dll) both registered an unsigned one. Unregister it; the DLL stays for forensics.
 foreach ($nk in 'HKLM:\SOFTWARE\Microsoft\NetSh', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\NetSh') {
-    $k = Get-Item -LiteralPath $nk -ErrorAction SilentlyContinue
-    if (-not $k) { continue }
-    foreach ($n in $k.GetValueNames()) {
-        $v = [Environment]::ExpandEnvironmentVariables([string]$k.GetValue($n)).Trim('"')
-        $plain = $v -notmatch '\\'
-        $f = if ($plain) { Join-Path $env:SystemRoot "System32\$v" } else { $v }
-        $inSys = $f -match '^(?i)C:\\Windows\\(System32|SysWOW64)\\[^\\]+$'
-        if ($plain -and -not (Test-Path -LiteralPath $f)) { continue }   # a Windows helper this server lacks (wlancfg.dll...)
-        if ($inSys -and (Test-Path -LiteralPath $f) -and (Get-AuthenticodeSignature -LiteralPath $f).Status -eq 'Valid') { continue }
-        Remove-RegValue $nk $n
-        if (-not $DryRun) { Say "    netsh helper '$n' unregistered; its DLL is still at $f (read it for forensics, then delete it)" 'Yellow' }
-    }
+    try {
+        $k = Get-Item -LiteralPath $nk -ErrorAction SilentlyContinue
+        if (-not $k) { continue }
+        foreach ($n in $k.GetValueNames()) {
+            try {
+                $v = [Environment]::ExpandEnvironmentVariables([string]$k.GetValue($n)).Trim('"')
+                $plain = $v -notmatch '\\'
+                $f = if ($plain) { Join-Path $env:SystemRoot "System32\$v" } else { $v }
+                $inSys = $f -match '^(?i)C:\\Windows\\(System32|SysWOW64)\\[^\\]+$'
+                if ($plain -and -not (Test-Path -LiteralPath $f)) { continue }   # a Windows helper this server lacks (wlancfg.dll...)
+                if ($inSys -and (Test-Path -LiteralPath $f) -and (Get-AuthenticodeSignature -LiteralPath $f).Status -eq 'Valid') { continue }
+                Remove-RegValue $nk $n
+                if (-not $DryRun) { Say "    netsh helper '$n' unregistered; its DLL is still at $f (read it for forensics, then delete it)" 'Yellow' }
+            } catch { Step-Error $_ }
+        }
+    } catch { Step-Error $_ }
 }
 $refHash = @{}
 foreach ($r in 'System32\cmd.exe', 'SysWOW64\cmd.exe', 'System32\WindowsPowerShell\v1.0\powershell.exe', 'explorer.exe', 'System32\taskmgr.exe', 'System32\conhost.exe') {
@@ -1331,35 +1387,37 @@ foreach ($r in 'System32\cmd.exe', 'SysWOW64\cmd.exe', 'System32\WindowsPowerShe
 }
 $sfcExe = Join-Path $env:SystemRoot 'System32\sfc.exe'
 foreach ($b in $accTools) {
-    $bp = Join-Path $env:SystemRoot "System32\$b"
-    if (-not (Test-Path -LiteralPath $bp)) { continue }
-    $h = $null; try { $h = (Get-FileHash -LiteralPath $bp -ErrorAction Stop).Hash } catch {}
-    $sig = (Get-AuthenticodeSignature -LiteralPath $bp).Status
-    if (($h -and $refHash.ContainsKey($h)) -or $sig -ne 'Valid') {
-        $why = if ($h -and $refHash.ContainsKey($h)) { "it is a copy of $($refHash[$h])" } else { "signature $sig" }
-        $bp2 = $bp; $b2 = $b
-        Run "restore $b ($why)" {
-            & $sfcExe "/scanfile=$bp2" | Out-Null
-            $h2 = $null; try { $h2 = (Get-FileHash -LiteralPath $bp2 -ErrorAction Stop).Hash } catch {}
-            if ($h2 -and -not $refHash.ContainsKey($h2) -and (Get-AuthenticodeSignature -LiteralPath $bp2).Status -eq 'Valid') { Say "    sfc restored $b2" 'Green'; return }
-            # System32 files are hard links into WinSxS, so "copy cmd.exe sethc.exe" also overwrote the store copy and sfc
-            # has nothing clean to restore from. Use a clean signed copy instead: another WinSxS version, else the SysWOW64 one.
-            $stem = [IO.Path]::GetFileNameWithoutExtension($b2)
-            $cands = @(Get-ChildItem "$env:SystemRoot\WinSxS\amd64_microsoft-windows-*$stem*\$b2" -ErrorAction SilentlyContinue) + @(Get-Item -LiteralPath "$env:SystemRoot\SysWOW64\$b2" -ErrorAction SilentlyContinue)
-            $clean = $null
-            foreach ($c in $cands) {
-                $hc = $null; try { $hc = (Get-FileHash -LiteralPath $c.FullName -ErrorAction Stop).Hash } catch {}
-                if ($hc -and -not $refHash.ContainsKey($hc) -and (Get-AuthenticodeSignature -LiteralPath $c.FullName).Status -eq 'Valid') { $clean = $c.FullName; break }
+    try {
+        $bp = Join-Path $env:SystemRoot "System32\$b"
+        if (-not (Test-Path -LiteralPath $bp)) { continue }
+        $h = $null; try { $h = (Get-FileHash -LiteralPath $bp -ErrorAction Stop).Hash } catch {}
+        $sig = (Get-AuthenticodeSignature -LiteralPath $bp).Status
+        if (($h -and $refHash.ContainsKey($h)) -or $sig -ne 'Valid') {
+            $why = if ($h -and $refHash.ContainsKey($h)) { "it is a copy of $($refHash[$h])" } else { "signature $sig" }
+            $bp2 = $bp; $b2 = $b
+            Run "restore $b ($why)" {
+                & $sfcExe "/scanfile=$bp2" | Out-Null
+                $h2 = $null; try { $h2 = (Get-FileHash -LiteralPath $bp2 -ErrorAction Stop).Hash } catch {}
+                if ($h2 -and -not $refHash.ContainsKey($h2) -and (Get-AuthenticodeSignature -LiteralPath $bp2).Status -eq 'Valid') { Say "    sfc restored $b2" 'Green'; return }
+                # System32 files are hard links into WinSxS, so "copy cmd.exe sethc.exe" also overwrote the store copy and sfc
+                # has nothing clean to restore from. Use a clean signed copy instead: another WinSxS version, else the SysWOW64 one.
+                $stem = [IO.Path]::GetFileNameWithoutExtension($b2)
+                $cands = @(Get-ChildItem "$env:SystemRoot\WinSxS\amd64_microsoft-windows-*$stem*\$b2" -ErrorAction SilentlyContinue) + @(Get-Item -LiteralPath "$env:SystemRoot\SysWOW64\$b2" -ErrorAction SilentlyContinue)
+                $clean = $null
+                foreach ($c in $cands) {
+                    $hc = $null; try { $hc = (Get-FileHash -LiteralPath $c.FullName -ErrorAction Stop).Hash } catch {}
+                    if ($hc -and -not $refHash.ContainsKey($hc) -and (Get-AuthenticodeSignature -LiteralPath $c.FullName).Status -eq 'Valid') { $clean = $c.FullName; break }
+                }
+                if (-not $clean) { throw 'sfc could not restore it and no clean copy was found. Run DISM /Online /Cleanup-Image /RestoreHealth (needs internet), then sfc /scanfile again' }
+                takeown /f $bp2 | Out-Null
+                icacls $bp2 /grant '*S-1-5-32-544:F' | Out-Null
+                # Move the backdoor out (keeps it as evidence and breaks the hard link), then put the clean copy in its place
+                Move-Item -LiteralPath $bp2 -Destination (Join-Path $backup "$b2.backdoor") -Force -ErrorAction Stop
+                Copy-Item -LiteralPath $clean -Destination $bp2 -ErrorAction Stop
+                Say "    sfc had no clean copy (the WinSxS copy was overwritten too); used $clean. The backdoor is saved as $backup\$b2.backdoor. For an exact original: DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scanfile=$bp2" 'Yellow'
             }
-            if (-not $clean) { throw 'sfc could not restore it and no clean copy was found. Run DISM /Online /Cleanup-Image /RestoreHealth (needs internet), then sfc /scanfile again' }
-            takeown /f $bp2 | Out-Null
-            icacls $bp2 /grant '*S-1-5-32-544:F' | Out-Null
-            # Move the backdoor out (keeps it as evidence and breaks the hard link), then put the clean copy in its place
-            Move-Item -LiteralPath $bp2 -Destination (Join-Path $backup "$b2.backdoor") -Force -ErrorAction Stop
-            Copy-Item -LiteralPath $clean -Destination $bp2 -ErrorAction Stop
-            Say "    sfc had no clean copy (the WinSxS copy was overwritten too); used $clean. The backdoor is saved as $backup\$b2.backdoor. For an exact original: DISM /Online /Cleanup-Image /RestoreHealth, then sfc /scanfile=$bp2" 'Yellow'
         }
-    }
+    } catch { Step-Error $_ }
 }
 
 # ------------------------------------------------------------------ 5. firewall
@@ -1369,7 +1427,7 @@ $fwOn = @('Domain','Private','Public' | Where-Object { $fwHeld -notcontains $_ }
 if ($script:fwReboot) { if (-not $deferFirewall) { Hold 'turning on the firewall profiles' 'The repaired firewall service starts after a reboot. Reboot, then run this again.' } }
 elseif ($fwOn.Count) {
     Run "enable the $($fwOn -join '/') profile(s)" {
-        Set-NetFirewallProfile -Profile $fwOn -Enabled True -DefaultInboundAction Block -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
+        Set-NetFirewallProfile -Profile $fwOn -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
         # A conflicting GPO may still be in effect. Verify ActiveStore after refresh.
     }
 }
@@ -1385,7 +1443,7 @@ Step 'Microsoft Defender'
 # On Windows Server, Defender is a removable feature. If it was uninstalled, put it back (needs a reboot).
 $wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
 if ($wdFeat -and -not $wdFeat.Installed) {
-    if ([string]$wdFeat.InstallState -eq 'Removed') { Say '  The Defender feature was removed with its files. Install-WindowsFeature Windows-Defender -Source <Windows media>\sources\sxs, then reboot.' 'Red' }
+    if ([string]$wdFeat.InstallState -eq 'Removed') { Say '  FAILED: the Defender feature was removed with its files. Install-WindowsFeature Windows-Defender -Source <Windows media>\sources\sxs, then reboot.' 'Red' }
     else { Run 'reinstall the Microsoft Defender feature (REBOOT, then run Harden.ps1 again for the Defender settings)' { $r = Install-WindowsFeature Windows-Defender -ErrorAction Stop; if (-not $r.Success) { throw "Install-WindowsFeature: $($r.ExitCode)" } } }
 }
 $dp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
@@ -1405,7 +1463,7 @@ if ($wd -and $wd.Status -ne 'Running' -and -not $DryRun) {
 $defReady = $DryRun
 for ($i = 0; $i -lt 30 -and -not $defReady; $i++) { $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and $st.AMServiceEnabled) { $defReady = $true } else { Start-Sleep 2 } }
 if (-not $defReady) {
-    Say '  Defender is not fully running yet (it was disabled). REBOOT, then run Harden.ps1 again to finish the Defender settings (real-time, cloud, PUA, ASR).' 'Red'
+    Say '  FAILED: Defender is not fully running yet (it was disabled). REBOOT, then run Harden.ps1 again to finish the Defender settings (real-time, cloud, PUA, ASR).' 'Red'
 }
 $mpp = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($lv in 'Severe','High','Moderate','Low') {
@@ -1415,6 +1473,7 @@ foreach ($lv in 'Severe','High','Moderate','Low') {
     }
 }
 if ($defReady) {
+    trap { Step-Error $_; continue }
     Run 'turn on real-time, behavior, download and script scanning + PUA blocking' {
         Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -PUAProtection Enabled -ErrorAction Stop
     }
@@ -1453,11 +1512,13 @@ foreach ($e in @($ex.ExclusionExtension) | Where-Object { $_ -and $_.TrimStart('
 $ex = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($kind in 'ExclusionPath', 'ExclusionProcess') {
     foreach ($x in @($ex.$kind) | Where-Object { $_ -and $_ -match '(?i)\.(exe|dll|ps1|bat|cmd|vbs|js|scr|sys|com|hta)$' -and $_ -notmatch $engineRx }) {
-        $xe = [Environment]::ExpandEnvironmentVariables($x)
-        $signed = (Test-Path -LiteralPath $xe) -and (Get-AuthenticodeSignature -LiteralPath $xe).Status -eq 'Valid'
-        if ($signed) { continue }
-        $x2 = $x; $k2 = $kind
-        Run "remove Defender $kind for the unsigned program $x2 (malware hides like this; Audit.ps1 shows where it starts from)" { $sp = @{ $k2 = $x2; ErrorAction = 'Stop' }; Remove-MpPreference @sp }
+        try {
+            $xe = [Environment]::ExpandEnvironmentVariables($x)
+            $signed = (Test-Path -LiteralPath $xe) -and (Get-AuthenticodeSignature -LiteralPath $xe).Status -eq 'Valid'
+            if ($signed) { continue }
+            $x2 = $x; $k2 = $kind
+            Run "remove Defender $kind for the unsigned program $x2 (malware hides like this; Audit.ps1 shows where it starts from)" { $sp = @{ $k2 = $x2; ErrorAction = 'Stop' }; Remove-MpPreference @sp }
+        } catch { Step-Error $_ }
     }
 }
 foreach ($x in @($ex.ExclusionPath) | Where-Object { $_ -match '^[A-Za-z]:\\?$' }) {
@@ -1501,6 +1562,7 @@ foreach ($share in '\\*\SYSVOL','\\*\NETLOGON') {
 
 # ------------------------------------------------------------------ 8. SMB
 if (-not $KeepSMB) {
+    trap { Step-Error $_; continue }
 Step 'SMB (signing and encryption, check legacy client compatibility)'
 Run 'disable SMBv1 on the SMB server, require signing, encrypt SMB traffic' { Set-SmbServerConfiguration -EnableSMB1Protocol $false -RequireSecuritySignature $true -EnableSecuritySignature $true -EncryptData $true -Force -ErrorAction Stop }
 $mrx = (Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb20' -ErrorAction SilentlyContinue)
@@ -1532,6 +1594,7 @@ if ($rdpOn) { Say '  Also decide who may use RDP: Remote Desktop Users group / "
 
 # ------------------------------------------------------------------ 10. updates
 if (-not $KeepUpdates) {
+    trap { Step-Error $_; continue }
 Step 'Windows Update'
 $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
 Set-Reg "$wu\AU" 'NoAutoUpdate' 0
@@ -1553,16 +1616,19 @@ Say '  Now open Settings > Windows Update and click Check for updates (start it 
 if (-not $SkipFeatures) {
     Step 'Remove risky optional features'
     foreach ($f in 'SMB1Protocol','MicrosoftWindowsPowerShellV2Root','MicrosoftWindowsPowerShellV2','TelnetClient','TFTP') {
-        if ($KeepSMB -and $f -eq 'SMB1Protocol') { continue }
-        $feat = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue
-        if ($feat -and $feat.State -eq 'Enabled') {
-            Run "disable feature $f" { Disable-WindowsOptionalFeature -Online -FeatureName $f -NoRestart -ErrorAction Stop | Out-Null }
-        }
+        try {
+            if ($KeepSMB -and $f -eq 'SMB1Protocol') { continue }
+            $feat = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue
+            if ($feat -and $feat.State -eq 'Enabled') {
+                Run "disable feature $f" { Disable-WindowsOptionalFeature -Online -FeatureName $f -NoRestart -ErrorAction Stop | Out-Null }
+            }
+        } catch { Step-Error $_ }
     }
 }
 
 # ------------------------------------------------------------------ 12. DNS server (domain controllers and standalone DNS servers)
 if (Get-Service DNS -ErrorAction SilentlyContinue) {
+    trap { Step-Error $_; continue }
     Step 'DNS server: zone transfers, secure updates, cache, query block list, SIGRed, plugin DLL'
     foreach ($z in Get-DnsServerZone -ErrorAction SilentlyContinue | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' -and $_.ZoneType -eq 'Primary' }) {
         if ($z.SecureSecondaries -eq 'TransferAnyServer') {
@@ -1595,6 +1661,7 @@ foreach ($bk in 'debug','bootdebug','testsigning','nointegritychecks') {
 
 # ------------------------------------------------------------------ 12b. exploit protection (opt-in)
 if ($ExploitProtection) {
+    trap { Step-Error $_; continue }
     Step 'Exploit protection and DEP'
     Run 'system exploit protection: DEP, CFG, SEHOP, bottom-up and high-entropy ASLR on' { Set-ProcessMitigation -System -Enable DEP,CFG,SEHOP,BottomUp,HighEntropy -ErrorAction Stop }
     $nxLine = bcdedit /enum '{current}' 2>$null | Select-String -Pattern '^\s*nx\s+(\S+)'
@@ -1640,14 +1707,16 @@ if ($isDC) {
     foreach ($n in 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','W32Time','DFSR','DNS') { if (Get-Service $n -ErrorAction SilentlyContinue) { $must[$n] = 'Automatic' } }
 }
 foreach ($n in @($must.Keys)) {
-    $s = Get-Service $n -ErrorAction SilentlyContinue
-    if (-not $s -or ($s.StartType -ne 'Disabled' -and $s.Status -eq 'Running')) { continue }
-    $mode = $must[$n]
-    Run "$n -> $mode and started (was $($s.StartType)/$($s.Status))" {
-        try { Set-Service $n -StartupType $mode -ErrorAction Stop }
-        catch { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -Value 2 -ErrorAction Stop }
-        Start-Service $n -ErrorAction Stop
-    }
+    try {
+        $s = Get-Service $n -ErrorAction SilentlyContinue
+        if (-not $s -or ($s.StartType -ne 'Disabled' -and $s.Status -eq 'Running')) { continue }
+        $mode = $must[$n]
+        Run "$n -> $mode and started (was $($s.StartType)/$($s.Status))" {
+            try { Set-Service $n -StartupType $mode -ErrorAction Stop }
+            catch { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -Value 2 -ErrorAction Stop }
+            Start-Service $n -ErrorAction Stop
+        }
+    } catch { Step-Error $_ }
 }
 foreach ($n in 'W32Time','CryptSvc') {
     $s = Get-Service $n -ErrorAction SilentlyContinue
@@ -1656,6 +1725,7 @@ foreach ($n in 'W32Time','CryptSvc') {
 
 # ------------------------------------------------------------------ 12c2. services no README server needs
 if (-not $KeepServices) {
+    trap { Step-Error $_; continue }
     Step 'Services that are always a risk on a CyberPatriot server (-KeepServices skips this)'
     # UPnP comes before SSDP, because it depends on it.
     # Remote Registry starts automatically on Windows Server (it is disabled on Windows 10/11) and is a classic scored item.
@@ -1666,41 +1736,68 @@ if (-not $KeepServices) {
         if ($sharedPrinters.Count) { Say "  Print Spooler kept: this DC shares $($sharedPrinters.Count) printer(s) ($(($sharedPrinters | ForEach-Object PSChildName) -join ', '))." 'Yellow' }
         else { $offList['Spooler'] = 'Print Spooler (domain controller, no shared printers)' }
     }
+    # DFS Namespace hands out \\domain\SYSVOL (Group Policy) and lists Remote Registry as a service it waits for. With Remote Registry
+    # disabled it would never start again (seen on Town of Salem and Beyond Journey's End), so it stops waiting for it first.
+    $dfsKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'; $dfs = Get-Service Dfs -ErrorAction SilentlyContinue
+    if ($dfs -and $dfs.StartType -ne 'Disabled') {
+        $dfsWas = @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService') | Where-Object { $_ })
+        if ($dfsWas -contains 'RemoteRegistry') {
+            Run "DFS Namespace (Dfs) no longer waits for Remote Registry  (undo: sc.exe config Dfs depend= $($dfsWas -join '/'))" {
+                sc.exe config Dfs depend= (@($dfsWas | Where-Object { $_ -ne 'RemoteRegistry' }) -join '/') | Out-Null
+                if ($LASTEXITCODE -or @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService')) -contains 'RemoteRegistry') { $offList.Remove('RemoteRegistry'); throw "sc.exe exit $LASTEXITCODE - Remote Registry stays on, because DFS Namespace needs it" }
+            }
+        }
+    }
     foreach ($n in @($offList.Keys)) {
-        $s = Get-Service $n -ErrorAction SilentlyContinue
-        if (-not $s -or ($s.StartType -eq 'Disabled' -and $s.Status -eq 'Stopped')) { continue }
-        $n2 = $n
-        $needs = @($s.DependentServices | Where-Object { $_.Status -eq 'Running' -and -not ($DryRun -and $offList.Contains($_.Name)) } | ForEach-Object { $_.Name })
-        if ($needs.Count) { Hold "turning off $($offList[$n]) ($n)" "Running services need it: $($needs -join ', '). Stop those first if the README does not need them."; continue }
-        Run "$($offList[$n]) ($n): $($s.Status)/$($s.StartType) -> Stopped/Disabled  (undo: Set-Service $n -StartupType Automatic; Start-Service $n)" {
-            Stop-Service $n2 -ErrorAction Stop
-            Set-Service $n2 -StartupType Disabled -ErrorAction Stop
+        try {
+            $s = Get-Service $n -ErrorAction SilentlyContinue
+            if (-not $s -or ($s.StartType -eq 'Disabled' -and $s.Status -eq 'Stopped')) { continue }
+            $n2 = $n
+            # Dfs was separated above. Windows can still list it here until it restarts; it is started again below.
+            $needs = @($s.DependentServices | Where-Object { $_.Status -eq 'Running' -and $_.Name -ne 'Dfs' -and -not ($DryRun -and $offList.Contains($_.Name)) } | ForEach-Object { $_.Name })
+            if ($needs.Count) { Hold "turning off $($offList[$n]) ($n)" "Running services need it: $($needs -join ', '). Stop those first if the README does not need them."; continue }
+            Run "$($offList[$n]) ($n): $($s.Status)/$($s.StartType) -> Stopped/Disabled  (undo: Set-Service $n -StartupType Automatic; Start-Service $n)" {
+                Stop-Service $n2 -Force:($n2 -eq 'RemoteRegistry' -and [bool]$dfs) -ErrorAction Stop
+                Set-Service $n2 -StartupType Disabled -ErrorAction Stop
+            }
+        } catch { Step-Error $_ }
+    }
+    if ($dfs -and $dfs.StartType -ne 'Disabled' -and -not $DryRun -and (Get-Service Dfs).Status -ne 'Running') {
+        Run 'DFS Namespace (Dfs) started' {
+            try { Start-Service Dfs -ErrorAction Stop }
+            catch {      # then it does need Remote Registry here: Group Policy matters more
+                sc.exe config Dfs depend= ($dfsWas -join '/') | Out-Null; Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry, Dfs -ErrorAction Stop
+                Say '  Remote Registry is on again: DFS Namespace does not start without it.' 'Yellow'
+            }
         }
     }
 }
 
 # ------------------------------------------------------------------ 12d. IIS
 if (-not $KeepWeb -and (Get-Service W3SVC -ErrorAction SilentlyContinue)) {
+    trap { Step-Error $_; continue }
     Step 'IIS: directory browsing, error pages, logging'
     Import-Module WebAdministration -ErrorAction SilentlyContinue
     foreach ($site in Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue) {
-        $ps = "IIS:\Sites\$($site.Name)"
-        $isWeb = ($site.Bindings.Collection | Where-Object { $_.protocol -like 'http*' })
-        if ($isWeb) {
-            $db = Get-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -PSPath $ps -ErrorAction SilentlyContinue
-            if ($null -ne $db -and $db.PSObject.Properties['Value']) { $db = $db.Value }
-            if ($db -eq $true) { Run "site $($site.Name): directory browsing off" { Set-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -Value $false -PSPath $ps -ErrorAction Stop } }
-            $em = Get-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -PSPath $ps -ErrorAction SilentlyContinue
-            if ($null -ne $em -and $em.PSObject.Properties['Value']) { $em = $em.Value }
-            # Custom, not DetailedLocalOnly: Mushroom Kingdom's guide scores "Custom error pages"
-            if ([string]$em -match '^Detailed') { Run "site $($site.Name): custom error pages (no detailed errors)" { Set-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -Value 'Custom' -PSPath $ps -ErrorAction Stop } }
-        }
-        if ($isWeb) {
-            $de = Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath $ps -ErrorAction SilentlyContinue
-            if ($null -ne $de -and $de.PSObject.Properties['Value']) { $de = $de.Value }
-            if ("$de" -eq 'True') { Run "site $($site.Name): double-escaped addresses refused" { Set-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -Value $false -PSPath $ps -ErrorAction Stop } }
-        }
-        if (-not $site.logFile.enabled) { Run "site $($site.Name): logging on" { Set-ItemProperty $ps -Name logFile.enabled -Value $true -ErrorAction Stop } }
+        try {
+            $ps = "IIS:\Sites\$($site.Name)"
+            $isWeb = ($site.Bindings.Collection | Where-Object { $_.protocol -like 'http*' })
+            if ($isWeb) {
+                $db = Get-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -PSPath $ps -ErrorAction SilentlyContinue
+                if ($null -ne $db -and $db.PSObject.Properties['Value']) { $db = $db.Value }
+                if ($db -eq $true) { Run "site $($site.Name): directory browsing off" { Set-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name enabled -Value $false -PSPath $ps -ErrorAction Stop } }
+                $em = Get-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -PSPath $ps -ErrorAction SilentlyContinue
+                if ($null -ne $em -and $em.PSObject.Properties['Value']) { $em = $em.Value }
+                # Custom, not DetailedLocalOnly: Mushroom Kingdom's guide scores "Custom error pages"
+                if ([string]$em -match '^Detailed') { Run "site $($site.Name): custom error pages (no detailed errors)" { Set-WebConfigurationProperty -Filter /system.webServer/httpErrors -Name errorMode -Value 'Custom' -PSPath $ps -ErrorAction Stop } }
+            }
+            if ($isWeb) {
+                $de = Get-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -PSPath $ps -ErrorAction SilentlyContinue
+                if ($null -ne $de -and $de.PSObject.Properties['Value']) { $de = $de.Value }
+                if ("$de" -eq 'True') { Run "site $($site.Name): double-escaped addresses refused" { Set-WebConfigurationProperty -Filter /system.webServer/security/requestFiltering -Name allowDoubleEscaping -Value $false -PSPath $ps -ErrorAction Stop } }
+            }
+            if (-not $site.logFile.enabled) { Run "site $($site.Name): logging on" { Set-ItemProperty $ps -Name logFile.enabled -Value $true -ErrorAction Stop } }
+        } catch { Step-Error $_ }
     }
     if (Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue) {
         $srv = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter /system.webServer/httpErrors -Name errorMode -ErrorAction SilentlyContinue
@@ -1716,6 +1813,7 @@ if (-not $KeepWeb -and (Get-Service W3SVC -ErrorAction SilentlyContinue)) {
 # ------------------------------------------------------------------ 12e. browsers
 $chromeExe = @('C:\Program Files\Google\Chrome\Application\chrome.exe','C:\Program Files (x86)\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ }
 if ($chromeExe) {
+    trap { Step-Error $_; continue }
     Step 'Google Chrome policies (chrome://policy to confirm)'
     $cp = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
     Set-Reg $cp 'AdsSettingForIntrusiveAdsSites' 2   # block intrusive ads (scored on a past semifinal)
@@ -1736,19 +1834,22 @@ Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SmartScreenPuaEnabled' 1
 $ffBad = [ordered]@{ 'dom.disable_open_during_load' = 'false'; 'browser.safebrowsing.malware.enabled' = 'false'; 'browser.safebrowsing.phishing.enabled' = 'false'; 'browser.safebrowsing.downloads.enabled' = 'false'; 'xpinstall.whitelist.required' = 'false'; 'security.OCSP.enabled' = '0' }
 $ffRx = '^\s*user_pref\("(' + (($ffBad.Keys | ForEach-Object { [regex]::Escape($_) + '",\s*' + $ffBad[$_] }) -join '|') + ')\s*\)'
 foreach ($pj in @(Get-Item 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\*\prefs.js', 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\*\user.js' -Force -ErrorAction SilentlyContinue)) {
-    $off = @(Get-Content -LiteralPath $pj.FullName -Encoding UTF8 | Where-Object { $_ -match $ffRx }); if (-not $off.Count) { continue }
-    if (Get-Process firefox -ErrorAction SilentlyContinue) { Say "  Firefox is open, so its settings cannot be fixed now: close it and run Harden.ps1 again ($($pj.FullName))" 'Yellow'; continue }
-    $what = ($off | ForEach-Object { ($_ -split '"')[1] }) -join ', '; $pjf = $pj.FullName
-    Run "Firefox: $what back to the safe default in $pjf" {
-        Copy-Item -LiteralPath $pjf (Join-Path $backup "firefox-$($pj.Directory.Name)-$($pj.Name)") -Force -ErrorAction Stop
-        [IO.File]::WriteAllLines($pjf, [string[]]@(Get-Content -LiteralPath $pjf -Encoding UTF8 | Where-Object { $_ -notmatch $ffRx }), (New-Object Text.UTF8Encoding $false))
-    }
+    try {
+        $off = @(Get-Content -LiteralPath $pj.FullName -Encoding UTF8 | Where-Object { $_ -match $ffRx }); if (-not $off.Count) { continue }
+        if (Get-Process firefox -ErrorAction SilentlyContinue) { Say "  Firefox is open, so its settings cannot be fixed now: close it and run Harden.ps1 again ($($pj.FullName))" 'Yellow'; continue }
+        $what = ($off | ForEach-Object { ($_ -split '"')[1] }) -join ', '; $pjf = $pj.FullName
+        Run "Firefox: $what back to the safe default in $pjf" {
+            Copy-Item -LiteralPath $pjf (Join-Path $backup "firefox-$($pj.Directory.Name)-$($pj.Name)") -Force -ErrorAction Stop
+            [IO.File]::WriteAllLines($pjf, [string[]]@(Get-Content -LiteralPath $pjf -Encoding UTF8 | Where-Object { $_ -notmatch $ffRx }), (New-Object Text.UTF8Encoding $false))
+        }
+    } catch { Step-Error $_ }
 }
 Say '  Firefox: check the other settings inside the browser (Settings > Privacy & Security).' 'DarkGray'
 
 # ------------------------------------------------------------------ 13. accounts
 Step 'Built-in accounts and per-user flags'
 if (-not $isDC) {
+    trap { Step-Error $_; continue }
     $guest = Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }
     if ($guest -and $guest.Enabled) { Run "disable Guest account '$($guest.Name)'" { Disable-LocalUser -SID $guest.SID -ErrorAction Stop } }
     $admin = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
@@ -1762,10 +1863,12 @@ if (-not $isDC) {
         Say '  Verify protected sign-ins from a second console before signing out.' 'DarkGray'
     }
 } elseif ($domainOk) {
+    trap { Step-Error $_; continue }
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
     $g = Get-ADUser -Filter * -Properties Enabled | Where-Object { $_.SID.Value -like '*-501' }
     if ($g -and $g.Enabled -and -not $usedAccounts.ContainsKey($g.SamAccountName)) { Run 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
     if (-not $SkipUserFlags) {
+        trap { Step-Error $_; continue }
         $privDn = foreach ($groupName in 'Domain Admins','Enterprise Admins','Schema Admins','Administrators') {
             try { (Get-ADGroup -Identity $groupName -ErrorAction Stop).DistinguishedName }
             catch { Say "  [?] $groupName absent or unreadable. Check AD privileges separately." 'Yellow' }
@@ -1782,7 +1885,8 @@ if (-not $isDC) {
                                                             if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
             if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
             if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-            if ($u.PasswordNeverExpires -and $use -and ($service -or $old)) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
+            if ($u.PasswordNeverExpires -and $use -and ($service -or ($old -and -not $ReviewedPasswordAge))) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
+            elseif ($u.PasswordNeverExpires -and $use -and $old) { Run "AD ${sam}: password expires, and its $($targets.MaximumPasswordAge) days start today" { Start-PasswordDays $sam } }
             elseif ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
             elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
             if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation$(if ($service) { "  ($use; undo if a README service then fails: Set-ADAccountControl '$sam' -TrustedForDelegation `$true)" })" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
@@ -1800,6 +1904,7 @@ if (-not $isDC) {
 }
 
 if ($isDC -and $domainOk) {
+    trap { Step-Error $_; continue }
     Step 'Active Directory: domain-wide settings'
     # Each part has its own error handler, so one refusal (e.g. Access denied) does not skip the rest.
     function Save-DomainValue([string]$what, $value) {
@@ -1811,6 +1916,7 @@ if ($isDC -and $domainOk) {
     Import-Module ActiveDirectory -ErrorAction SilentlyContinue
     $domObj = Get-ADDomain -ErrorAction SilentlyContinue
     if ($domObj) {
+        trap { Step-Error $_; continue }
     & $part 'dsHeuristics' {
         # dsHeuristics character 7 = 2 lets anonymous users run LDAP operations (Beyond Journey's End planted '0000002')
         $dsPath = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
@@ -1845,55 +1951,57 @@ if ($isDC -and $domainOk) {
     $dcOu = "OU=Domain Controllers,$($domObj.DistinguishedName)"
     # Everything below first writes the old value to the backup folder (domain-before-*.xml) and changes only what is clearly wrong for a default GPO.
     foreach ($pair in @(@('31B2F340-016D-11D2-945F-00C04FB984F9', $domObj.DistinguishedName), @('6AC1786C-016F-11D2-945F-00C04FB984F9', $dcOu))) {
-      if ($ageByRefresh -and $pair[0] -like '31B2*') {
-          Hold "repairs of the Default Domain Policy's link, status and filters" 'That policy holds a maximum password age that is not in force yet, and the repair would bring it in. Give the accounts listed above a new password first.'
-          continue
-      }
-      & $part "default GPO {$($pair[0])} status and link" {
-            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue
-            if (-not $gpo) { Say "  GPO {$($pair[0])} is missing - rebuild it with: dcgpofix /target:both (then re-run Harden.ps1)" 'Red'; return }
-            if ([string]$gpo.GpoStatus -ne 'AllSettingsEnabled') { $g2 = $gpo; Run "GPO '$($gpo.DisplayName)': status $($gpo.GpoStatus) -> AllSettingsEnabled" { Save-DomainValue "status $($pair[0])" ([string]$g2.GpoStatus); $g2.GpoStatus = 'AllSettingsEnabled' } }
-            $tgt = $pair[1]
-            $lk = @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks | Where-Object { $_.GpoId -eq $gpo.Id })
-            if (-not $lk.Count) { $g2 = $gpo; Run "link GPO '$($gpo.DisplayName)' to $tgt again" { Save-DomainValue "links $tgt" @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks); New-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
-            elseif (-not $lk[0].Enabled) { $g2 = $gpo; Run "enable the link of GPO '$($gpo.DisplayName)' on $tgt" { Save-DomainValue "links $tgt" $lk; Set-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
-      }
-      & $part "default GPO {$($pair[0])} filters, path, extensions" {
-            # Other ways a default GPO silently stops applying: a WMI filter, its files moved elsewhere, the security
-            # extension missing from its extension list, or Apply permission taken away / denied.
-            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
-            $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
-            $gObj = Get-ADObject -Identity $gDN -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames -ErrorAction Stop
-            $gn = $gpo.DisplayName
-            if ($gObj.gPCWQLFilter) { Run "GPO '$gn': remove WMI filter $($gObj.gPCWQLFilter)" { Save-DomainValue "filter $($pair[0])" ([string]$gObj.gPCWQLFilter); Set-ADObject -Identity $gDN -Clear gPCWQLFilter -ErrorAction Stop } }
-            $stdPath = "\\$($domObj.DNSRoot)\SysVol\$($domObj.DNSRoot)\Policies\{$($pair[0])}"
-            if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $stdPath) { Run "GPO '$gn': files point to $($gObj.gPCFileSysPath) -> $stdPath" { Save-DomainValue "path $($pair[0])" ([string]$gObj.gPCFileSysPath); Set-ADObject -Identity $gDN -Replace @{ gPCFileSysPath = $stdPath } -ErrorAction Stop } }
-            $secCse = '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]'   # Security Settings extension + its editor
-            $ext = [string]$gObj.gPCMachineExtensionNames
-            if ($ext -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') {
-                $pairs = @([regex]::Matches($ext, '\[[^\]]+\]') | ForEach-Object { $_.Value }) + $secCse | Sort-Object -Unique
-                $newExt = $pairs -join ''
-                Run "GPO '$gn': security settings extension missing from gPCMachineExtensionNames - added (without it the GPO's password policy and user rights are skipped)" { Save-DomainValue "extensions $($pair[0])" $ext; Set-ADObject -Identity $gDN -Replace @{ gPCMachineExtensionNames = $newExt } -ErrorAction Stop }
-            }
-      }
-      & $part "default GPO {$($pair[0])} permissions" {
-            $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
-            $gn = $gpo.DisplayName
-            $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
-            $perm = Get-GPPermission -Guid $gpo.Id -TargetName 'Authenticated Users' -TargetType Group -ErrorAction SilentlyContinue
-            if (-not $perm -or [string]$perm.Permission -notmatch 'GpoApply|GpoEdit') { $g2 = $gpo; Run "GPO '$gn': give Authenticated Users Read + Apply again (security filtering removed it)" { Save-DomainValue "permissions $($pair[0])" (Get-Acl -Path "AD:$gDN" -ErrorAction Stop).Sddl; Set-GPPermission -Guid $g2.Id -TargetName 'Authenticated Users' -TargetType Group -PermissionLevel GpoApply -ErrorAction Stop | Out-Null } }
-            $applyGuid = 'edacfd8f-ffb3-11d1-b41d-00a0c968f939'
-            $gAcl = Get-Acl -Path "AD:$gDN" -ErrorAction Stop
-            $denies = @($gAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ($_.ObjectType.ToString() -eq $applyGuid -or [string]$_.ActiveDirectoryRights -match 'GenericAll|GenericRead|ReadProperty') })
-            # Only a Deny that hits the domain controller itself stops the policy. A Deny for some user group is left for you to judge.
-            $hits = { param($id) $s = try { $id.Translate([Security.Principal.SecurityIdentifier]).Value } catch { "$id" }; $s -match '^(S-1-1-0|S-1-5-11|S-1-5-9|S-1-5-21-[\d-]+-(515|516))$' -or "$id" -match "\\$([regex]::Escape($env:COMPUTERNAME))\`$$" }
-            foreach ($d in @($denies | Where-Object { -not (& $hits $_.IdentityReference) })) { Say "  [?] GPO '$gn' has a Deny entry for $($d.IdentityReference.Value). It does not stop this DC. Check it in gpmc.msc > Delegation > Advanced." 'Yellow' }
-            $denies = @($denies | Where-Object { & $hits $_.IdentityReference })
-            if ($denies.Count) {
-                $who = ($denies | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique) -join ', '
-                Run "GPO '$gn': remove Deny entries for $who (they stop the GPO from applying)" { Save-DomainValue "permissions $($pair[0])" $gAcl.Sddl; foreach ($d in $denies) { [void]$gAcl.RemoveAccessRuleSpecific($d) }; Set-Acl -Path "AD:$gDN" -AclObject $gAcl -ErrorAction Stop }
-            }
-      }
+        try {
+          if ($ageByRefresh -and $pair[0] -like '31B2*') {
+              Hold "repairs of the Default Domain Policy's link, status and filters" 'That policy holds a maximum password age that is not in force yet, and the repair would bring it in. Give the accounts listed above a new password first.'
+              continue
+          }
+          & $part "default GPO {$($pair[0])} status and link" {
+                $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue
+                if (-not $gpo) { Say "  FAILED: GPO {$($pair[0])} is missing - rebuild it with: dcgpofix /target:both (then re-run Harden.ps1)" 'Red'; return }
+                if ([string]$gpo.GpoStatus -ne 'AllSettingsEnabled') { $g2 = $gpo; Run "GPO '$($gpo.DisplayName)': status $($gpo.GpoStatus) -> AllSettingsEnabled" { Save-DomainValue "status $($pair[0])" ([string]$g2.GpoStatus); $g2.GpoStatus = 'AllSettingsEnabled' } }
+                $tgt = $pair[1]
+                $lk = @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks | Where-Object { $_.GpoId -eq $gpo.Id })
+                if (-not $lk.Count) { $g2 = $gpo; Run "link GPO '$($gpo.DisplayName)' to $tgt again" { Save-DomainValue "links $tgt" @((Get-GPInheritance -Target $tgt -ErrorAction Stop).GpoLinks); New-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+                elseif (-not $lk[0].Enabled) { $g2 = $gpo; Run "enable the link of GPO '$($gpo.DisplayName)' on $tgt" { Save-DomainValue "links $tgt" $lk; Set-GPLink -Guid $g2.Id -Target $tgt -LinkEnabled Yes -ErrorAction Stop | Out-Null } }
+          }
+          & $part "default GPO {$($pair[0])} filters, path, extensions" {
+                # Other ways a default GPO silently stops applying: a WMI filter, its files moved elsewhere, the security
+                # extension missing from its extension list, or Apply permission taken away / denied.
+                $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
+                $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
+                $gObj = Get-ADObject -Identity $gDN -Properties gPCWQLFilter, gPCFileSysPath, gPCMachineExtensionNames -ErrorAction Stop
+                $gn = $gpo.DisplayName
+                if ($gObj.gPCWQLFilter) { Run "GPO '$gn': remove WMI filter $($gObj.gPCWQLFilter)" { Save-DomainValue "filter $($pair[0])" ([string]$gObj.gPCWQLFilter); Set-ADObject -Identity $gDN -Clear gPCWQLFilter -ErrorAction Stop } }
+                $stdPath = "\\$($domObj.DNSRoot)\SysVol\$($domObj.DNSRoot)\Policies\{$($pair[0])}"
+                if ($gObj.gPCFileSysPath -and $gObj.gPCFileSysPath -ne $stdPath) { Run "GPO '$gn': files point to $($gObj.gPCFileSysPath) -> $stdPath" { Save-DomainValue "path $($pair[0])" ([string]$gObj.gPCFileSysPath); Set-ADObject -Identity $gDN -Replace @{ gPCFileSysPath = $stdPath } -ErrorAction Stop } }
+                $secCse = '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]'   # Security Settings extension + its editor
+                $ext = [string]$gObj.gPCMachineExtensionNames
+                if ($ext -notmatch '827D319E-6EAC-11D2-A4EA-00C04F79F83A') {
+                    $pairs = @([regex]::Matches($ext, '\[[^\]]+\]') | ForEach-Object { $_.Value }) + $secCse | Sort-Object -Unique
+                    $newExt = $pairs -join ''
+                    Run "GPO '$gn': security settings extension missing from gPCMachineExtensionNames - added (without it the GPO's password policy and user rights are skipped)" { Save-DomainValue "extensions $($pair[0])" $ext; Set-ADObject -Identity $gDN -Replace @{ gPCMachineExtensionNames = $newExt } -ErrorAction Stop }
+                }
+          }
+          & $part "default GPO {$($pair[0])} permissions" {
+                $gpo = Get-GPO -Guid $pair[0] -ErrorAction SilentlyContinue; if (-not $gpo) { return }
+                $gn = $gpo.DisplayName
+                $gDN = "CN={$($pair[0])},CN=Policies,CN=System,$($domObj.DistinguishedName)"
+                $perm = Get-GPPermission -Guid $gpo.Id -TargetName 'Authenticated Users' -TargetType Group -ErrorAction SilentlyContinue
+                if (-not $perm -or [string]$perm.Permission -notmatch 'GpoApply|GpoEdit') { $g2 = $gpo; Run "GPO '$gn': give Authenticated Users Read + Apply again (security filtering removed it)" { Save-DomainValue "permissions $($pair[0])" (Get-Acl -Path "AD:$gDN" -ErrorAction Stop).Sddl; Set-GPPermission -Guid $g2.Id -TargetName 'Authenticated Users' -TargetType Group -PermissionLevel GpoApply -ErrorAction Stop | Out-Null } }
+                $applyGuid = 'edacfd8f-ffb3-11d1-b41d-00a0c968f939'
+                $gAcl = Get-Acl -Path "AD:$gDN" -ErrorAction Stop
+                $denies = @($gAcl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ($_.ObjectType.ToString() -eq $applyGuid -or [string]$_.ActiveDirectoryRights -match 'GenericAll|GenericRead|ReadProperty') })
+                # Only a Deny that hits the domain controller itself stops the policy. A Deny for some user group is left for you to judge.
+                $hits = { param($id) $s = try { $id.Translate([Security.Principal.SecurityIdentifier]).Value } catch { "$id" }; $s -match '^(S-1-1-0|S-1-5-11|S-1-5-9|S-1-5-21-[\d-]+-(515|516))$' -or "$id" -match "\\$([regex]::Escape($env:COMPUTERNAME))\`$$" }
+                foreach ($d in @($denies | Where-Object { -not (& $hits $_.IdentityReference) })) { Say "  [?] GPO '$gn' has a Deny entry for $($d.IdentityReference.Value). It does not stop this DC. Check it in gpmc.msc > Delegation > Advanced." 'Yellow' }
+                $denies = @($denies | Where-Object { & $hits $_.IdentityReference })
+                if ($denies.Count) {
+                    $who = ($denies | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique) -join ', '
+                    Run "GPO '$gn': remove Deny entries for $who (they stop the GPO from applying)" { Save-DomainValue "permissions $($pair[0])" $gAcl.Sddl; foreach ($d in $denies) { [void]$gAcl.RemoveAccessRuleSpecific($d) }; Set-Acl -Path "AD:$gDN" -AclObject $gAcl -ErrorAction Stop }
+                }
+          }
+        } catch { Step-Error $_ }
     }
     }
     & $part 'SYSVOL and NETLOGON share permissions' {
@@ -2012,6 +2120,7 @@ if ($isDC -and $domainOk) {
 # below (King Arthur's Castle planted "ignore severe/high/moderate threats" for Defender this way). Make that file agree.
 $lpol = Join-Path $env:windir 'System32\GroupPolicy\Machine\Registry.pol'
 if (Test-Path -LiteralPath $lpol) {
+    trap { Step-Error $_; continue }
     Step 'Local Group Policy (gpedit.msc) values that would undo these settings'
     try { $lch = @(Repair-PolFile $lpol) }
     catch { $lch = @(); Say "  FAILED: the local Registry.pol could not be read ($($_.Exception.Message)), so it was left alone. Look at it in gpedit.msc." 'Red' }
@@ -2030,20 +2139,23 @@ if (Test-Path -LiteralPath $lpol) {
 # ------------------------------------------------------------------ done
 Step 'Finish'
 if (-not $DryRun) {
+    trap { Step-Error $_; continue }
     if ($ageByRefresh) { Hold 'the policy refresh (gpupdate)' 'It would bring in the maximum password age that is held back above. Windows also refreshes by itself within hours, so give those accounts a new password soon.' }
     else {
         Run 'gpupdate /force' { $code = Invoke-Native { 'n','n' | gpupdate /force }; if ($code) { throw "gpupdate exit $code" } }
         Repair-AfterPolicy
-        Run 'restore audit policy after refresh' $applyAudit
+        if ($auditSaved) { Run 'restore audit policy after refresh' $applyAudit }
     }
     if ($script:fwReboot) { Say '  The firewall state can be checked after the reboot.' 'Yellow' }
     elseif ($fwOn.Count) { Run "verify effective firewall state ($($fwOn -join ', '))" { Confirm-InboundProtection $fwHeld } }
     if ($isDC -and $domainOk -and -not $ageByRefresh) {
+        trap { Step-Error $_; continue }
         # Check the domain password policy really took effect. If not, say why (gpresult lists filtered-out GPOs with the reason).
         $null = Invoke-Native { secedit /export /cfg "$backup\secpol-after.inf" /areas SECURITYPOLICY /quiet }
         $minLen = (Select-String -Path "$backup\secpol-after.inf" -Pattern '^\s*MinimumPasswordLength\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1).Matches.Groups[1].Value
         if (-not $minLen) { Say '  FAILED: the domain password policy in force could not be read. Check it with: net accounts /domain' 'Red' }
         elseif ([int]$minLen -ne $minLength) {
+            trap { Step-Error $_; continue }
             Say "  WARNING: the domain still has minimum password length $minLen after gpupdate (wanted $minLength), so the Default Domain Policy is not being applied." 'Yellow'
             # The GPO file is right but Windows could not apply it. Write the same values straight into the domain, so they count now.
             Run 'set the same password and lockout policy directly on the domain' {
@@ -2078,6 +2190,7 @@ if (-not $DryRun) {
     $expiredNow = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
     foreach ($n in $expiredNow) { if ($expiredBefore -notcontains $n) { Say "  FAILED: the password of $n ($($usedAccounts[$n])) counts as expired now. Give it a new one, also where it is saved." 'Red' } }
     if ($webBefore.Count) {
+        trap { Step-Error $_; continue }
         # A running worker process keeps its old sign-in, so start fresh ones: this is what happens after a restart
         foreach ($ap in Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue | Where-Object { [string]$_.State -eq 'Started' }) {
             $who = ("$($ap.processModel.userName)" -split '\\')[-1]
@@ -2098,4 +2211,5 @@ if (-not $DryRun) {
     if ($script:failures) { Say "FAILED: $script:failures step(s). The others ran. Search the log for FAILED." 'Red'; exit 1 }
     if ($script:held.Count) { exit 2 }
 }
+if ($script:failures) { exit 1 }
 exit 0

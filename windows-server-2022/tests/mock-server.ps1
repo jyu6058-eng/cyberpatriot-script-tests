@@ -47,7 +47,7 @@ $engineUserRx = '^reserved$'
 function Get-CimInstance { @{Name='SMTP'; StartName='.\mail'} }
 function Get-LocalUser { $identitySet }
 function Get-ScheduledTask {
-    if ($script:unreadable) { throw 'mock task inventory failure' }
+    if ($script:taskFault) { throw 'mock task inventory failure' }
     @{TaskName='Night job'; Principal=@{ LogonType='Password'; UserId=$taskUser.SID.Value }}
 }
 function Get-Item {
@@ -74,22 +74,32 @@ if ($CompareBaseline) {
     }
     'BASELINE 784bff5: reproduced false success, missed task principal and missed short name (synthetic)'
 }
-foreach ($def in Select-Helper $users @('Read-Roster','Get-LookAlike','Get-AppUse','Ask','Change','Test-Member','Remove-AdminSafely','Get-MembersChecked','Save-Candidate','New-StrongPassword','Add-Unresolved','New-IdentityIndex','Add-Identity','Get-UsedAccounts')) { . ([scriptblock]::Create($def)) }
+foreach ($def in Select-Helper $users @('Read-Roster','Test-AboutAdmins','Get-LookAlike','Get-AppUse','Ask','Change','Test-Member','Remove-AdminSafely','Get-MembersChecked','Save-Candidate','New-StrongPassword','Add-Unresolved','New-IdentityIndex','Add-Identity','Get-UsedAccounts')) { . ([scriptblock]::Create($def)) }
 foreach ($def in Select-Helper $hard @('Hold','Get-AgeRisks','Test-AgeHold','Test-RefreshBringsAge','Get-PolicyNumber','Get-PolicyTargets','Test-WindowsOwnPort','Get-ActiveProfiles','Get-RecoveryPolicy','Get-StricterValue','Get-Coverage','Get-FirewallDecision','Get-EffectiveProfiles','Confirm-InboundProtection','Test-FirewallPlan','Request-Registry','Set-Reg','Remove-RegValue','Matches-Registry','Write-Registry','Repair-AfterPolicy','Run','Assert-Backup')) { . ([scriptblock]::Create($def)) }
 foreach ($def in Select-Helper $audit @('Test-ReplicationGrant','Test-ExpectedReplicationIdentity','Get-ReviewedGroup','Skip-Check','Get-SafeLine','Add-Source','Limit-Output')) { . ([scriptblock]::Create($def)) }
 foreach ($def in Select-Helper $clean @('Get-ProtectedRule','Get-RuleReviewReason','Test-RuleState','Get-KeepWord')) { . ([scriptblock]::Create($def)) }
 
 # The inputs are synthetic examples. The expectations below never go to the scripts.
 $intro = "[admins]`nkori`n[users]`n"
-$manual = @('', 'Only approved personnel', "[users]`nari", "[admins]`nkori", ($intro+'none'+"`nari"),
-    ($intro+'Staff'), ($intro+'Technicians'), ($intro+'Amy Lee'), ($intro+"ari`nEveryone in accounting"),
-    ($intro+"ari`nProhibited Software:`nGames"), ($intro+'ari (no longer works here)'), ($intro+'ari (admin)'),
-    ($intro+"ari`nAuthorized Users on this server:`njo"), ($intro+"ari (see the note"))
+$manual = @('', 'Only approved personnel', "[users]`nari", "[admins]`nkori", ($intro+'Staff'), ($intro+'Technicians'), ($intro+'Amy Lee'),
+    ($intro+"ari`nEveryone in accounting"), ($intro+'ari (no longer works here)'), "Everyone in IT may sign in`n$($intro)ari")
 $i = 0
 foreach ($inputText in $manual) {
     $roster = Read-Roster $inputText; $i++
-    Assert-Case ($roster.Issues.Count -gt 0) "ambiguous/missing/conflicting roster $i"
+    Assert-Case ($roster.HoldUnlisted -and $roster.Issues.Count) "the list may not name everybody $i"
 }
+# One odd line in a list that names people: it is reported with its number and holds back nothing else
+$i = 0
+foreach ($c in @(("The accounts of this server`n$($intro)ari"),'line 1'), @(($intro+"none`nari"),'none'), @(($intro+"ari`nProhibited Software:`nGames"),'line 5'), @(($intro+'ari (not an admin)'),''), @(($intro+"ari (see the note`nli"),'line 4'),
+                 @(($intro+"ari`nOther people on this server:`njo"),'line 5'), @(($intro+"ari (fired? he`nis back since May)`nli"),'line 4'), @(($intro+"ari`nzed (former)"),'line 5')) {
+    $r = Read-Roster $c[0]; $i++
+    Assert-Case (-not $r.HoldUnlisted -and -not $r.HoldAdmins -and -not $r.Issues.Count) "odd line $i holds back the whole run: $($r.Issues -join '; ')"
+    Assert-Case (-not $c[1] -or ("$($r.Notes)" -match $c[1])) "odd line $i is not named by number: $($r.Notes -join '; ')"
+    Assert-Case (($r.Admins -join ',') -ceq 'kori') "odd line $i changed the administrators"
+}
+Assert-Case (((Read-Roster ($intro+"ari (see the note`nli")).Users -join ',') -ceq 'ari,li') 'a note that is never closed swallows the list'
+$r = Read-Roster ($intro+"ari`nzed (former)`nmo (admin)")
+Assert-Case (($r.Users -join ',') -ceq 'ari,mo' -and $r.Maybe -contains 'zed' -and $r.Doubt -contains 'mo') 'an unclear comment holds back only that person'
 # These lists name everybody. One odd line is reported and the rest is used, as in 784bff5.
 $people = @([pscustomobject]@{Name='alee';Display='Amy Lee'}, [pscustomobject]@{Name='maximilian.longsurna';Display=''}, [pscustomobject]@{Name='ari';Display=''})
 $r = Read-Roster ($intro+"ari (do not remove)`nAmy Lee`nmaximilian.longsurname`n[users]`ntom, uma`n[group Finance]`nclaire`n[admins]`nzed") $people
@@ -98,8 +108,8 @@ Assert-Case ($r.Groups['Finance'] -contains 'claire' -and ($r.Notes -match 'Fina
 $r = Read-Roster ($intro+"kori`nari`nJo Unknown") $people
 Assert-Case (-not $r.Issues.Count -and ($r.Users -join ',') -ceq 'ari' -and $r.Maybe -contains 'Jo Unknown') 'a name in both lists is an administrator, an unknown person is a note'
 $r = Read-Roster "[admins]`nkori`n[users]`nAll staff" $people
-Assert-Case ($r.Issues.Count -and $r.UsersOnly -and $r.Admins -contains 'kori') 'a role in the list of standard users leaves the administrators usable'
-foreach ($bad in "[admins]`nAll staff`n[users]`nari", "[users]`nari", '') { $r = Read-Roster $bad $people; Assert-Case ($r.Issues.Count -and -not $r.UsersOnly) 'trouble with the administrators is not a trouble of the users only' }
+Assert-Case ($r.HoldUnlisted -and -not $r.HoldAdmins -and $r.Admins -contains 'kori' -and $r.Issues[0] -match 'line 4') 'a role in the list of standard users leaves the administrators usable'
+foreach ($bad in "[admins]`nAll staff`n[users]`nari", "[users]`nari", '') { $r = Read-Roster $bad $people; Assert-Case ($r.HoldUnlisted -and $r.HoldAdmins) 'trouble with the administrators is not a trouble of the users only' }
 $r = Read-Roster "Authorized Administrators (user:password):`nkori:sample`nAuthorized Users:`n$([char]0x2022) Jos$([char]233)`n+ li`nCompetition Guidelines`nignore"
 Assert-Case (!$r.Issues.Count -and $r.Admins[0] -ceq 'kori' -and ($r.Users -join ',') -ceq "Jos$([char]233),li") 'UTF8 bullets, credential column and footer'
 Assert-Case (-not (Read-Roster ($intro+'none')).Issues.Count) 'explicit empty standard list'
@@ -146,9 +156,10 @@ Assert-Case (($events -join ',') -eq 'join,remove') 'demote after verification o
 $used = Get-UsedAccounts
 foreach ($key in 'kori','mail','night','kiosk','web') { Assert-Case ($used.ContainsKey($key)) "protect $key" }
 Assert-Case ($used.night -like '*scheduled task*') 'saved task SID'
-$script:unreadable = $true
-try { Get-UsedAccounts; throw 'fail-open' } catch { Assert-Case ("$_" -match 'inventory failure') 'unreadable task inventory' }
-$script:unreadable = $false
+$script:taskFault = $true
+$part = Get-UsedAccounts
+Assert-Case ("$($script:unreadable)" -match 'scheduled tasks .*inventory failure' -and $part.ContainsKey('mail') -and $part.ContainsKey('web') -and $part.ContainsKey('kori') -and -not $part.ContainsKey('night')) 'an unreadable task list is reported and the other sources still protect their accounts'
+$script:taskFault = $false
 $identityIndex = New-IdentityIndex $identitySet @('.','LAB')
 $map = @{}; Add-Identity $map 'LAB\mail' 'service'
 Assert-Case ($map.mail -eq 'service') 'qualified local alias'
@@ -335,7 +346,7 @@ Assert-Case ($audit.Extent.Text -notmatch '\$gppKey|password .\$plain|plain text
 Assert-Case ($audit.Extent.Text -notmatch '(command|arguments|address|content) omitted') 'commands, arguments and paths are shown'
 Assert-Case ($users.Extent.Text -notmatch 'AsPlainText|CP-new-passwords|OfferAll') 'no bulk account operation or plaintext export'
 Assert-Case ($hard.Extent.Text.IndexOf('$risks = @(Get-AgeRisks') -lt $hard.Extent.Text.IndexOf('secedit /configure /db $dbPath')) 'age check must precede policy'
-Assert-Case ($hard.Extent.Text -notmatch '-DefaultOutboundAction Allow') 'no outbound weakening'
+Assert-Case ($hard.Extent.Text -match 'Set-NetFirewallProfile[^\r\n]+-DefaultOutboundAction Allow') 'a planted block of outgoing traffic goes, as in main'
 foreach ($def in Select-Helper $hard @('Compare-WebAnswers')) { . ([scriptblock]::Create($def)) }
 $baselineSites = @{shop=@{Code=200}; info=@{Code=301}; restricted=@{Code=403}}
 foreach ($status in 0,401,500) {

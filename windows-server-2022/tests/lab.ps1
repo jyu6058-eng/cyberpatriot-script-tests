@@ -66,7 +66,7 @@ function Test-Closed([string]$text, [string[]]$allowTypes = @()) {
             }
             if ($name -in $script:labSafe -or $inner[$name] -or $seen[$name]) { continue }
             $seen[$name] = $true
-            $cmd = Get-Command -Name $name -CommandType Function, Alias -ErrorAction SilentlyContinue | Select-Object -First 1
+            $cmd = Microsoft.PowerShell.Core\Get-Command -Name $name -CommandType Function, Alias -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($cmd -and $cmd.CommandType -eq 'Alias' -and $cmd.Definition -in $script:labSafe) { continue }
             if (-not $cmd -or $cmd.CommandType -ne 'Function' -or $cmd.Module) { throw "BENCH: the section reaches the real command '$name'. Add a stand-in." }
             if ($script:labStandIns -contains $name) { continue }   # a stand-in may use real commands on the bench's own folder

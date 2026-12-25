@@ -43,9 +43,12 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-# An error that stops the script must also set the exit code: a caller in the same window would otherwise see the 0 of an earlier command.
+# An unexpected error costs only the step it happened in. It is shown and counted (exit code 1), and the next step runs.
+$script:started = $false
 trap {
-    if ($_.Exception.WasThrownFromThrowStatement -or "$($_.InvocationInfo.Line)" -match '-ErrorAction Stop') { Write-Host "STOPPED: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+    if (-not $script:started) { Write-Host "STOPPED: $($_.Exception.Message) Nothing was changed." -ForegroundColor Red; exit 1 }
+    Failed-Check "this step stopped early (line $($_.InvocationInfo.ScriptLineNumber)): $($_.Exception.Message)"
+    continue
 }
 $ProgressPreference = 'SilentlyContinue'
 if (-not [Environment]::Is64BitProcess) { Write-Host 'Use 64-bit Windows PowerShell.' -ForegroundColor Red; exit 1 }
@@ -62,6 +65,7 @@ function Done-It([string]$t) { $script:done++; Say "    done: $t" 'Green' }
 function Failed-It([string]$t) { $script:failed++; Say "    FAILED: $t" 'Red' }
 function Failed-Check([string]$t) { $script:unknown++; Say "  [!] $t (check incomplete)" 'Yellow' }
 function Yes([string]$q) { return ((Read-Host "  $q [y/N]") -match '^\s*y') }
+$script:started = $true
 
 # ---------------------------------------------------------------- apps
 function ConvertTo-Ver([string]$v) { try { $p = @(($v -replace '[^\d.].*$', '') -split '\.' | Where-Object { $_ -ne '' }); while ($p.Count -lt 4) { $p += '0' }; return [version]($p[0..3] -join '.') } catch { return $null } }
@@ -127,12 +131,14 @@ if (-not $SkipApps) {
     Step 'APPS: Firefox and Thunderbird'
     $apps = @(Get-MozillaApp); if (-not $apps.Count) { Say '    neither is installed' 'Green' }
     foreach ($a in $apps) {
-        if ($a.Version -notmatch '^\d+(\.\d+)+(esr)?$') { Failed-Check "unrecognized $($a.App) version in $($a.Dir). Review manually"; continue }
-        $new = ''; try { $new = Get-Newest $a.App $a.Esr } catch { Failed-Check "could not ask Mozilla for the newest $($a.App): $($_.Exception.Message)"; continue }
-        $label = "$($a.App)$(if ($a.Esr) { ' ESR' }) $($a.Version)"
-        if ((ConvertTo-Ver $a.Version) -ge (ConvertTo-Ver $new)) { Say "    $label is up to date   ($($a.Dir))" 'Green'; continue }
-        $script:old++; Say "  [!] $label is old, the newest is $new   ($($a.Dir))" 'Yellow'
-        if ($Apply) { if (Yes "Update $($a.App) to ${new}?") { Update-MozillaApp $a $new } else { $script:declined++ } }
+        try {
+            if ($a.Version -notmatch '^\d+(\.\d+)+(esr)?$') { Failed-Check "unrecognized $($a.App) version in $($a.Dir). Review manually"; continue }
+            $new = ''; try { $new = Get-Newest $a.App $a.Esr } catch { Failed-Check "could not ask Mozilla for the newest $($a.App): $($_.Exception.Message)"; continue }
+            $label = "$($a.App)$(if ($a.Esr) { ' ESR' }) $($a.Version)"
+            if ((ConvertTo-Ver $a.Version) -ge (ConvertTo-Ver $new)) { Say "    $label is up to date   ($($a.Dir))" 'Green'; continue }
+            $script:old++; Say "  [!] $label is old, the newest is $new   ($($a.Dir))" 'Yellow'
+            if ($Apply) { if (Yes "Update $($a.App) to ${new}?") { Update-MozillaApp $a $new } else { $script:declined++ } }
+        } catch { Failed-Check "$($a.App) in $($a.Dir): $($_.Exception.Message)" }
     }
 
     Step 'OTHER PROGRAMS: update these by hand (Help > About, or the maker''s own site)'
@@ -237,17 +243,20 @@ function Invoke-WindowsUpdates {
             $server = if ([uri]::TryCreate([string]$pol.WUServer, 'Absolute', [ref]$uri) -and $uri.Scheme -in 'http','https') { $uri.Host } else { 'missing or invalid address' }
             Say "  [?] WSUS ($server). Review WUServer in $wu and UseWUServer in $wu\AU against the README. This script requests Microsoft directly and leaves policy unchanged." 'Yellow'
         }
+        # Name everything that blocks the search, not only the first reason
+        $blocked = $false
         foreach ($n in 'DisableWindowsUpdateAccess', 'DoNotConnectToWindowsUpdateInternetLocations') {
-            if ($pol.$n -eq 1) { Failed-Check "the policy $n blocks Windows Update. Check the README and update policy"; return }
+            if ($pol.$n -eq 1) { Failed-Check "the policy $n blocks Windows Update. Check the README and update policy"; $blocked = $true }
         }
-        foreach ($n in 'wuauserv', 'BITS', 'UsoSvc') {
-            $s = Get-Service $n -ErrorAction SilentlyContinue
-            if (-not $s) { Failed-Check "the service $n is missing or inaccessible"; return }
-            if ("$($s.StartType)" -eq 'Disabled') {
-                if (-not $Apply) { Failed-Check "the service $n is Disabled. -Apply sets it to Manual"; return }
-                Set-Service $n -StartupType Manual -ErrorAction Stop
-                Say "    $n was Disabled, now Manual"
-            }
+        $services = @('wuauserv', 'BITS', 'UsoSvc' | ForEach-Object { [pscustomobject]@{ Name = $_; Service = Get-Service $_ -ErrorAction SilentlyContinue } })
+        foreach ($s in $services) {
+            if (-not $s.Service) { Failed-Check "the service $($s.Name) is missing or inaccessible"; $blocked = $true }
+            elseif ("$($s.Service.StartType)" -eq 'Disabled' -and ($blocked -or -not $Apply)) { Failed-Check "the service $($s.Name) is Disabled. -Apply sets it to Manual"; $blocked = $true }
+        }
+        if ($blocked) { return }
+        foreach ($s in $services | Where-Object { "$($_.Service.StartType)" -eq 'Disabled' }) {
+            Set-Service $s.Name -StartupType Manual -ErrorAction Stop
+            Say "    $($s.Name) was Disabled, now Manual"
         }
         if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) { $script:restart = $true; Say '  [?] Windows is waiting for a restart. Restart first: until then it may refuse updates.' 'Yellow' }
         $session = New-Object -ComObject Microsoft.Update.Session

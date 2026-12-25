@@ -45,9 +45,18 @@ If one step could do harm, the script leaves out only that step, prints `HELD BA
 | Harden | The maximum password age, if somebody's password is already older | Give the accounts it names a new password and run Harden again, or answer `y`. |
 | Harden | The firewall for a network that is in use, if a running program has no rule for it | Add a rule, or answer `y`. `y` is the usual answer on a practice image. |
 | Harden | Domain settings on a domain controller, if you answered `server` | Run it again and answer `y`. |
+| Harden | The password policy or the audit policy, if its old settings could not be saved | Read the reason, then run Harden again. |
 | Users | Turning off or deleting unlisted people, if the README names only a role ("all help desk staff") | Compare the accounts by hand. |
+| Users | What an unclear line in `users.txt` could change. The message gives the line number. | Correct the line and run it again. |
+| Users | Deleting people and giving new passwords, if Windows does not say which accounts its services, tasks or web sites use. Turning an account off is still offered. | Read the reason, then run it again. |
+| Cleanup | A firewall rule that a needed service may use. A rule for a program in a temporary, public or user folder, or for a shell, is always offered. | Look at the rule by hand. |
 
-Accounts that a service, a scheduled task or a web site signs in with are named, but Users never offers to change them.
+If something unexpected goes wrong, only that step, account or item is skipped. It is counted, and the exit code is then 1.
+
+Accounts that a service, a web site or a scheduled task with a saved password signs in with are named, and Users never
+offers to turn them off, delete them or change their password. If the README lists such a person, Users still offers to
+turn the account on or to make it an administrator, and says what uses it. The account Windows signs in with by itself
+can get a new password, because Harden turns that sign-in off.
 
 ### Runs without a person
 

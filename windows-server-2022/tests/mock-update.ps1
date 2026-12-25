@@ -91,6 +91,10 @@ Check ($status -eq 1 -and !$calls.Count -and $report -match 'PREVIEW ONLY:.*coul
 Reset-Case
 $policy.DoNotConnectToWindowsUpdateInternetLocations = 1; $service = 'Disabled'; Run-Case
 Check ($status -eq 1 -and !$calls.Count -and $report -match 'policy .* blocks.*INCOMPLETE:.*unknown') 'policy blocks before service changes'
+Check ($report -match 'the policy DoNotConnect\w+ blocks' -and @($log -match 'the service (wuauserv|BITS|UsoSvc) is Disabled').Count -eq 3) 'every reason is named'
+Reset-Case
+$Apply = $false; $policy.DisableWindowsUpdateAccess = 1; $policy.DoNotConnectToWindowsUpdateInternetLocations = 1; Run-Case
+Check ($status -eq 1 -and $report -match 'the policy DisableWindowsUpdateAccess blocks' -and $report -match 'the policy DoNotConnect\w+ blocks') 'the second policy is hidden behind the first'
 Reset-Case
 $policy.WUServer = 'https://updates.invalid:8531/private-path'; $auPolicy.UseWUServer = 1
 $search.Updates = @((New-Offer 'Hidden fix' $true),$category); Run-Case

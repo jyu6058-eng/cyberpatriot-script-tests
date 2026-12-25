@@ -24,7 +24,7 @@ function New-World {
         policy = @('[System Access]','MinimumPasswordAge = 0','MaximumPasswordAge = 42','MinimumPasswordLength = 0','PasswordHistorySize = 0','LockoutBadCount = 0','ResetLockoutCount = 30','LockoutDuration = 30')
         users = @(); services = @(@{ Name='Spooler'; StartName='LocalSystem' }); tasks = @(@{ TaskName='t'; Principal=@{ LogonType='S4U'; UserId='SYSTEM' } }); iis = @{}; expired = @()
         profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
-        active = @('Public'); listeners = @(); rules = @(); svc = @{ MpsSvc='Running'; BFE='Running' }
+        active = @('Public'); listeners = @(); rules = @(); svc = @{ MpsSvc='Running'; BFE='Running' }; start = @{}; deps = @{}; missing = @(); sfcWorks = $false
     }
 }
 function New-User([string]$name, [int]$rid, [int]$age = 4) {
@@ -35,6 +35,7 @@ $hardenStandIns = {
     function Write-Host { $script:out.Add("$args") }
     function Read-Host { param($p) $script:asked.Add("$p"); if ($null -eq $script:reply) { throw 'mock: nobody is there' }; $script:reply }
     function Get-Item { param($LiteralPath, $ErrorAction)
+        if ($script:world.breakItem -and "$LiteralPath" -like "*$($script:world.breakItem)") { throw 'mock: odd error' }
         if (-not $script:world.reg.ContainsKey("$LiteralPath")) { return [pscustomobject]@{ Length = 10 } | Add-Member ScriptMethod GetValue { $(if ($args.Count -gt 1) { $args[1] }) } -PassThru }
         $k = [pscustomobject]@{ P = "$LiteralPath" }
         $k | Add-Member ScriptMethod GetValue { $v = $script:world.reg[$this.P]; if ($v.ContainsKey($args[0])) { $v[$args[0]] } elseif ($args.Count -gt 1) { $args[1] } }
@@ -52,6 +53,8 @@ $hardenStandIns = {
     function New-Item { param($Path, $ItemType, [switch]$Force, $ErrorAction) if ("$Path" -like 'HK*') { $script:world.reg["$Path"] = @{} } }
     function Test-Path { param($LiteralPath, $ErrorAction)
         if ("$LiteralPath" -like 'HK*') { return $script:world.reg.ContainsKey("$LiteralPath") }
+        if ("$LiteralPath" -like "$env:SystemRoot\*.*" -and "$LiteralPath" -notlike '*audit.csv') { return (Split-Path $LiteralPath -Leaf) -notin $script:world.missing }
+        if ("$LiteralPath" -like '*secpol-before.inf') { return $script:world.missing -notcontains 'secedit.exe' }
         if ("$LiteralPath" -like '*firewall-before.wfw') { return -not $script:world.exportFails }
         if ("$LiteralPath" -like '*firewall-before.reg') { return -not $script:world.regExportFails }
         if ("$LiteralPath" -like '*audit.csv' -or "$LiteralPath" -like '*mpssvc-before.reg') { return $false }
@@ -93,14 +96,16 @@ $hardenStandIns = {
     function Add-Content { }
     function Set-Content { param($LiteralPath, $Encoding, [Parameter(ValueFromPipeline)]$Value) begin { $a = @() } process { $a += $Value } end { $script:world["file:$(Split-Path $LiteralPath -Leaf)"] = $a -join "`n" } }
     function Get-Content { param($LiteralPath, $ErrorAction) if ("$LiteralPath" -like '*secpol-before.inf') { $script:world.policy } }
-    function secedit { $script:events.Add("secedit $args"); $global:LASTEXITCODE = 0 }
-    function auditpol { $global:LASTEXITCODE = 0 }
+    function Restore-WindowsFile { param($file) $n = Split-Path $file -Leaf; $script:events.Add("sfc $n"); if ($script:world.sfcWorks) { $script:world.missing = @($script:world.missing | Where-Object { $_ -ne $n }) } }
+    function secedit { if ($script:world.missing -contains 'secedit.exe') { throw "mock: The term 'secedit' is not recognized" }; $script:events.Add("secedit $args"); $global:LASTEXITCODE = 0 }
+    function auditpol { if ($script:world.missing -contains 'auditpol.exe') { throw "mock: The term 'auditpol' is not recognized" }; $script:events.Add("auditpol $args"); $global:LASTEXITCODE = 0 }
     function gpupdate { $script:events.Add('gpupdate'); $global:LASTEXITCODE = 0 }
     function netsh { $global:LASTEXITCODE = [int]$script:world.exportFails; $script:events.Add("netsh $args") }
     function reg.exe { $global:LASTEXITCODE = [int]$script:world.regExportFails; $script:events.Add("reg $args") }
     function net { $script:events.Add("net $args"); $global:LASTEXITCODE = 0 }
+    function Set-ADUser { throw 'mock: unexpected' }
     function Get-LocalUser { param($Name, $SID, $ErrorAction) $script:world.users | Where-Object { (-not $Name -or $_.Name -eq $Name) -and (-not $SID -or $_.SID.Value -eq $SID.Value) } }
-    function Set-LocalUser { param($SID, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $script:events.Add("set-localuser $($SID.Value)") }
+    function Set-LocalUser { param($SID, $Name, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $u = $script:world.users | Where-Object { ($Name -and $_.Name -eq $Name) -or ($SID -and $_.SID.Value -eq $SID.Value) }; $script:events.Add("set-localuser $($u.SID.Value) never=$PasswordNeverExpires"); if ($null -ne $PasswordNeverExpires) { $u.PasswordNeverExpires = $PasswordNeverExpires } }
     function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
         if ($ClassName -eq 'Win32_Service') { if ($script:world.services -eq 'fail') { throw 'mock: services cannot be read' }; $script:world.services }
         elseif ($ClassName -eq 'Win32_UserAccount') { $script:world.users | ForEach-Object { [pscustomobject]@{ SID=$_.SID.Value; PasswordExpires=(-not $_.PasswordNeverExpires) } } } }
@@ -113,10 +118,15 @@ $hardenStandIns = {
     function Get-ActiveProfiles { $script:world.active }
     function Get-InboundListeners { $script:world.listeners }
     function Get-InboundRules { $script:world.rules }
-    function Get-Service { param($Name, $ErrorAction) foreach ($n in $Name) { if ($script:world.svc[$n]) { [pscustomobject]@{ Name=$n; Status=$script:world.svc[$n]; StartType='Automatic' } } } }
-    function Set-Service { param($Name, $StartupType, $ErrorAction) $script:events.Add("set-service $Name") }
-    function Start-Service { param($Name, $ErrorAction) $script:events.Add("start $Name"); if ($script:world.svcBroken) { throw 'mock: does not start' }; $script:world.svc[$Name] = 'Running' }
-    function Set-NetFirewallProfile { param($Profile, $Enabled, $DefaultInboundAction, $LogBlocked, $LogAllowed, $LogMaxSizeKilobytes, $ErrorAction) $script:events.Add("firewall on: $($Profile -join ',')"); foreach ($p in $script:world.profiles) { if ($Profile -contains $p.Name) { $p.Enabled = 'True'; $p.DefaultInboundAction = 'Block' } } }
+    function Get-Service { param($Name, $ErrorAction) foreach ($n in $Name) { if ($script:world.svc[$n]) { [pscustomobject]@{ Name=$n; Status=$script:world.svc[$n]; StartType=$(if ($script:world.start[$n]) { $script:world.start[$n] } else { 'Automatic' }); DependentServices=@($script:world.deps[$n] | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Name=$_; Status=$script:world.svc[$_] } }) } } } }
+    function Stop-Service { param($Name, [switch]$Force, $ErrorAction)
+        if ($script:world.wontStop -contains $Name) { throw "mock: $Name cannot be stopped" }
+        foreach ($d in @($script:world.deps[$Name] | Where-Object { $_ -and $script:world.svc[$_] -eq 'Running' })) { if (-not $Force) { throw "mock: $d depends on $Name" }; $script:events.Add("stop $d"); $script:world.svc[$d] = 'Stopped' }
+        $script:events.Add("stop $Name"); $script:world.svc[$Name] = 'Stopped' }
+    function sc.exe { $script:events.Add("sc $args"); $global:LASTEXITCODE = [int]$script:world.scFails; if (-not $script:world.scFails -and $args[2] -eq 'depend=') { $script:world.reg["HKLM:\SYSTEM\CurrentControlSet\Services\$($args[1])"].DependOnService = @($args[3] -split '/' | Where-Object { $_ }) } }
+    function Set-Service { param($Name, $StartupType, $ErrorAction) $script:events.Add("set-service $Name $StartupType"); $script:world.start[$Name] = $StartupType }
+    function Start-Service { param($Name, $ErrorAction) foreach ($n in $Name) { $script:events.Add("start $n"); if ($script:world.svcBroken -or ($n -eq 'Dfs' -and $script:world.dfsNeedsIt -and $script:world.svc['RemoteRegistry'] -ne 'Running')) { throw 'mock: does not start' }; $script:world.svc[$n] = 'Running' } }
+    function Set-NetFirewallProfile { param($Profile, $Enabled, $DefaultInboundAction, $DefaultOutboundAction, $LogBlocked, $LogAllowed, $LogMaxSizeKilobytes, $ErrorAction) $script:events.Add("firewall on: $($Profile -join ',')"); foreach ($p in $script:world.profiles) { if ($Profile -contains $p.Name) { $p.Enabled = 'True'; $p.DefaultInboundAction = 'Block' } } }
     function Set-Reg { param($Path, $Name, $Value, $Type) $script:events.Add("set-reg $Path|$Name=$Value") }
     function Write-Registry { param($key, $item) $script:events.Add("write $($item.Path)|$($item.Name)=$($item.Value)") }
 }
@@ -128,7 +138,7 @@ function Invoke-Harden([hashtable]$given = @{}, $sections, [string[]]$types = @(
     . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames)))
     . $hardenStandIns
     $script:labStandIns = $hardenNames
-    $labBound = $given
+    $labBound = $given; $script:world.breakItem = $given['BreakItem']
     foreach ($s in 'DryRun','SkipFeatures','SkipUserFlags','KeepServices','KeepWeb','KeepSMB','KeepAutoLogon','KeepUpdates','ReviewedFirewallRisk','AllowDomainChanges','ExploitProtection','ReviewedPasswordAge') { Set-Variable $s ([bool]$given[$s]) }
     $ReviewedRequirements = -not $given['Attended']; $script:canAsk = [bool]$given['Attended']
     foreach ($d in @('MinPasswordLength',14),@('LockoutThreshold',10),@('LockoutDuration',30),@('LockoutReset',30),@('MinPasswordAge',1),@('MaxPasswordAge',60),@('PasswordHistory',24)) { Set-Variable $d $(if ($given.ContainsKey($d[0])) { $given[$d[0]] } else { $d[1] }) }
@@ -237,7 +247,7 @@ Run-Lab 'H6 Harden: an account that cannot be looked up is one line, not a stop'
     $txt = $script:out -join "`n"
     Assert-Lab ($txt -match 'GONE\\backup' -and $txt -match 'S-1-5-21-9-9-9-1111') 'the unknown accounts are not reported'
     Assert-Lab ($script:used.ContainsKey('night') -and $script:used.ContainsKey('mail')) 'other accounts lost their protection'
-    Assert-Lab (-not ($script:events -match 'set-localuser .*-(1002|1003)$')) 'a protected account was changed'
+    Assert-Lab (-not ($script:events -match 'set-localuser .*-(1002|1003) ')) 'a protected account was changed'
 }
 Run-Lab 'an unreadable account list holds back the account steps only' {
     New-World; $script:world.users = @((New-User console 1000)); $script:world.services = 'fail'; $script:world.policy = $script:world.policy -replace 'Age = 42','Age = -1'
@@ -333,7 +343,7 @@ function New-DcWorld {
         [IO.File]::WriteAllText((Join-Path $w.sysvol "lab.example\Policies\{$g}\GPT.INI"), "[General]`r`nVersion=3`r`n")
     }
 }
-$dcPart = @('^if \(\$isDC[^{]*\{\s+Step ''Active Directory: domain-wide', '^if \(\$isDC[\s\S]*Step ''Domain GPOs')
+$dcPart = @('^if \(\$isDC[^{]*\{\s+(trap [^\n]+\n\s+)?Step ''Active Directory: domain-wide', '^if \(\$isDC[\s\S]*Step ''Domain GPOs')
 Run-Lab 'H7 DC: damaged default GPOs, shares and the recycle bin are repaired, old value first' {
     New-DcWorld; $w = $script:world
     $dn = "CN={$ddp},CN=Policies,CN=System,DC=lab,DC=example"
@@ -385,14 +395,14 @@ Run-Lab 'H7 Audit only promises repairs that Harden has' {
 # ------------------------------------------------------------------ H2, H6: Users.ps1
 $usersStandIns = {
     function Write-Host { $script:out.Add("$args") }
-    function Read-Host { param($p) $script:prompts.Add($p); if ($p -match '^Is this every') { return 'y' }; return "$(& $script:answer $p)" }
+    function Read-Host { param($p) $script:prompts.Add($p); if ($p -match '^Is this every') { return $(if ($script:world.confirm) { $script:world.confirm } else { 'y' }) }; return "$(& $script:answer $p)" }
     function Save-AccountRecord { param($record) if ($script:world.saveFails) { throw 'mock: disk full' }; $script:events.Add("record $($record.Name) $($record.SID) [$($record.Groups)]") }
-    function Save-Candidate { param($n) if (-not $script:resetting) { throw 'mock: unexpected password' }; if ($script:world.saveFails) { throw 'mock: disk full' }; $script:events.Add("saved password $n"); "new-$n" }
-    function net { throw 'mock: unexpected net' }
+    function Save-Candidate { param($n) if (-not $script:resetting -and -not $script:world.creating) { throw 'mock: unexpected password' }; if ($script:world.saveFails) { throw 'mock: disk full' }; $script:events.Add("saved password $n"); "new-$n" }
+    function net { if ("$args" -notlike '*passwordreq:yes') { throw 'mock: unexpected net' }; $global:LASTEXITCODE = 0 }
     function Get-CimInstance { if ($script:world.services -eq 'fail') { throw 'mock: services cannot be read' }; $script:world.services }
-    function Get-ScheduledTask { $script:world.tasks }
+    function Get-ScheduledTask { if ($script:world.tasks -eq 'fail') { throw 'mock: Task Scheduler is off' }; $script:world.tasks }
     function Get-IisAccounts { $f = @{}; foreach ($k in $script:world.iis.Keys) { Add-Identity $f $k $script:world.iis[$k] }; $f }
-    function Get-Item { [pscustomobject]@{} | Add-Member ScriptMethod GetValue { '' } -PassThru }
+    function Get-Item { [pscustomobject]@{} | Add-Member ScriptMethod GetValue { if ($args[0] -eq 'DefaultUserName') { $script:world.mainUser } else { '' } } -PassThru }
     function Import-Module { }
     function Get-LocalUser { param($SID, $Name, $ErrorAction) $script:world.users | Where-Object { (-not $Name -or $_.Name -eq $Name) -and (-not $SID -or $_.SID.Value -eq $SID.Value) } }
     function Get-LocalGroup { param($SID, $ErrorAction) foreach ($s in $script:world.groups.Keys) { if (-not $SID -or $SID -eq $s) { [pscustomobject]@{ Name=$s } } } }
@@ -400,9 +410,9 @@ $usersStandIns = {
     function Get-LocalGroupMember { throw 'mock: use the checked reader' }
     function Get-AdsiMembers { throw 'mock: use the checked reader' }
     function Disable-LocalUser { param($SID, $ErrorAction) $script:events.Add("disable $((Get-LocalUser -SID $SID).Name)"); (Get-LocalUser -SID $SID).Enabled = $false }
-    function Enable-LocalUser { param($SID, $ErrorAction) $script:events.Add('enable') }
+    function Enable-LocalUser { param($SID, $ErrorAction) $u = Get-LocalUser -SID $SID; $script:events.Add("enable $($u.Name)"); $u.Enabled = $true }
     function Remove-LocalUser { param($SID, $ErrorAction) $script:events.Add("delete $((Get-LocalUser -SID $SID).Name)"); $script:world.users = @($script:world.users | Where-Object { $_.SID.Value -ne $SID.Value }) }
-    function New-LocalUser { throw 'mock: unexpected new user' }
+    function New-LocalUser { param($Name, $Password, $ErrorAction) $script:events.Add("create $Name"); $script:world.users += New-User $Name 1900 0 }
     function Set-LocalUser { param($SID, $Password, $ErrorAction) if (-not $script:resetting) { throw 'mock: unexpected change' }; $u = Get-LocalUser -SID $SID; $script:events.Add("set $($u.Name) $Password"); $u.PasswordLastSet = Get-Date }
     function Add-LocalGroupMember { param($Group, $Member, $ErrorAction) $script:events.Add("add $($Member.Name) $($Group.Name)"); $script:world.groups[$Group.Name] += $Member.Name }
     function Remove-LocalGroupMember { param($Group, $Member, $ErrorAction) $script:events.Add("demote $($Member.Name)"); $script:world.groups[$Group.Name] = @($script:world.groups[$Group.Name] | Where-Object { $_ -ne $Member.Name }) }
@@ -416,10 +426,10 @@ $usersStandIns = {
     function Disable-ADAccount { param($Identity, $ErrorAction) $script:events.Add("disable $((Get-ADUser -Identity $Identity).Name)"); (Get-ADUser -Identity $Identity).Enabled = $false }
     function Remove-ADUser { param($Identity, $Confirm, $ErrorAction) $script:events.Add("delete $((Get-ADUser -Identity $Identity).Name)"); $script:world.users = @($script:world.users | Where-Object { $_.SID.Value -ne $Identity.Value }) }
     function Remove-ADGroupMember { param($Identity, $Members, $Confirm, $ErrorAction) $n = (Get-ADUser -Identity $Members).Name; $script:events.Add("demote $n $Identity"); $script:world.groups["$Identity"] = @($script:world.groups["$Identity"] | Where-Object { $_ -ne $n }) }
-    function Add-ADGroupMember { $script:events.Add("add $args") }
+    function Add-ADGroupMember { param($Identity, $Members, $ErrorAction) $script:events.Add("add $Members $Identity"); $script:world.groups["$Identity"] += "$Members" }
     function Set-ADUser { $script:events.Add("set-aduser $args") }
-    function New-ADUser { throw 'mock: unexpected new user' }
-    function Enable-ADAccount { throw 'mock: unexpected enable' }
+    function New-ADUser { param($Name, $SamAccountName, $AccountPassword, $Enabled, $ErrorAction) $script:events.Add("create $Name"); $script:world.users += New-User $Name 1900 0 }
+    function Enable-ADAccount { param($Identity, $ErrorAction) $script:events.Add("enable $($Identity.Name)"); $Identity.Enabled = $true }
     function Set-ADAccountPassword { param($Identity, [switch]$Reset, $NewPassword, $ErrorAction) if (-not $script:resetting) { throw 'mock: unexpected password' }; $script:events.Add("set $($Identity.Name) $NewPassword"); $Identity.PasswordLastSet = Get-Date }
 }
 $usersNames = @([regex]::Matches("$usersStandIns", '(?m)^    function ([\w.-]+)') | ForEach-Object { $_.Groups[1].Value })
@@ -443,6 +453,7 @@ function Invoke-Users([string]$listText, [bool]$Apply = $true, [scriptblock]$ans
     Test-Closed $text
     $ErrorActionPreference = 'Stop'
     . ([scriptblock]::Create($text))
+    $script:reviewOnly = $requestedApply -and $reportOnly
     if ($script:failed -and -not $script:world.saveFails) { throw "a change failed: $(@($script:out -match 'FAILED') -join '; ')" }
 }
 foreach ($dc in $false, $true) {
@@ -479,12 +490,12 @@ foreach ($dc in $false, $true) {
         Assert-Lab (-not ($script:events -match '^set ')) 'a password was set although it could not be saved'
     }
     Run-Lab "Users ($where): review only really changes nothing" {
-        foreach ($case in 'admins','used') {
-            New-UsersWorld $dc
-            if ($case -eq 'used') { $script:world.services = 'fail' }
-            Invoke-Users $(if ($case -eq 'admins') { "[admins]`nAll help desk staff`n[users]`nli`nfay" } else { $usersList }) $true { 'y' }
+        foreach ($case in 'nothing','unconfirmed') {
+            New-UsersWorld $dc; $script:world.confirm = if ($case -eq 'unconfirmed') { 'n' } else { 'y' }
+            Invoke-Users $(if ($case -eq 'nothing') { 'Read this page first' } else { $usersList }) $true { 'y' }
             Assert-Lab (-not $script:events.Count) "changed in review-only mode ($case): $($script:events -join '; ')"
             Assert-Lab (@($script:prompts | Where-Object { $_ -notmatch '^Is this every' }).Count -eq 0) "asked in review-only mode ($case)"
+            Assert-Lab ($script:reviewOnly) "exit code 2 is missing ($case)"
         }
     }
 }
@@ -543,7 +554,9 @@ $cleanStandIns = {
     function Get-UserHiveSids { }
 }
 $cleanNames = @([regex]::Matches("$cleanStandIns", '(?m)^    function ([\w.-]+)') | ForEach-Object { $_.Groups[1].Value })
-function Invoke-Cleanup([string[]]$Keep, [string]$area) {
+# $pick (a pattern) carries out the matching items, with the stand-ins of $actStandIns for the last command.
+function Invoke-Cleanup([string[]]$Keep, [string]$area, [string]$pick = '') {
+    $script:journal = New-Object System.Collections.Generic.List[string]; $undoFile = 'mock'; $script:restart = $false; $script:ranThings = $false; $certName = 'mock'; $ScanMinutes = 1
     $script:offered = New-Object System.Collections.Generic.List[object]; $script:keepUsed = @{}; $script:done = 0; $script:failed = 0
     $tree = Get-Script Cleanup
     . ([scriptblock]::Create((Get-LabFunctions $tree $cleanNames)))
@@ -554,14 +567,15 @@ function Invoke-Cleanup([string[]]$Keep, [string]$area) {
     }
     $section = @($tree.EndBlock.Statements | Where-Object { $_.Extent.Text -match "^if \(Want '$area'\)" })
     if ($section.Count -ne 1) { throw "section $area not found" }
-    $text = $section[0].Extent.Text -replace '(?s)\n    foreach \(\$it in @\(Pick (\$list ''[^'']+'')\)\) \{.*?\n    \}', "`n    `$null = @(Pick `$1)"
+    $text = $section[0].Extent.Text; if (-not $pick) { $text = $text -replace '(?s)\n    foreach \(\$it in @\(Pick (\$list ''[^'']+'')\)\) \{.*?\n    \}', "`n    `$null = @(Pick `$1)" }
     . $cleanStandIns
     $script:labStandIns = $cleanNames
+    if ($pick) { . ([scriptblock]::Create((Get-LabFunctions $tree ($actNames + @($cleanNames | Where-Object { $_ -ne 'Do-It' }))))); . $actStandIns; $script:labStandIns = @($cleanNames | Where-Object { $_ -ne 'Do-It' }) + $actNames }
     $Apply = $true; $Only = @(); $isDC = $false; $backup = $script:labDir; $wsh = $null
     $text = $text -replace 'New-Object -ComObject WScript\.Shell', '$null'
-    Remove-Item function:Get-Command; $gc = $true
-    Test-Closed ($text -replace 'Get-Command Set-SmbShare', 'Get-SmbShare')
+    Test-Closed $text
     . $cleanStandIns
+    if ($pick) { . $actStandIns; . ([scriptblock]::Create(@($tree.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Do-It' })[0].Extent.Text)) }
     . ([scriptblock]::Create($text))
 }
 Run-Lab 'Cleanup: -Keep also protects write access to a share' {
@@ -612,6 +626,262 @@ Run-Lab 'Cleanup firewall: a rule for every port is replaced by exact rules only
     $new = @($script:events -match '^new ')
     Assert-Lab (($new -join '|') -eq 'new CP-Cleanup-port-3389-TCP Inbound Allow TCP 3389 Any|new CP-Cleanup-port-53-TCP Inbound Allow TCP 53 Any|new CP-Cleanup-port-53-UDP Inbound Allow UDP 53 Any') "made: $($new -join '|')"
     Assert-Lab (@($script:events -match '^undo Remove-NetFirewallRule').Count -eq 3) 'no undo command'
+}
+
+# ------------------------------------------------------------------ one odd thing costs only its own step
+Run-Lab 'Users: an odd line is named by number and holds back only what it could change' {
+    foreach ($dc in $false, $true) {
+        # Lines that name people or nothing at all: every normal step still runs
+        foreach ($c in @("Accounts of this server`n$usersList",'line 1 '), @("$usersList`nOther people:`nboss",'line 7:'), @("$usersList (not an admin)",''), @("$usersList (see the note",'line 6:')) {
+            New-UsersWorld $dc
+            Invoke-Users $c[0] $true { param($p) if ($p -match "Unlisted|Remove '") { 'y' } else { 'n' } }
+            $txt = $script:out -join "`n"
+            Assert-Lab ($script:events -contains 'disable extra' -and $script:events -match '^demote li') "'$($c[0])' held back too much: $($script:events -join '; ')"
+            Assert-Lab (-not $c[1] -or $txt -match $c[1]) "'$($c[1])' is not named: $txt"
+            if ($c[0] -match 'Other people') { Assert-Lab (-not ($script:events -match 'boss')) 'a person under an unknown heading was changed' }
+        }
+        # A role under [admins] may allow administrators that nobody names: nobody loses rights, the named people are still handled
+        New-UsersWorld $dc; $script:world.users[3].Enabled = $false
+        Invoke-Users "[admins]`nconsole`nfay`nAll help desk staff`n[users]`nli`nanna" $true { 'y' }
+        Assert-Lab (-not ($script:events -match '^(disable|delete|demote)')) "changed although the list is not complete: $($script:events -join '; ')"
+        Assert-Lab ($script:events -match '^add fay' -and $script:events -contains 'enable fay' -and -not $script:reviewOnly) "the named people were not handled: $($script:events -join '; ')"
+        Assert-Lab (($script:out -join "`n") -match 'line 4: a role or instruction') 'the line is not named'
+    }
+}
+Run-Lab 'Users: a source that cannot be read holds back deleting and new passwords, the rest goes on' {
+    foreach ($dc in $false, $true) { foreach ($what in 'tasks','services') {
+        New-UsersWorld $dc; $script:world[$what] = 'fail'; $script:world.users[3].Enabled = $false
+        Invoke-Users $usersList $true { param($p) if ($p -match 'delete = remove') { 'delete' } else { 'y' } } $true
+        $ev = $script:events -join '; '
+        Assert-Lab ($ev -notmatch 'delete |set |saved password') "deleted or changed a password without knowing who uses it: $ev"
+        Assert-Lab ($ev -match 'disable extra' -and $ev -match 'demote li' -and $ev -match 'enable fay') "the rest did not run ($what): $ev"
+        Assert-Lab (($script:out -join "`n") -match 'HELD BACK: deleting accounts and changing passwords.*mock: (Task Scheduler|services)') 'it does not say what could not be read'
+    } }
+}
+Run-Lab 'Users: Guest and DefaultAccount in an administrators group are offered, the built-in Administrator is not' {
+    foreach ($dc in $false, $true) {
+        New-UsersWorld $dc; $g = if ($dc) { 'Domain Admins' } else { 'S-1-5-32-544' }
+        foreach ($b in @('Guest',501), @('DefaultAccount',503), @('Administrator',500)) { $u = New-User $b[0] $b[1]; $u.Enabled = $b[0] -eq 'Administrator'; $u | Add-Member objectClass user; $u | Add-Member PrimaryGroupID 513; $u | Add-Member DistinguishedName "CN=$($b[0])"; $u | Add-Member MemberOf @('CN=x'); $script:world.users += $u; $script:world.groups[$g] += $b[0] }
+        Invoke-Users $usersList $true { param($p) if ($p -match 'Remove ') { 'y' } else { 'n' } }
+        Assert-Lab (@($script:events -match '^demote (Guest|DefaultAccount)').Count -eq 2) "still administrators: $($script:events -join '; ')"
+        Assert-Lab (-not ($script:events -match 'demote Administrator|add Guest|add Default')) "wrong change: $($script:events -join '; ')"
+    }
+}
+Run-Lab 'Users: a task protects its owner only when a password is saved in it' {
+    foreach ($dc in $false, $true) {
+        New-UsersWorld $dc; $script:world.tasks += @{ TaskName='Mine'; TaskPath='\'; Principal=@{ LogonType='Interactive'; UserId='extra' } }, @{ TaskName='S4'; TaskPath='\'; Principal=@{ LogonType='S4U'; UserId='boss' } }
+        Invoke-Users $usersList $true { param($p) if ($p -match "Unlisted|Remove '") { 'y' } else { 'n' } }
+        Assert-Lab ($script:events -contains 'disable extra' -and $script:events -contains 'disable boss' -and $script:events -match '^demote boss') "not offered: $($script:events -join '; ')"
+        Assert-Lab (-not ($script:events -match 'job')) 'the task with a saved password no longer protects its account'
+        Assert-Lab (($script:out -join "`n") -match 'a scheduled task runs as extra: \\Mine') 'the task is not named'
+    }
+}
+Run-Lab 'Users: README users that a service or task uses are created, enabled and made administrator like the others' {
+    foreach ($dc in $false, $true) {
+        New-UsersWorld $dc; $w = $script:world; $w.creating = $true
+        $w.services += @{ Name='Shop'; StartName='.\shop' }                      # README user, does not exist
+        ($w.users | Where-Object { $_.Name -eq 'job' }).Enabled = $false         # README admin, disabled, not in the group
+        $g = if ($dc) { 'Domain Admins' } else { 'S-1-5-32-544' }; $w.groups[$g] = @($w.groups[$g] | Where-Object { $_ -ne 'job' })
+        Invoke-Users "[admins]`nconsole`nanna`njob`n[users]`nli`nfay`nshop" $true { param($p) if ($p -match "'(job|shop)'") { 'y' } else { 'n' } }
+        foreach ($want in 'create shop','enable job','add job*') { Assert-Lab (@($script:events | Where-Object { $_ -like $want }).Count) "not offered: $want  (done: $($script:events -join '; '))" }
+        Assert-Lab (($script:out -join "`n") -match 'note: job is used by scheduled task Night') 'the use is not named'
+    }
+}
+Run-Lab 'Users: the password of the main user can be changed, that of a service account not' {
+    foreach ($dc in $false, $true) {
+        New-UsersWorld $dc; $script:world.mainUser = 'li'
+        Invoke-Users ($usersList + "`njob") $true { param($p) if ($p -match 'random password|Rotate') { 'y' } else { 'n' } } $true
+        Assert-Lab ($script:events -contains 'set li new-li' -and -not ($script:events -match 'job')) "done: $($script:events -join '; ')"
+    }
+}
+
+Run-Lab 'Harden: a missing secedit.exe is restored first, and without it only the policy step is held back' {
+    foreach ($works in $true, $false) {
+        New-World; $script:world.users = @((New-User console 1000)); $script:world.missing = @('secedit.exe'); $script:world.sfcWorks = $works
+        $script:world.reg[$mps] = & $stockMps; $script:world.reg["$mps\Parameters"] = @{ ServiceDll = '%SystemRoot%\system32\mpssvc.dll' }
+        Invoke-Harden @{} @($startPart, $policyPart, $fwPart)
+        Assert-Lab (-not $script:exit) "Harden stopped with exit code $($script:exit)"
+        Assert-Lab ($script:events -contains 'sfc secedit.exe') 'nobody tried to bring the tool back'
+        Assert-Lab ([bool](& $age) -eq $works) "policy applied: $([bool](& $age)), tool restored: $works"
+        Assert-Lab ($script:events -match '^firewall on') 'the other steps did not run'
+        if (-not $works) { Assert-Lab ($script:held -match 'account policy' -and $script:failures) 'not reported' }
+    }
+}
+Run-Lab 'Harden: without a copy of the audit policy only that policy stays as it is' {
+    New-World; $script:world.users = @((New-User console 1000)); $script:world.missing = @('auditpol.exe')
+    Invoke-Harden @{} @($startPart, $policyPart, @('^Step ''Audit policy''', 'auditing on every subcategory'))
+    Assert-Lab (-not $script:exit -and (& $age) -and $script:held -match 'audit policy' -and -not ($script:events -match '^auditpol /set')) "exit $($script:exit), held $($script:held -join '; ')"
+}
+Run-Lab 'Harden: after -ReviewedPasswordAge you and the main user also get an expiry date, and can still sign in' {
+    foreach ($reviewed in $true, $false) {
+        New-World; $w = $script:world; $w.users = @((New-User console 1000 400), (New-User mail 1002 500)); $w.services += @{ Name='SMTP'; StartName='.\mail' }; foreach ($u in $w.users) { $u.PasswordNeverExpires = $true }
+        $w.policy = $w.policy -replace 'Age = 42','Age = -1'
+        Invoke-Harden @{ ReviewedPasswordAge = $reviewed } @($startPart, $policyPart)
+        $ev = @($script:events)
+        Assert-Lab (-not ($ev -match 'set-localuser .*-1002 never=False')) 'the service account got an expiry date'
+        Assert-Lab ([bool]($ev -match 'set-localuser .*-1000 never=False') -eq $reviewed) "reviewed ${reviewed}: $($ev -join '; ')"
+        if ($reviewed) { Assert-Lab ($ev -contains 'net user console /logonpasswordchg:no' -and $ev.IndexOf('net user console /logonpasswordchg:no') -lt [array]::FindIndex([string[]]$ev, [Predicate[string]]{ param($x) $x -like 'secedit /configure*' })) 'the days of the password did not start again before the new policy' }
+    }
+}
+Run-Lab 'Harden: on a domain controller you also get an expiry date after -ReviewedPasswordAge' {
+    $tree = Get-Script Harden
+    foreach ($reviewed in $true, $false) { foreach ($fails in $false, $true) {
+        New-World; . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames))); . $hardenStandIns
+        $isDC = $true; $DryRun = $false; $ReviewedPasswordAge = $reviewed; $script:failures = 0; $script:logFile = $null; $log = New-Object System.Collections.Generic.List[string]; $targets = @{ MaximumPasswordAge = 60 }; $privDn = @()
+        $u = New-User console 1000 400; $u.PasswordNeverExpires = $true; $script:world.users = @($u); $usedAccounts = @{ console = 'you' }; $engineUserRx = '^reserved$'
+        function Set-ADUser { param($Identity, $PasswordNeverExpires, $Replace, $ErrorAction) if ($Replace -and $fails) { throw 'mock: refused' }; $script:events.Add("set-aduser $(if ($Replace) { "pwdLastSet=$($Replace.pwdLastSet)" } else { "never=$PasswordNeverExpires" })") }
+        $loop = @($tree.FindAll({ param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and $n.Condition.Extent.Text -match 'DoesNotRequirePreAuth' }, $true))
+        . ([scriptblock]::Create($loop[0].Extent.Text))
+        $want = if (-not $reviewed) { '' } elseif ($fails) { 'set-aduser never=False;set-aduser never=True' } else { 'set-aduser never=False;set-aduser pwdLastSet=0;set-aduser pwdLastSet=-1' }
+        Assert-Lab ((@($script:events) -join ';') -eq $want -and [bool]$script:failures -eq ($reviewed -and $fails)) "reviewed $reviewed, fails ${fails}: $($script:events -join ';')"
+    } }
+}
+$svcPart = @('^if \(-not \$KeepServices\)', '^if \(-not \$KeepServices\)')
+Run-Lab 'Harden: Remote Registry goes off on a domain controller, and DFS Namespace keeps running' {
+    $dk = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'
+    foreach ($case in 'normal','sc fails','needs it') {
+        New-World; $w = $script:world; $w.isDC = $true; $w.svc.RemoteRegistry = 'Running'; $w.svc.Dfs = 'Running'; $w.svc.SSDPSRV = 'Running'; $w.deps.RemoteRegistry = @('Dfs'); $w.reg[$dk] = @{ DependOnService = @('LanmanServer','RemoteRegistry') }
+        $w.scFails = $case -eq 'sc fails'; $w.dfsNeedsIt = $case -eq 'needs it'
+        Invoke-Harden @{} @(,$svcPart)
+        $ev = $script:events -join '; '
+        Assert-Lab ($w.svc.Dfs -eq 'Running') "${case}: Group Policy files are gone, DFS Namespace is stopped: $ev"
+        Assert-Lab (($w.start.RemoteRegistry -eq 'Disabled' -and $w.svc.RemoteRegistry -eq 'Stopped') -eq ($case -eq 'normal')) "${case}: Remote Registry is $($w.svc.RemoteRegistry)/$($w.start.RemoteRegistry): $ev"
+        Assert-Lab (($w.reg[$dk].DependOnService -contains 'RemoteRegistry') -eq ($case -ne 'normal')) "${case}: Dfs waits for $($w.reg[$dk].DependOnService -join ',')"
+        Assert-Lab ($w.start.SSDPSRV -eq 'Disabled') "${case}: the next service was not handled"
+        Assert-Lab (-not @($script:held).Count) "held back: $($script:held -join '; ')"
+    }
+    Assert-Lab ((Get-Script Audit).Extent.Text -match "mustRun \+= [^\r\n]*'Dfs'") 'Audit does not watch DFS Namespace'
+}
+Run-Lab 'an unexpected error costs only its step, is counted, and gives exit code 1' {
+    foreach ($n in 'Harden','Cleanup','Update') {
+        $tree = Get-Script $n; $trap = $tree.EndBlock.Traps[0].Extent.Text
+        foreach ($bad in "throw 'odd'", "`$null.Oops()", "Get-Item -LiteralPath 'X:\no\such' -ErrorAction Stop", "[int]'x'") {
+            New-World
+            $r = & {
+                . ([scriptblock]::Create((Get-LabFunctions $tree)))
+                function Write-Host { $script:out.Add("$args") }
+                $log = New-Object System.Collections.Generic.List[string]; $script:logFile = $null
+                $script:failures = $script:failed = $script:unknown = 0; $script:started = $true; $reached = ''
+                . ([scriptblock]::Create("$trap`nif (`$true) { $bad }`n`$reached += 'a'`n$bad`n`$reached += 'b'"))
+                "$reached $($script:failures + $script:failed + $script:unknown)"
+            }
+            Assert-Lab ("$r" -eq 'ab 2') "$n, ${bad}: reached and counted '$r'"
+        }
+        $script:started = $false; $code = ''
+        try { & { . ([scriptblock]::Create((Get-LabFunctions $tree))); function Write-Host { }; . ([scriptblock]::Create("$trap`nthrow 'odd'")) } } catch { $code = "$($_.Exception.Message)" }
+        Assert-Lab ($code -eq "EXIT $(if ($n -eq 'Harden') { 3 } else { 1 })") "$n before the start: $code"
+    }
+    # inside a large block the next step of that block still runs
+    New-World; $w = $script:world; $w.svc.Dfs = 'Running'; $w.svc.SSDPSRV = 'Running'
+    Invoke-Harden @{ BreakItem = 'Services\Dfs' } @(,$svcPart)
+    Assert-Lab ($w.start.SSDPSRV -eq 'Disabled' -and $script:failures -eq 1) "failures $($script:failures), $($script:events -join '; ')"
+}
+# Cleanup with picked items: Do-It and the loops are the real ones, only the last command is a stand-in
+$actStandIns = {
+    function Pick { param($items, $verb) foreach ($i in @($items | Where-Object { $_ })) { $script:offered.Add([pscustomobject]@{ Verb=$verb; Text=$i.Text; Bad=$i.Bad }); if ($i.Text -match $pick) { $i } } }
+    function Add-Content { param($LiteralPath, $Value, $Encoding, $ErrorAction) foreach ($l in $Value) { $script:journal.Add("$l") } }
+    function Set-Content { param($LiteralPath, $Encoding, [Parameter(ValueFromPipeline)]$Value) process { } }
+    function Get-ItemProperty { }
+    function Add-Leftover { }
+    function Get-RegData { param($key, $name) if ($name -eq 'Start') { if ($script:world.start[(Split-Path $key -Leaf)] -eq 'Disabled') { 4 } else { 2 } } elseif ($script:world.reg["$key"]) { $script:world.reg["$key"][$name] } }
+    function Export-ScheduledTask { param($TaskName, $TaskPath, $ErrorAction) '<Task/>' }
+    function Stop-ScheduledTask { }
+    function Unregister-ScheduledTask { param($TaskName, $TaskPath, $Confirm, $ErrorAction) $script:events.Add("task gone $TaskName"); $script:world.tasks = @($script:world.tasks | Where-Object { $_.TaskName -ne $TaskName }) }
+    function Disable-ScheduledTask { }
+    function Stop-Service { param($Name, [switch]$Force, $ErrorAction) if ($script:world.wontStop -contains $Name) { throw "mock: $Name cannot be stopped" }; ($script:world.services | Where-Object { $_.Name -eq $Name }).State = 'Stopped' }
+    function Set-Service { param($Name, $StartupType, $ErrorAction) $script:events.Add("set-service $Name $StartupType"); $script:world.start[$Name] = $StartupType }
+    function Start-Service { param($Name, $ErrorAction) $script:events.Add("start $Name") }
+    function Set-ItemProperty { throw 'mock: unexpected registry write' }
+    function sc.exe { throw 'mock: unexpected sc' }
+    function Get-SmbShare { param($Name, $ErrorAction) if ($script:world.shares -eq 'fail') { throw 'mock: the Server service is stopped' }; $script:world.shares | Where-Object { -not $Name -or $_.Name -eq $Name } }
+    function Remove-SmbShare { param($Name, [switch]$Force, $ErrorAction) $script:events.Add("share gone $Name"); $script:world.shares = @($script:world.shares | Where-Object { $_.Name -ne $Name }) }
+    function Set-SmbShare { }
+    function Get-NetFirewallRule { param($PolicyStore, $Direction, $Enabled, $Action, $Name, $ErrorAction) $script:world.fw | Where-Object { -not $Name -or $_.Name -eq $Name } }
+    function Get-NetFirewallApplicationFilter { process { [pscustomobject]@{ Program=$_.Program } } }
+    function Get-NetFirewallPortFilter { process { [pscustomobject]@{ Protocol=$_.Protocol; LocalPort=$_.LocalPort } } }
+    function Get-NetFirewallServiceFilter { process { [pscustomobject]@{ Service=$_.Service } } }
+    function Get-NetFirewallAddressFilter { process { [pscustomobject]@{ RemoteAddress='Any' } } }
+    function Disable-NetFirewallRule { param($PolicyStore, $Name, $ErrorAction) $script:events.Add("rule off $Name"); ($script:world.fw | Where-Object { $_.Name -eq $Name }).Enabled = 'False' }
+    function Enable-NetFirewallRule { }
+    function New-NetFirewallRule { throw 'mock: unexpected rule' }
+    function Test-Path { param($LiteralPath, $PathType) $true }
+    function Get-Process { }
+    function Import-Module { }
+    function Get-ChildItem { param($Path, $LiteralPath) if ("$Path" -like 'IIS:*') { if ($script:world.sites -eq 'fail') { throw 'mock: there is no drive IIS' }; $script:world.sites } }
+    function Get-WebConfiguration { } function Get-WebConfigurationProperty { } function Set-WebConfigurationProperty { } function Copy-Item { } function Get-BroadWrite { param($p) if ($script:world.broad -contains $p) { [pscustomobject]@{ IdentityReference=(New-Object Security.Principal.SecurityIdentifier 'S-1-1-0') } } }
+    function Get-SitesUp { }
+    function New-OwnCert { throw 'mock: unexpected certificate' }
+    function New-WebBinding { } function Get-WebBinding { } function Remove-WebBinding { } function Remove-Item { } function Test-Tls { $true } function Start-Sleep { }
+}
+$script:actNames = @([regex]::Matches("$actStandIns", '(?:(?m)^    |\} )function ([\w.-]+)') | ForEach-Object { $_.Groups[1].Value })
+# Reads an undo value back the way PowerShell itself reads it when the line is pasted
+function Read-Quoted([string]$q) { return [scriptblock]::Create($q).Ast.EndBlock.Statements[0].PipelineElements[0].Expression.Value }
+Run-Lab 'Cleanup: a name with a curly quote is undoable, and a name that cannot be quoted costs only that item' {
+    $odd = @("Don$([char]0x2019)t Stop", "a$([char]0x2018)b$([char]0x201a)c$([char]0x201b)d'e", "$([char]0x2019)$([char]0x2019)x''")
+    . ([scriptblock]::Create((Get-LabFunctions (Get-Script Cleanup))))
+    foreach ($o in $odd) { Assert-Lab ((Read-Quoted (Q $o)) -ceq $o) "the undo line would use another name than $o" }
+    # files
+    New-World; $script:journal = New-Object System.Collections.Generic.List[string]; $script:done = 0; $script:failed = 0; $script:fileNo = 0; $undoFile = 'mock'; $backup = 'C:\cp-mock\bk'; $Keep = @(); $script:gone = @()
+    function Say { param($t, $c) $script:out.Add("$t") }
+    function Add-Content { param($LiteralPath, $Value, $Encoding, $ErrorAction) foreach ($l in $Value) { $script:journal.Add("$l") } }
+    function Move-ToBackup { param($path) $script:gone += $path; $script:fileNo++ }
+    function Test-Path { param($LiteralPath) "$LiteralPath" -like 'C:\cp-mock\bk\*' -or $script:gone -notcontains $LiteralPath }
+    function Get-KeptFile { }
+    $files = @('X:\one.mp3', "X:\$($odd[0]).mp3", "X:\line`nbreak.mp3", 'X:\two.mp3')
+    Remove-PickedFiles @($files | ForEach-Object { New-Entry $_ $true $_ })
+    Assert-Lab (($script:gone -join '|') -eq (@($files[0], $files[1], $files[3]) -join '|') -and $script:done -eq 3 -and $script:failed -eq 1) "moved: $($script:gone -join '|'), failed $($script:failed)"
+    # tasks, services and shares
+    foreach ($a in 'tasks','services','shares') {
+        New-World; $names = @("line`nbreak", $odd[0], 'plain')
+        $script:world.tasks = @($names | ForEach-Object { [pscustomobject]@{ TaskName=$_; TaskPath='\'; State='Ready'; Actions=@(@{ Execute='powershell.exe'; Arguments='-w hidden' }); Principal=@{ LogonType='S4U' } } })
+        $script:world.services = @($names | ForEach-Object { [pscustomobject]@{ Name=$_; DisplayName='x'; State='Running'; StartMode='Auto'; PathName='C:\Users\Public\x.exe' } })
+        $script:world.shares = @($names | ForEach-Object { [pscustomobject]@{ Name=$_; Path='X:\up'; SecurityDescriptor='D:(A;;FA;;;BA)' } }); $script:world.access = @{}
+        Invoke-Cleanup @() $a '.'
+        $did = @($script:events | Where-Object { $_ -match '^(task gone|share gone|set-service)' })
+        Assert-Lab ($script:done -eq 2 -and $script:failed -eq 1 -and $did.Count -eq 2 -and ($did -join ';') -match 'plain') "${a}: done $($script:done), failed $($script:failed): $($did -join '; ') $($script:out -join ' / ')"
+    }
+}
+Run-Lab 'Cleanup: a service that does not stop is still disabled' {
+    New-World; $script:world.wontStop = @('Stuck')
+    $script:world.services = @('Stuck','Easy' | ForEach-Object { [pscustomobject]@{ Name=$_; DisplayName='x'; State='Running'; StartMode='Auto'; PathName='C:\Users\Public\x.exe' } })
+    Invoke-Cleanup @() 'services' '.'
+    Assert-Lab ($script:world.start.Stuck -eq 'Disabled' -and $script:world.start.Easy -eq 'Disabled') "not disabled: $($script:events -join '; ')"
+    Assert-Lab ($script:done -eq 2 -and $script:failed -eq 0 -and ($script:out -join "`n") -match 'Stuck does not stop now.*after a restart' -and ($script:out -join "`n") -match 'Easy is stopped') "report: $($script:out -join ' / ')"
+}
+Run-Lab 'Cleanup: Remote Registry is not offered while DFS Namespace waits for it' {
+    foreach ($waits in $true, $false) {
+        New-World; $script:world.services = @([pscustomobject]@{ Name='RemoteRegistry'; DisplayName='r'; State='Running'; StartMode='Auto'; PathName='C:\Windows\System32\svchost.exe' })
+        $script:world.reg['HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'] = @{ DependOnService = @($(if ($waits) { 'RemoteRegistry' } else { 'RpcSs' })) }
+        Invoke-Cleanup @() 'services'
+        Assert-Lab ([bool]$script:offered.Count -ne $waits) "waits ${waits}: offered $($script:offered.Count)"
+    }
+}
+Run-Lab 'Cleanup: missing IIS tools or a stopped Server service cost only their own area, and are counted' {
+    foreach ($a in 'web','ftp','shares') {
+        New-World; $script:world.sites = 'fail'; $script:world.shares = 'fail'; $script:world.services = @([pscustomobject]@{ Name='W3SVC'; State='Running' }, [pscustomobject]@{ Name='FTPSVC'; State='Running' })
+        Invoke-Cleanup @() $a '.'
+        Assert-Lab ($script:failed -eq 1 -and ($script:out -join "`n") -match 'FAILED: .*could not be read.*-Only') "${a}: failed $($script:failed): $($script:out -join ' / ')"
+    }
+}
+Run-Lab 'Cleanup: a kept folder does not protect every web folder through the C$ share' {
+    New-World; $script:world.services = @([pscustomobject]@{ Name='W3SVC'; State='Running' }); $script:world.broad = @('X:\sites\old','X:\sites\kept')
+    $script:world.sites = @('old','kept' | ForEach-Object { [pscustomobject]@{ Name=$_; Id=1; State='Started'; PhysicalPath="X:\sites\$_"; Bindings=@{ Collection=@([pscustomobject]@{ protocol='http'; bindingInformation='*:80:www.example' }) } } })
+    $script:world.shares = @([pscustomobject]@{ Name='C$'; Path='X:\' })
+    Invoke-Cleanup @('web','X:\sites\kept') 'web' 'nothing is picked'
+    $t = @($script:offered | Where-Object { $_.Text -match 'may change files' } | ForEach-Object { $_.Text }) -join '; '
+    Assert-Lab ($t -match 'X:\\sites\\old' -and $t -notmatch 'X:\\sites\\kept') "offered: $t"
+}
+Run-Lab 'Cleanup firewall: a rule for a program in a temp, public or user folder, or for a shell, is offered with any ports' {
+    New-World; $script:world.services = @([pscustomobject]@{ Name="MpsSvc"; State="Running" })
+    $rule = { param($program, $port, $group, $service, $source) $script:i++; [pscustomobject]@{ Name="r$($script:i)"; DisplayName="rule $($script:i)"; Group=$group; Enabled='True'; Profile='Any'; PolicyStoreSourceType=$(if ($source) { $source } else { 'Local' }); Program=$program; Protocol='TCP'; LocalPort=$port; Service=$(if ($service) { $service } else { 'Any' }) } }
+    $script:i = 0
+    $script:world.fw = @(
+        (& $rule 'C:\Users\Public\evil.exe' 'Any'), (& $rule 'C:\Windows\Temp\e.exe' '4000-5000'), (& $rule 'C:\Users\bob\Downloads\e.exe' 'Any'), (& $rule 'C:\Windows\System32\cmd.exe' 'Any'), (& $rule 'C:\Users\Public\e.exe' '3389'), (& $rule 'C:\Users\Public\e.exe' 'Any' '@fake.dll,-1'), (& $rule 'C:\Users\Public\e.exe' '4444'),
+        (& $rule 'C:\Apps\web.exe' 'Any'), (& $rule 'C:\Windows\System32\svchost.exe' '3389' '' 'TermService'), (& $rule 'C:\Users\Public\e.exe' 'Any' '' '' 'GroupPolicy'), (& $rule 'C:\Apps\own.exe' '9000'))
+    Invoke-Cleanup @() 'firewall' '.'
+    $off = ($script:events -match '^rule off' | ForEach-Object { ($_ -split ' ')[-1] }) -join ','
+    Assert-Lab ($off -eq 'r1,r2,r3,r4,r5,r6,r7,r11') "turned off: $off  $($script:out -join ' / ')"
+    Assert-Lab (@($script:offered | Where-Object { $_.Bad }).Count -eq 7) 'not marked [!]'
 }
 
 # ------------------------------------------------------------------ Audit
@@ -686,6 +956,7 @@ Run-Lab 'H4 image test: Harden and Users really act, and an unexpected exit code
         foreach ($m in [regex]::Matches($a, '-([A-Za-z]+)')) { Assert-Lab ($names -contains $m.Groups[1].Value) "Harden has no -$($m.Groups[1].Value)" }
     }
     Assert-Lab ($script:runs['users-apply'].Args -match '-Apply' -and $script:runs['users-apply'].Args -match '-AllowDomainChanges') 'Users would only review a domain controller'
+    Assert-Lab ((@($script:runs['users-apply'].Allowed) -join ',') -eq '0,2') 'a Users run that only reported would count as a broken script'
     $os = [pscustomobject]@{ ProductType = 3 }; $script:rec = @(); $results = 'x'
     function Add-Content { param($Path, $Value, $Encoding) $script:rec += $Value }
     Save-Result 'harden' '3' @(0,2) 'Harden.ps1'; Save-Result 'harden' '2' @(0,2) 'Harden.ps1'; Save-Result 'cleanup' 'timeout' @(0) 'Cleanup.ps1'
