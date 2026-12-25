@@ -117,6 +117,7 @@ function Wait-Ready {
         Log "Active Directory ready: $ok after $([int]((Get-Date) - $t0).TotalSeconds)s"
     }
     foreach ($es in Get-Service CSSClient, 'Scoring Engine' -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) { try { Start-Service $es.Name -ErrorAction Stop; Log "the scoring service $($es.Name) was stopped: started it" } catch { Log "the scoring service $($es.Name) does not start: $($_.Exception.Message)" } }
+    if ($lookOnly) { return }
     Log 'waiting 4 min so the scoring engine finishes a pass after boot'
     Start-Sleep 240      # let the scoring engine finish a pass after boot
 }
@@ -331,6 +332,10 @@ $updMode = if (Test-Path "$base\updates.txt") { (Get-Content "$base\updates.txt"
 $updSteps = 'updates', 'snap-updates', 'reboot-updates', 'updates-check'
 if ($updMode -eq 'only') { $steps = @($steps | Where-Object { $_.n -in (@('snap-boot', 'finish') + $updSteps) }) }
 elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $updSteps }) }
+
+# Look only: collect what a player reads, change nothing, stop
+$lookOnly = Test-Path "$base\evidence.txt"
+if ($lookOnly) { $steps = @(@{ n = 'evidence'; a = { Run-Script 'evidence' 'evidence.ps1' '' 45 } }; @($steps | Where-Object { $_.n -eq 'finish' })[0]) }
 
 # state: "<next step index> <attempts at that step>"
 $idx = 0; $tries = 0

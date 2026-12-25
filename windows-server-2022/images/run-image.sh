@@ -9,6 +9,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd); cd "$REPO"
 OUT=$REPO/out/$KEY
 W=/var/tmp/cpimg
 VM_MINUTES=${VM_MINUTES:-150}
+EVIDENCE=""; [ "${UPDATES:-}" = evidence ] && { EVIDENCE=1; UPDATES=no; }      # look only: images/guest/evidence.ps1
 UPDATES=${UPDATES:-no}; [ -n "${CONTROL:-}" ] && UPDATES=no      # yes: update step after the scripts; only: nothing but updates
 [ "$UPDATES" != no ] && VM_MINUTES=$((VM_MINUTES + 115))
 mkdir -p "$OUT/shots"
@@ -201,7 +202,7 @@ fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
 extra=(--keep "${KEEP:-}"); [ -s "$W/scoring.dat" ] && extra+=(--scoring-dat "$W/scoring.dat")
-sudo USER_LIST="${USER_LIST:-}" UPDATES="$UPDATES" CONTROL="${CONTROL:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
+sudo USER_LIST="${USER_LIST:-}" UPDATES="$UPDATES" EVIDENCE="$EVIDENCE" CONTROL="${CONTROL:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
 rc=${PIPESTATUS[0]}
 umount_win
 # Boot settings (BCD), to explain an image that stops before Windows starts
@@ -355,6 +356,13 @@ fi
 umount_win
 nbd_down
 sudo chown -R "$USER" "$OUT"
+# What the look-only mode collected holds the questions and the image's own files, and artifacts of a public repository are public: encrypt it
+if [ -d "$OUT/guest/evidence" ]; then
+    openssl rand -hex 32 > "$W/k.txt"
+    tar -C "$OUT/guest" -czf - evidence | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -out "$OUT/evidence.tgz.enc" -pass file:"$W/k.txt" \
+        && openssl pkeyutl -encrypt -pubin -inkey "$REPO/images/evidence-key.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k.txt" -out "$OUT/evidence.key.enc" || log "encrypting the evidence failed"
+    rm -rf "$OUT/guest/evidence"; shred -u "$W/k.txt"; log "evidence: $(stat -c %s "$OUT/evidence.tgz.enc") bytes, encrypted"
+fi
 "$PY" "$REPO/images/summarize.py" "$OUT" "$TITLE" | tee "$OUT/summary.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 cat "$OUT/summary.md"
 log "done"

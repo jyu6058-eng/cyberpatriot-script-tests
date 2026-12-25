@@ -11,9 +11,9 @@ on:
         required: false
         default: ''
       updates:
-        description: 'Update step: Update.ps1 with a way out to Microsoft and Mozilla only (only = nothing but updates)'
+        description: 'Update step: Update.ps1 with a way out to Microsoft and Mozilla only (only = nothing but updates; evidence = change nothing, only collect what a player would read, encrypted)'
         type: choice
-        options: ['yes', 'no', 'only']
+        options: ['yes', 'no', 'only', 'evidence']
         default: 'yes'
       pull:
         description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'

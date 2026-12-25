@@ -375,6 +375,9 @@ os.makedirs(dst, exist_ok=True)
 for f in ('Audit.ps1', 'Harden.ps1', 'Users.ps1', 'Cleanup.ps1', 'Update.ps1'):
     shutil.copy2(os.path.join(REPO, 'scripts', f), dst)
 shutil.copy2(os.path.join(REPO, 'images', 'guest', 'run.ps1'), dst)
+if os.environ.get('EVIDENCE') == '1':
+    shutil.copy2(os.path.join(REPO, 'images', 'guest', 'evidence.ps1'), dst)
+    open(os.path.join(dst, 'evidence.txt'), 'w').write('look only')
 open(os.path.join(dst, 'updates.txt'), 'w').write(os.environ.get('UPDATES') or 'no')
 if os.environ.get('CONTROL', '') == '1':
     open(os.path.join(dst, 'control.txt'), 'w').write('no scripts, only a restart')
