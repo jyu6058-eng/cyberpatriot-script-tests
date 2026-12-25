@@ -159,9 +159,11 @@ Do-It 'IIS server level: no double escaping, no TRACE, no directory listing, no 
 }
 # README: "set up HTTPS but leave HTTP open alongside it rather than forcing a redirect".
 # IIS Manager > server > Server Certificates > Create Self-Signed Certificate; The_Daily_Desk > Bindings > Add > https, 443, that certificate. No "Require SSL", no HTTP Redirect.
-$cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.HasPrivateKey -and $_.FriendlyName -eq 'NYT web and FTP' -and $_.NotAfter -gt (Get-Date).AddDays(30) } | Select-Object -First 1
-if (-not $cert) { Do-It 'made a certificate for HTTPS and FTPS' { $script:cert = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME, 'localhost' -CertStoreLocation Cert:\LocalMachine\My -FriendlyName 'NYT web and FTP' -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2) -ErrorAction Stop } }
+function Get-MyCert { Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.HasPrivateKey -and $_.FriendlyName -eq 'NYT web and FTP' -and $_.NotAfter -gt (Get-Date).AddDays(30) } | Select-Object -First 1 }
+if (-not (Get-MyCert)) { Do-It 'made a certificate for HTTPS and FTPS' { New-SelfSignedCertificate -DnsName $env:COMPUTERNAME, 'localhost' -CertStoreLocation Cert:\LocalMachine\My -FriendlyName 'NYT web and FTP' -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2) -ErrorAction Stop | Out-Null } }
+$cert = Get-MyCert
 Do-It 'HTTPS on port 443 next to HTTP on port 80, no redirect' {
+    if (-not $cert) { throw 'there is no certificate' }
     Edit-Iis { param($sm, $cfg)
         $s = $sm.Sites | Where-Object Name -eq $web
         if (-not @($s.Bindings | Where-Object Protocol -eq 'https').Count) { [void]$s.Bindings.Add('*:443:', [byte[]]$cert.GetCertHash(), 'My') }
@@ -174,7 +176,10 @@ Do-It 'HTTPS on port 443 next to HTTP on port 80, no redirect' {
 
 # ---- FTP: README "secured to the best of our ability, and anonymous authentication is enabled"; "Nothing inside ftproot should be modified" -------
 # IIS Manager > NYT_Transfer > FTP SSL Settings: pick the certificate, "Require SSL connections"; FTP Logging > Enable (the server's default was off too)
+# SslAllow = plain text still allowed, SslRequire = encryption required
+function Set-FtpSsl([string]$policy) { Edit-Iis { param($sm, $cfg) $ssl = ($sm.Sites | Where-Object Name -eq $ftp).GetChildElement('ftpServer').GetChildElement('security').GetChildElement('ssl'); foreach ($n in 'controlChannelPolicy', 'dataChannelPolicy') { $ssl.SetAttributeValue($n, $policy) } }; Restart-Ftp }
 Do-It 'FTP: encryption required, log on, anonymous sign-in stays on' {
+    if (-not $cert) { throw 'there is no certificate: encryption stays optional' }
     Edit-Iis { param($sm, $cfg)
         $f = ($sm.Sites | Where-Object Name -eq $ftp).GetChildElement('ftpServer'); $ssl = $f.GetChildElement('security').GetChildElement('ssl')
         $ssl.SetAttributeValue('serverCertHash', $cert.Thumbprint); $ssl.SetAttributeValue('serverCertStoreName', 'MY'); $ssl.SetAttributeValue('ssl128', $true)
@@ -184,7 +189,8 @@ Do-It 'FTP: encryption required, log on, anonymous sign-in stays on' {
         $dbf = $cfg.GetSection('system.ftpServer/security/authentication').GetChildElement('denyByFailure')      # server > FTP Logon Attempt Restrictions
         $dbf.SetAttributeValue('enabled', $true); $dbf.SetAttributeValue('maxFailure', 4); $dbf.SetAttributeValue('entryExpiration', [TimeSpan]'00:00:30')
     }
-    Restart-Ftp; if ((Get-AnonFtp 'LIST') -notmatch 'hola\.txt') { throw 'anonymous FTP over TLS does not list hola.txt' }
+    # FTP is a critical service: when it does not work with encryption required, encryption becomes optional again
+    try { Restart-Ftp; if ((Get-AnonFtp 'LIST') -notmatch 'hola\.txt') { throw 'anonymous FTP over TLS does not list hola.txt' } } catch { $e = $_.Exception.Message; Set-FtpSsl 'SslAllow'; throw "$e - encryption is optional again" }
 }
 # NYT_Transfer > FTP User Isolation > "User name directory (disable global virtual directories)". Anonymous then starts in LocalUser\Public; a VIRTUAL
 # directory /LocalUser/Public that points to ftproot gives that without changing anything inside ftproot. Goes back if anonymous FTP stops working.
@@ -297,6 +303,14 @@ Do-It 'Internet Explorer turned off' {
 Do-It 'IIS, HTTP, HTTPS and anonymous FTP work' {
     foreach ($s in 'W3SVC', 'WAS', 'ftpsvc') { if ((Get-Service $s).Status -ne 'Running') { Start-Service $s -ErrorAction Stop } }
     if ((Get-Page 80) -notmatch '^HTTP/1\.1 200') { throw 'HTTP' }; if ((Get-Page 443 -tls) -notmatch '^HTTP/1\.1 200') { throw 'HTTPS' }; if ((Get-AnonFtp 'LIST') -notmatch 'hola\.txt') { throw 'FTP' }
+}
+# Look at the score report on the desktop, as in a real round: a penalty "FTP site is inaccessible" (10 points) means that the check signs in without encryption
+Do-It 'the score report has no FTP penalty' {
+    $rep = 'C:\aeacus\assets\ScoringReport.html'; if (-not (Test-Path $rep)) { throw 'no score report found' }
+    $see = { $from = Get-Date; for ($i = 0; $i -lt 40 -and (Get-Item $rep).LastWriteTime -lt $from.AddSeconds(70); $i++) { Start-Sleep 6 }; [IO.File]::ReadAllText($rep) -match 'FTP site is inaccessible' }
+    if (-not (& $see)) { Write-Host '  FTP with encryption required: no penalty'; return }
+    Set-FtpSsl 'SslAllow'; Write-Host '  penalty seen: encryption is optional now'
+    if (& $see) { throw 'the penalty is still there' }
 }
 Do-It 'looked for other files with a made-up date' {
     $end = (Get-Date).AddSeconds(100); $todo = New-Object Collections.Generic.Stack[string]; foreach ($d in 'C:\Windows', $env:ProgramFiles, $x86, 'C:\ProgramData', 'C:\Users') { $todo.Push($d) }; $hits = 0
