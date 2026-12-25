@@ -871,4 +871,4 @@ if ($Apply) {
 }
 $unused = @($Keep | Where-Object { -not $script:keepUsed[$_] -and -not ($_ -match '\\' -and (Test-Path -LiteralPath $_)) })   # a real folder with nothing to protect in it is not a typo
 if ($unused.Count -and $Only.Count -eq 0) { Say "  These -Keep words matched nothing here. Check the spelling: $($unused -join ', ')" 'Yellow' }
-Say '  Still by hand: application updates, Firefox and OpenSSH settings, WMI subscriptions, the hosts file, and the rest of the Audit.ps1 report.' 'Cyan'
+Say '  Still by hand: WMI subscriptions and the rest of the Audit.ps1 report. For Firefox, Thunderbird and Windows updates run Update.ps1.' 'Cyan'

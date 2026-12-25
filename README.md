@@ -8,7 +8,7 @@ with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow
 | Computer | Use | What is in it |
 |---|---|---|
 | Windows Server 2022 | [`windows-server-2022/scripts/`](windows-server-2022/scripts) | Audit, Cleanup, Harden, Users, Update. Finds and fixes the most. |
-| Windows 10 or 11, or another Windows Server | [`scripts/`](scripts) | Audit, Harden, Users, Update. More general, no Cleanup. |
+| Windows 10 or 11, or another Windows Server | [`scripts/`](scripts) | Audit, Cleanup, Harden, Users, Update. More general. Cleanup is made for Server 2022; on Windows 10/11 add `-Force`. |
 | Either, if you want a menu | [`cp-windows/`](cp-windows) | Start `START-HERE.cmd`. On a server it can read the README for you and protects the services you confirm. Its own Audit, Users and Harden; no Cleanup or Update. |
 
 Use one set per image: the scripts in them have the same names but are different.
@@ -46,7 +46,16 @@ version). It shows what is old and changes nothing without `-Apply`:
     .\Update.ps1 -Apply -SkipWindows   # only the apps, asks before each one
     .\Update.ps1 -Apply                # Windows updates too: slow, take a snapshot first
 
-`tests/run-update.ps1` tests it on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
+`scripts/Cleanup.ps1` handles programs, files, startup items, tasks, services, shares, the hosts file, firewall rules, web
+sites, SSH and FTP. It shows a preview without `-Apply`, asks before each change, and writes an `UNDO.txt`. Put the
+README's critical services after `-Keep`:
+
+    .\Cleanup.ps1                      # preview, start here
+    .\Cleanup.ps1 -Apply -Keep rdp,ssh
+
+It is the same file as in `windows-server-2022/`. `tests/run-cleanup-basic.ps1` tests it here on Server 2022 and Windows 11.
+
+`tests/run-update.ps1` tests `Update.ps1` on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
 Windows updates it installs only Defender's own, because the others need a restart.
 
 ## Linux: `scripts/ccp-script.sh`
