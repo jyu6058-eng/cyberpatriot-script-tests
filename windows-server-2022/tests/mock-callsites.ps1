@@ -148,7 +148,7 @@ $hardenStandIns = {
         $script:events.Add("stop $Name"); $script:world.svc[$Name] = 'Stopped' }
     function sc.exe { $script:events.Add("sc $args"); $global:LASTEXITCODE = [int]$script:world.scFails; if (-not $script:world.scFails -and $args[2] -eq 'depend=') { $script:world.reg["HKLM:\SYSTEM\CurrentControlSet\Services\$($args[1])"].DependOnService = @($args[3] -split '/' | Where-Object { $_ }) } }
     function Set-Service { param($Name, $StartupType, $ErrorAction) $script:events.Add("set-service $Name $StartupType"); $script:world.start[$Name] = $StartupType }
-    function Start-Service { param($Name, $ErrorAction) foreach ($n in $Name) { $script:events.Add("start $n"); if ($script:world.svcBroken -or ($n -eq 'Dfs' -and $script:world.dfsNeedsIt -and $script:world.svc['RemoteRegistry'] -ne 'Running')) { throw 'mock: does not start' }; $script:world.svc[$n] = 'Running' } }
+    function Start-Service { param($Name, $ErrorAction) foreach ($n in $Name) { $script:events.Add("start $n"); if ($script:world.svcBroken -or ($n -eq 'Dfs' -and $script:world.dfsNeedsIt -and $script:world.svc['RemoteRegistry'] -ne 'Running') -or ($n -eq 'Dfs' -and $script:world.dfsBroken)) { throw 'mock: does not start' }; $script:world.svc[$n] = 'Running' } }
     function Set-NetFirewallProfile { param($Profile, $Enabled, $DefaultInboundAction, $DefaultOutboundAction, $LogBlocked, $LogAllowed, $LogMaxSizeKilobytes, $ErrorAction) $script:events.Add("firewall on: $($Profile -join ',')"); foreach ($p in $script:world.profiles) { if ($Profile -contains $p.Name) { $p.Enabled = 'True'; $p.DefaultInboundAction = 'Block' } } }
     function Set-Reg { param($Path, $Name, $Value, $Type) $script:events.Add("set-reg $Path|$Name=$Value") }
     function Write-Registry { param($key, $item) $script:events.Add("write $($item.Path)|$($item.Name)=$($item.Value)") }
@@ -642,7 +642,7 @@ $cleanStandIns = {
     function Pick { param($items, $verb) foreach ($i in @($items | Where-Object { $_ })) { $script:offered.Add([pscustomobject]@{ Verb=$verb; Text=$i.Text; Bad=$i.Bad }) } }
     function Do-It { throw 'mock: nothing was picked' }
     function Show-Script { }
-    function Test-Signed { param($path, $who) "$path" -like 'C:\Windows\System32\*' -and "$path" -notin @($script:world.foreign) + $script:world.missing }
+    function Test-Signed { param($path, $who) -not $script:world.noSigs -and "$path" -like 'C:\Windows\System32\*' -and "$path" -notin @($script:world.foreign) + $script:world.missing }
     function Get-RegData { param($key, $name) if ($script:world.reg["$key"]) { $script:world.reg["$key"][$name] } }
     function Get-Item { param($LiteralPath, $Path, [switch]$Force, $ErrorAction) if ($LiteralPath -and $script:world.reg["$LiteralPath"]) { [pscustomobject]@{ V=$script:world.reg["$LiteralPath"] } | Add-Member ScriptMethod GetValueNames { @($this.V.Keys) } -PassThru | Add-Member ScriptMethod GetValue { $this.V[$args[0]] } -PassThru } }
     function Get-ChildItem { }
@@ -966,6 +966,18 @@ Run-Lab 'Harden: a dependency list with only Remote Registry in it is emptied, a
     New-World; $w = $script:world; $w.svc.RemoteRegistry = 'Running'; $w.svc.Dfs = 'Running'; $w.deps.RemoteRegistry = @('Dfs'); $w.reg[$dk] = @{ DependOnService = @('RemoteRegistry') }
     Invoke-Harden @{ DryRun = $true } @(,$svcPart); Assert-Lab (-not @($script:events -match '^(sc|stop|start|set-service) ').Count -and ($script:out -join ' ') -match 'would DFS Namespace.*would Remote Registry') "dry run: $($script:events -join '; ') $($script:out -join ' / ')"
 }
+Run-Lab 'Harden: DFS Namespace that never starts gets Remote Registry only when it waited for it, and Remote Registry goes back' {
+    $dk = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'
+    foreach ($waited in $true, $false) {
+        New-World; $w = $script:world; $w.svc.RemoteRegistry = 'Running'; $w.svc.Dfs = $(if ($waited) { 'Running' } else { 'Stopped' }); $w.deps.RemoteRegistry = @(if ($waited) { 'Dfs' }); $w.dfsBroken = $true
+        $w.reg[$dk] = @{ DependOnService = @(if ($waited) { 'LanmanServer', 'RemoteRegistry' } else { 'LanmanServer' }) }
+        Invoke-Harden @{} @(,$svcPart); $ev = $script:events -join '; '; $txt = $script:out -join "`n"
+        Assert-Lab ($w.start.RemoteRegistry -eq 'Disabled' -and $w.svc.RemoteRegistry -eq 'Stopped') "waited ${waited}: Remote Registry is $($w.svc.RemoteRegistry)/$($w.start.RemoteRegistry): $ev"
+        Assert-Lab (($w.reg[$dk].DependOnService -join ',') -eq 'LanmanServer') "waited ${waited}: Dfs waits for $($w.reg[$dk].DependOnService -join ',')"
+        Assert-Lab (($script:events -contains 'start RemoteRegistry') -eq $waited) "waited ${waited}: $ev"
+        Assert-Lab ($txt -match 'FAILED: DFS Namespace.*Now: DFS Namespace Stopped, Remote Registry Stopped/Disabled') "waited ${waited}: the state is not named: $txt"
+    }
+}
 Run-Lab 'Harden: planted Explorer, DSRM, Shadow and Firefox update values get the safe value, missing ones are not invented' {
     $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; $tsp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'; $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'; $ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
     $tree = Get-Script Harden
@@ -1200,6 +1212,16 @@ Run-Lab 'Cleanup and Audit: what a task inside \Microsoft\ may start' {
     $r = Invoke-Audit '^foreach \(\$t in \$allTasks \| Where-Object \{ \$_\.TaskPath -like' @{ allTasks = $script:world.tasks; msSigned = @{} }
     foreach ($n in 'netcat','vbs','vbs2','program') { Assert-Lab ($r -match "(?m)^\[!\].*\\$n  ") "Audit misses ${n}: $r" }
     Assert-Lab ($r -notmatch 'stock|absent') "Audit reports a task of Windows: $r"
+}
+Run-Lab 'Cleanup: when Windows cannot read signatures, its own tasks are only [?], and it says so once' {
+    $s = 'C:\Windows\System32'; $task = { param($n, $exe, $arg) [pscustomobject]@{ TaskName=$n; TaskPath='\Microsoft\Windows\A\'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$exe; Arguments=$arg }, [pscustomobject]@{ Execute="$s\last.exe" }); Principal=@{ LogonType='S4U' } } }
+    New-World; $script:world.noSigs = $true
+    $script:world.tasks = @((& $task 'a' "$s\good.exe"), (& $task 'b' "$s\gatherNetworkInfo.vbs"), (& $task 'c' 'C:\Program Files\Windows Defender\MpCmdRun.exe'), (& $task 'shell' 'powershell.exe' '-enc QQBB'), (& $task 'temp' 'C:\Users\Public\x.exe'))
+    Invoke-Cleanup @() 'tasks'
+    $bad = @($script:offered | Where-Object { $_.Bad } | ForEach-Object { ($_.Text -split '\\A\\|  ')[1] } | Sort-Object) -join ','
+    Assert-Lab ($bad -eq 'shell,temp' -and $script:offered.Count -eq 5) "[!]: $bad, offered $($script:offered.Count)"
+    Assert-Lab (@($script:out -match 'cannot check signatures').Count -eq 1) 'not said once'
+    New-World; $script:world.tasks = @((& $task 'a' "$s\good.exe")); Invoke-Cleanup @() 'tasks'; Assert-Lab (-not ($script:out -match 'cannot check signatures')) 'said on a normal server'
 }
 Run-Lab 'Audit: commands of tasks and Run keys are shown, the password in them is not' {
     New-World

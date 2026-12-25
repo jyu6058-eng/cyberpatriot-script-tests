@@ -66,8 +66,13 @@ function Test-ExpectedReplicationIdentity([string]$sid,[string]$domainSid,[strin
 }
 # Hides the password itself and nothing else: commands, arguments, paths, addresses and ports stay readable (forensics questions ask for them)
 function Get-SafeLine([string]$text) {
-    $value = '(?:"[^"]*"|''[^'']*''|[^\s"'',;&|]+)'
+    $quoted = '(?:(?:"[^"]*")+|(?:''[^'']*'')+)'      # "a""b" is one text in VBScript
+    $value = "(?:$quoted|[^\s`"',;&|]+)"
     $h = '[hidden]'
+    # script variables: strPassword = "x", $pw = 'x', $cred = 'x', set pw=x
+    $text = $text -replace "(?i)((?<![\w-])[`$]?\w*(?:password|passwd|passphrase|pwd)\w*\s*=\s*)(?![=`$(\[])$value", "`$1$h"
+    $text = $text -replace "(?i)((?<![\w-])(?:[`$]\w*(?:pw|pass|creds?|credentials?|secret|token)|\w*_?(?:pw|creds?|credentials?|secret|token))\d*\s*=\s*)$quoted", "`$1$h"
+    $text = $text -replace "(?i)(\bset\s+`"?\w*(?:pw|pass|cred|secret|token)\d*=)(?!\[)[^`"&|\r\n]+", "`$1$h"
     $text = $text -replace "(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|credential|cpassword)\b[`"']?\s*[:=]\s*)(?!\[hidden\])$value", "`$1$h"
     $text = $text -replace "(?i)((?:^|\s)(?:--?|/)(?:password|passwd|passphrase|pass|pwd|pw|rp|token|secret)\s+)(?![-/\[])$value", "`$1$h"
     $text = $text -replace "(?i)(\bp[sa]exec\S*\s.*?\s[-/]p\s+)(?!\[)$value", "`$1$h"

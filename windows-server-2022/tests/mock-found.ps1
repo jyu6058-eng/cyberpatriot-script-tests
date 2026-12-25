@@ -21,6 +21,8 @@ $standIns = {
     function Step { }
     function Pick { param($items, $verb) foreach ($i in @($items | Where-Object { $_ })) { $script:offered += [pscustomobject]@{ Text = $i.Text; Bad = $i.Bad }; if ($script:w.pick -and $i.Text -match $script:w.pick) { $i } } }
     function Show-Script { }
+    function Get-FileHash { [pscustomobject]@{ Hash = '0' } }
+    function Export-Csv { }
     function Add-Leftover { param($cmd) $script:ev.Add("leftover $cmd") }
     function Test-Signed { param($path, $who) "$path" -match 'genuine' }
     function Start-Sleep { }
@@ -147,6 +149,7 @@ Test-Case 'What stays: folders of others, of a service, of -Keep, of a [?] progr
         Assert-Lab ($script:failed -eq [int]($c -eq 'failed')) "$c : failed $($script:failed): $($script:out -join ' / ')"
     }
 }
+$toolRx = . ([scriptblock]::Create($cleanTree.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$toolRx' }, $true).Right.Extent.Text))
 $loosePart = '^if \(\$inPrograms\.Count\) \{\s+\$progs'
 Test-Case 'Tools copied into Program Files: only folders that belong to nothing are offered, and [!] only when nothing runs from them' {
     New-Lab '^NOTHING'
@@ -154,7 +157,7 @@ Test-Case 'Tools copied into Program Files: only folders that belong to nothing 
     $script:w.programs = @((New-Program 'App' 'Program Files\App'), (New-Program 'Nmap 7.9' ''), [pscustomobject]@{ Name = 'W'; Folder = "$lab\Program Files\Wire\"; Uninstall = ''; Quiet = '' })
     $script:w.services = @([pscustomobject]@{ Name = 'Needed'; PathName = "$lab\Program Files\Svc\srv.exe" })
     $in = @([IO.Directory]::GetFiles("$lab\Program Files", '*.exe', 'AllDirectories'))
-    Invoke-Clean 'files' 0 @("$lab\Program Files\Kept") $loosePart @{ inPrograms = $in }
+    Invoke-Clean 'files' 0 @("$lab\Program Files\Kept") $loosePart @{ inPrograms = $in; toolRx = $toolRx }
     $t = @($script:offered | ForEach-Object { "$(($_.Text -split '\\   ')[0] | Split-Path -Leaf)$(if ($_.Bad) { '!' } else { '?' })" } | Sort-Object) -join ','
     Assert-Lab ($t -eq 'App 2!,John!,Svc?,Tools?,XMRig!') "offered: $t"
     Assert-Lab (($script:offered.Text -join "`n") -match 'a service runs from it: Needed') 'the service is not named'
@@ -162,10 +165,23 @@ Test-Case 'Tools copied into Program Files: only folders that belong to nothing 
 Test-Case 'Tools copied into Program Files: the whole folder is moved and comes back, an error costs one folder' {
     New-Lab '.'; Write-Lab 'Program Files\A\nc.exe'; Write-Lab 'Program Files\B\nc.exe'; Write-Lab 'Program Files\B\c.json' '{}'
     $in = @("$lab\Program Files\A\nc.exe", "$lab\Program Files\B\nc.exe"); $script:w.fail = @{ 'Move-Item' = '*\A' }; $script:w.failText = 'mock: in use'
-    Invoke-Clean 'files' 0 @() $loosePart @{ inPrograms = $in }
+    Invoke-Clean 'files' 0 @() $loosePart @{ inPrograms = $in; toolRx = $toolRx }
     Assert-Lab ($script:failed -eq 1 -and $script:done -eq 1 -and [IO.File]::Exists("$lab\Program Files\A\nc.exe") -and -not [IO.Directory]::Exists("$lab\Program Files\B")) "failed $($script:failed) done $($script:done): $($script:out -join ' / ')"
     $u = @([IO.File]::ReadAllLines("$lab\bk\UNDO.txt") | Where-Object { $_ -match '^Move-Item.*\\B''$' }); $script:w.fail = $null; . ([scriptblock]::Create($u[0]))
     Assert-Lab ((Read-Lab 'Program Files\B\c.json') -eq '{}') 'the undo line does not bring it back'
+}
+
+Test-Case 'Tools copied into Program Files: next to other programs only the tool file is [!], and it is named' {
+    New-Lab '^NOTHING'; foreach ($f in 'PHP\php.exe', 'PHP\php.ini', 'PHP\ext\nc.exe', 'john-1.9-win64\run\john.exe', 'john-1.9-win64\run\unshadow.exe', 'XMRigCI\xmrig.exe', 'XMRigCI\config.json') { Write-Lab "Program Files\$f" }
+    $in = @("$lab\Program Files\PHP\ext\nc.exe", "$lab\Program Files\john-1.9-win64\run\john.exe", "$lab\Program Files\XMRigCI\xmrig.exe")
+    Invoke-Clean 'files' 0 @() $loosePart @{ inPrograms = $in; toolRx = $toolRx }
+    $t = @($script:offered | ForEach-Object { "$(if ($_.Bad) { '!' } else { '?' })$(($_.Text -split '   ')[0].Replace("$lab\Program Files\", ''))" } | Sort-Object) -join ','
+    Assert-Lab ($t -eq '!john-1.9-win64\,!PHP\ext\nc.exe,!XMRigCI\,?PHP\') "offered: $t"
+    $php = @($script:offered | Where-Object { -not $_.Bad })[0].Text
+    Assert-Lab ($php -match 'because of ext\\nc\.exe' -and $php -match 'other programs in it: php\.exe' -and ($script:offered.Text -join "`n") -match 'because of xmrig\.exe') "not named: $($script:offered.Text -join ' / ')"
+    $script:w.pick = 'only this file'; $script:offered = @(); Invoke-Clean 'files' 0 @() $loosePart @{ inPrograms = $in; toolRx = $toolRx }
+    Assert-Lab ($script:done -eq 1 -and -not [IO.File]::Exists($in[0]) -and [IO.File]::Exists("$lab\Program Files\PHP\php.exe")) 'the wrong thing was moved'
+    $null = Invoke-Undo; Assert-Lab ([IO.File]::Exists($in[0])) 'the undo line does not bring the file back'
 }
 
 # ------------------------------------------------------------------ files
@@ -211,6 +227,25 @@ Test-Case 'SSH: new unsafe settings, the welcome text and the permissions are fi
     Assert-Lab (($script:out -join "`n") + ($script:offered.Text -join "`n") -notmatch 'Wonka') 'the password of the welcome text is shown'
     $null = Invoke-Undo
     Assert-Lab ((Read-Lab 'ProgramData\ssh\sshd_config') -ceq $cfg -and (Read-Lab 'ProgramData\ssh\b.txt') -match 'Wonka' -and (Get-Sddl) -eq $acl) "undo: $(Get-Sddl) instead of $acl"
+}
+Test-Case 'SSH: unsafe lines after Match or Include are named with their line number and stay as they are' {
+    foreach ($word in 'Match Group administrators', 'Include other.conf') {
+        New-SshLab 'Hello'; $text = "Port 22`r`n$word`r`n    PermitRootLogin yes`r`n#PermitTunnel yes`r`n    PermitEmptyPasswords yes`r`nPermitTunnel no`r`nPermitUserEnvironment A,B`r`n"; Write-Lab 'ProgramData\ssh\sshd_config' $text
+        Invoke-Clean 'ssh'; $named = @($script:out -match '^    \[\?\] .*sshd_config, line \d+: ')
+        Assert-Lab ($named.Count -eq 3 -and $named[0] -match 'line 3: PermitRootLogin yes ' -and $named[1] -match "line 5: .*write 'PermitEmptyPasswords no'" -and $named[2] -match 'line 7: ') "$word : $($named -join ' / ')"
+        Assert-Lab ($named[0] -match ([regex]::Escape($word)) -and (Read-Lab 'ProgramData\ssh\sshd_config') -ceq $text -and $script:offered.Count -eq 1) "$word : changed or offered: $($script:offered.Text -join ' / ')"
+    }
+}
+Test-Case 'SSH: every right that lets somebody change sshd_config counts, reading does not' {
+    foreach ($c in @('0x1200a9', $false), @('0x2', $true), @('0x4', $true), @('SD', $true), @('WD', $true), @('WO', $true), @('GW', $true)) {
+        foreach ($who in 'WD', 'BU', 'AU', 'IU', 'BG', 'AN') {
+            New-SshLab 'Hello'; Write-Lab 'ProgramData\ssh\sshd_config' 'Port 22'; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $a = New-Object Security.AccessControl.FileSecurity; $a.SetSecurityDescriptorSddlForm("D:PAI(A;;FA;;;$me)(A;;FA;;;SY)(A;;$($c[0]);;;$who)", 'Access'); ([IO.FileInfo]"$lab\ProgramData\ssh\sshd_config").SetAccessControl($a)
+            Invoke-Clean 'ssh'
+            Assert-Lab ($script:offered.Count -eq [int]$c[1] -and $script:done -eq [int]$c[1] -and $script:failed -eq 0) "$($c[0]) for $who : offered $($script:offered.Count), done $($script:done)"
+            Assert-Lab (-not $c[1] -or (Get-Sddl) -notmatch "$($c[0]);;;$who\)") "$($c[0]) for $who stays: $(Get-Sddl)"
+        }
+    }
 }
 Test-Case 'SSH: a harmless welcome text and a kept file stay, -Keep ssh keeps no unsafe setting' {
     New-SshLab 'Welcome to the server'; Invoke-Clean 'ssh'; Assert-Lab ((Read-Lab 'ProgramData\ssh\b.txt') -eq 'Welcome to the server') 'a harmless text was changed'

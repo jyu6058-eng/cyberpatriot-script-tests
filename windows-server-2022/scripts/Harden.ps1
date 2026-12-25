@@ -1894,10 +1894,22 @@ if (-not $KeepServices) {
     }
     if ($dfs -and $dfs.StartType -ne 'Disabled' -and -not $DryRun -and (Get-Service Dfs).Status -ne 'Running') {
         Run 'DFS Namespace (Dfs) started' {
-            try { Start-Service Dfs -ErrorAction Stop }
-            catch {      # then it does need Remote Registry here: Group Policy matters more
+            try { Start-Service Dfs -ErrorAction Stop; return } catch { $first = "$($_.Exception.Message)".Trim() }
+            $state = { "Now: DFS Namespace $((Get-Service Dfs).Status), Remote Registry $((Get-Service RemoteRegistry -ErrorAction SilentlyContinue).Status)/$((Get-Service RemoteRegistry -ErrorAction SilentlyContinue).StartType)" }
+            if ($dfsWas -notcontains 'RemoteRegistry') { throw "$first DFS Namespace did not wait for Remote Registry before, so Remote Registry was not touched for it. $(& $state)" }
+            # Then it may need Remote Registry here: Group Policy matters more. If that does not help either, both go back to how they were a moment ago.
+            $rr = Get-Service RemoteRegistry -ErrorAction Stop; $rrType = "$($rr.StartType)"; $rrOn = "$($rr.Status)" -eq 'Running'; $depNow = @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService') | Where-Object { $_ }) -join '/'
+            try {
                 sc.exe config Dfs depend= ($dfsWas -join '/') | Out-Null; Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry, Dfs -ErrorAction Stop
                 Say '  Remote Registry is on again: DFS Namespace does not start without it.' 'Yellow'
+            } catch {
+                $second = "$($_.Exception.Message)".Trim()
+                try {
+                    sc.exe config Dfs depend= $(if ($depNow) { $depNow } else { '/' }) | Out-Null
+                    if (-not $rrOn) { Stop-Service RemoteRegistry -Force -ErrorAction Stop }
+                    Set-Service RemoteRegistry -StartupType $rrType -ErrorAction Stop
+                } catch { $second += " Remote Registry could not be put back: $("$($_.Exception.Message)".Trim())" }
+                throw "$second With Remote Registry on it did not start either. $(& $state). Look in Event Viewer > Windows Logs > System for the reason."
             }
         }
     }

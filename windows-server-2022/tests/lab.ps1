@@ -3,7 +3,7 @@
 # them is neither harmless nor a stand-in, the test stops, so nothing on this computer can be read or changed by accident.
 $script:labSafe = 'Where-Object','ForEach-Object','Select-Object','Sort-Object','Measure-Object','Out-Null','Out-String','Format-List','Format-Table','Get-Date','Join-Path','Split-Path','New-Object','Add-Member','Write-Output'
 # Script blocks that a section calls through a variable. Their text is part of the section, so it is checked as well.
-$script:labBlocks = 'part','sb','action','command','cpDo','cpCheck','cpAction','cpRollback','flat','hits','toSid','isUser','applyAudit'
+$script:labBlocks = 'part','sb','action','command','cpDo','cpCheck','cpAction','cpRollback','flat','hits','toSid','isUser','applyAudit','state'
 $script:labTypes = '^(Microsoft\.Win32\.Registry\w*|Diagnostics\.Process|System\.Diagnostics\.Process|Net\.\w+|ADSI|wmi\w*|ServiceProcess\..*|Reflection\..*|Runtime\..*|AppDomain|PowerShell)$'
 $script:labTrees = @{}
 

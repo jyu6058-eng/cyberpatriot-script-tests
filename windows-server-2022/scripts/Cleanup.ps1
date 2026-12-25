@@ -292,8 +292,13 @@ function Get-CommandFiles([string]$cmd) {
 }
 # Hides the password itself and nothing else: commands, arguments, paths, addresses and ports stay readable (forensics questions ask for them)
 function Get-SafeLine([string]$text) {
-    $value = '(?:"[^"]*"|''[^'']*''|[^\s"'',;&|]+)'
+    $quoted = '(?:(?:"[^"]*")+|(?:''[^'']*'')+)'      # "a""b" is one text in VBScript
+    $value = "(?:$quoted|[^\s`"',;&|]+)"
     $h = '[hidden]'
+    # script variables: strPassword = "x", $pw = 'x', $cred = 'x', set pw=x
+    $text = $text -replace "(?i)((?<![\w-])[`$]?\w*(?:password|passwd|passphrase|pwd)\w*\s*=\s*)(?![=`$(\[])$value", "`$1$h"
+    $text = $text -replace "(?i)((?<![\w-])(?:[`$]\w*(?:pw|pass|creds?|credentials?|secret|token)|\w*_?(?:pw|creds?|credentials?|secret|token))\d*\s*=\s*)$quoted", "`$1$h"
+    $text = $text -replace "(?i)(\bset\s+`"?\w*(?:pw|pass|cred|secret|token)\d*=)(?!\[)[^`"&|\r\n]+", "`$1$h"
     $text = $text -replace "(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|credential|cpassword)\b[`"']?\s*[:=]\s*)(?!\[hidden\])$value", "`$1$h"
     $text = $text -replace "(?i)((?:^|\s)(?:--?|/)(?:password|passwd|passphrase|pass|pwd|pw|rp|token|secret)\s+)(?![-/\[])$value", "`$1$h"
     $text = $text -replace "(?i)(\bp[sa]exec\S*\s.*?\s[-/]p\s+)(?!\[)$value", "`$1$h"
@@ -630,13 +635,20 @@ if (Want 'files') {
                 if (@($progs | Where-Object { "$($_.Folder) $($_.Uninstall) $($_.Quiet)" -match $dRx -or $_.Name -match "(?i)(^|\W)$([regex]::Escape($leaf))(\W|$)" }).Count) { continue }     # an installed program: uninstall it instead
                 $word = Get-KeepWord @($d) @(Get-ToolAliases $leaf) -IncludeChildren
                 if ($word) { Say "    keep: $d  (-Keep $word)" 'DarkGray'; continue }
-                $svcs = @(Get-FolderServices $d); $foreign = @($inPrograms | Where-Object { (Test-InFolder $_ $d) -and -not (Test-Signed $_ 'Microsoft') })
-                $loose += New-Entry "$d\   the whole folder ($(@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', '))$(if ($svcs.Count) { "   a service runs from it: $($svcs -join ', '). Does the README need it?" })$(if (-not $foreign.Count) { '   (genuine Microsoft tool: does the README allow it?)' })" (-not $svcs.Count -and [bool]$foreign.Count) $d
+                $svcs = @(Get-FolderServices $d); $here = @($inPrograms | Where-Object { Test-InFolder $_ $d }); $foreign = @($here | Where-Object { -not (Test-Signed $_ 'Microsoft') })
+                $names = @($here | ForEach-Object { $_.Substring($d.Length + 1) }) -join ', '
+                # Programs that are not known tools may be what the README wants. In a folder named after a tool (john-1.9.0-win64) they belong to that tool.
+                $others = @(if (-not $toolRx.IsMatch("$leaf.exe") -and $leaf -notmatch "(?i)$badWords") { Get-ChildItem -LiteralPath $d -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(exe|com|jar)$' -and $here -notcontains $_.FullName } | ForEach-Object { $_.Name } })
+                $note = "$(if ($svcs.Count) { "   a service runs from it: $($svcs -join ', '). Does the README need it?" })$(if ($others.Count) { "   other programs in it: $(@($others | Select-Object -First 5) -join ', ')$(if ($others.Count -gt 5) { " and $($others.Count - 5) more" }). Does the README need them?" })$(if (-not $foreign.Count) { '   (genuine Microsoft tool: does the README allow it?)' })"
+                if ($others.Count) { foreach ($file in $here) { $loose += New-Entry "$file   (only this file)" ($foreign -contains $file) @{ Path = $file } } }
+                $loose += New-Entry "$d\   the whole folder, because of $names$note" (-not $svcs.Count -and -not $others.Count -and [bool]$foreign.Count) @{ Path = $d; Folder = $true }
             } catch { Add-Failure "could not look at $d" $_ }
         }
         if ($loose.Count) {
             Say ''; Say '  Tools in Program Files that no installed program belongs to'
-            foreach ($it in @(Pick $loose 'Remove')) { try { Move-FolderToBackup $it.Data "moved the folder $($it.Data)" } catch { Add-Failure "$($it.Data) was not moved" $_ } }
+            foreach ($it in @(Pick $loose 'Remove')) {
+                try { if ($it.Data.Folder) { Move-FolderToBackup $it.Data.Path "moved the folder $($it.Data.Path)" } else { Remove-PickedFiles (New-Entry $it.Text $it.Bad $it.Data.Path) } } catch { Add-Failure "$($it.Data.Path) was not moved" $_ }
+            }
         }
     }
     Say ''; Say '  Music and video'
@@ -728,6 +740,9 @@ if (Want 'tasks') {
     Step 'TASKS: scheduled tasks that are not part of Windows'
     $coreRx = '(?i)(^|\\)(wininit|csrss|smss|lsass|services|winlogon|svchost)(\.exe)?$'   # never launched by a task; wininit = instant blue screen
     $list = @(); $normal = 0
+    # svchost.exe is always signed by Microsoft. If Windows says no, it cannot read signatures now, and "not signed" means nothing.
+    $canSign = Test-Known "$env:windir\System32\svchost.exe"
+    if (-not $canSign) { Say '    Windows cannot check signatures now (even svchost.exe counts as unsigned). Tasks listed only for a missing signature are therefore [?]: most of them belong to Windows.' 'Yellow' }
     foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
         try {
             $acts = @($t.Actions | Where-Object { $_.Execute })
@@ -735,7 +750,7 @@ if (Want 'tasks') {
             if (-not $line) { $line = '(no program: a COM object)' }
             if ($line -match $engineRx) { continue }
             $inMs = $t.TaskPath -like '\Microsoft\*'
-            $why = ''
+            $why = ''; $sure = ''
             foreach ($a in $acts) {
                 $exe = [Environment]::ExpandEnvironmentVariables($a.Execute).Trim('"'); $arg = "$($a.Arguments)"
                 # Built-in tasks that run a .cmd from System32 through cmd (Software Inventory Logging: silcollector.cmd) are normal
@@ -749,14 +764,16 @@ if (Want 'tasks') {
                 elseif ($inMs -and $exe -match '^[a-z]:\\' -and $exe -notmatch '(?i)^[a-z]:\\Windows\\(System32|SysWOW64|WinSxS)\\' -and -not (Test-Known $exe)) { $why = 'review non-Microsoft program in a Microsoft task folder' }
                 # New York Times: Desktop Goose. Chocolate Factory: netcat with a Windows-like name, started by a task hidden inside \Microsoft\Windows\
                 elseif ($exe -match '(?i)^C:\\Windows\\' -and -not (Test-Known $exe) -and -not ($inMs -and -not (Test-Path -LiteralPath $exe))) { $why = 'a program in the Windows folder that is not from Microsoft' }
+                if ($why -and ($canSign -or $why -notin 'starts a script directly', 'review non-Microsoft program in a Microsoft task folder', 'a program in the Windows folder that is not from Microsoft')) { $sure = $why }
             }
+            if ($sure) { $why = $sure }
             if ($inMs -and -not $why) { continue }   # hundreds of built-in tasks
             $word = Get-KeepWord @($t.TaskName, "$($t.TaskPath)$($t.TaskName)") -Exact:([bool]$why)
-            if ($word) { Say "    keep: $($t.TaskPath)$($t.TaskName)  (-Keep $word)$(if ($why) { " [!] $why" })" 'Yellow'; continue }
+            if ($word) { Say "    keep: $($t.TaskPath)$($t.TaskName)  (-Keep $word)$(if ($why) { " $(if ($sure) { '[!]' } else { '[?]' }) $why" })" 'Yellow'; continue }
             $offOnly = Test-TaskNeedsPassword $t   # a backup cannot hold its saved password, so it is turned off, which can be undone
             if ($offOnly -and "$($t.State)" -eq 'Disabled') { Say "    already off: $($t.TaskPath)$($t.TaskName) (has a saved password)" 'DarkGray'; continue }
             if (-not $why -and $acts.Count -and @($acts | Where-Object { -not (Test-Signed ([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('"'))) }).Count -eq 0) { $normal++; continue }
-            $list += New-Entry "$($t.TaskPath)$($t.TaskName)  [$($t.State)] -> $(Get-SafeLine $line)$(if ($why) { "   ($why)" })$(if ($offOnly) { '   (has a saved password: will be turned off, not deleted)' })" ([bool]$why) @{ Task = $t; Cmd = $line; OffOnly = $offOnly }
+            $list += New-Entry "$($t.TaskPath)$($t.TaskName)  [$($t.State)] -> $(Get-SafeLine $line)$(if ($why) { "   ($why)" })$(if ($offOnly) { '   (has a saved password: will be turned off, not deleted)' })" ([bool]$sure) @{ Task = $t; Cmd = $line; OffOnly = $offOnly }
         } catch { Add-Failure "could not look at task $($t.TaskPath)$($t.TaskName)" $_ }
     }
     foreach ($it in $list) { if ($it.Bad) { Show-Script $it.Data.Cmd } }
@@ -1373,7 +1390,7 @@ function Get-SshChanges([string]$text, [string]$file, [bool]$config, [string]$ow
         LogLevel = @('QUIET','INFO'); HostbasedAuthentication = @('yes','no'); StrictModes = @('no','yes')
         PermitTunnel = @('yes','no'); PermitUserEnvironment = @('yes','no'); GatewayPorts = @('yes','no')
     }
-    $lines = [regex]::Split($text, '(?<=\n)')
+    $lines = [regex]::Split($text, '(?<=\n)'); $after = ''
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i].Trim()
         if (-not $line -or $line.StartsWith('#')) { continue }
@@ -1383,12 +1400,13 @@ function Get-SshChanges([string]$text, [string]$file, [bool]$config, [string]$ow
             New-Entry "key '$label' signs in as $ownerLabel   ($file, line $($i+1))" $false $data
             continue
         }
-        if ($line -match '^(?:Match|Include)(?:\s|=)') { break }   # Never edit conditional settings.
+        if ($line -match '^(?:Match|Include)(?:\s|=)') { $after = "line $($i+1), '$line'"; continue }   # Never edit what follows: it may hold only for some people. It is named below.
         if ($line -notmatch '^(\w+)\s+(\S+)$') { continue }
         $key = $Matches[1]; $value = $Matches[2].Trim('"')
         if ($key -eq 'PermitUserEnvironment' -and $value -ne 'no') { $value = 'yes' }     # a list of names is as unsafe as yes
         if ($settings.ContainsKey($key) -and $value -eq $settings[$key][0]) {
             $new = "$key $($settings[$key][1])"
+            if ($after) { Say "    [?] ${file}, line $($i+1): $line   (after $after, so it is not changed here. By hand: open the file in Notepad as administrator, write '$new' or delete the line, then Restart-Service sshd)" 'Yellow'; continue }
             $data.New = $new + ($lines[$i] -replace '^[^\r\n]*','')
             $loose = @(if ($key -eq 'StrictModes') { Get-LooseKeyFiles })
             New-Entry "$line   (will be: $new, restarts a running SSH service)$(if ($loose.Count) { "   FIRST fix the permissions of $($loose -join ', '), or those keys stop working" })" (-not $loose.Count) $data   # also with -Keep ssh: keeping the service does not mean keeping an unsafe setting

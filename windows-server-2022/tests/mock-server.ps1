@@ -334,12 +334,14 @@ Assert-Case (Test-ExpectedReplicationIdentity 'S-1-5-21-1-2-3-516' 'S-1-5-21-1-2
 foreach ($n in '512','519') { Assert-Case (Test-ExpectedReplicationIdentity "S-1-5-21-1-2-3-$n" 'S-1-5-21-1-2-3') "default holder $n" }
 Assert-Case (Test-ExpectedReplicationIdentity 'S-1-5-21-7-7-7-519' 'S-1-5-21-1-2-3' 'S-1-5-21-7-7-7') 'Enterprise Admins live in the forest root'
 Assert-Case (-not (Test-ExpectedReplicationIdentity 'S-1-5-21-7-7-7-512' 'S-1-5-21-1-2-3' 'S-1-5-21-7-7-7') -and -not (Test-ExpectedReplicationIdentity 'S-1-5-21-1-2-3-1512' 'S-1-5-21-1-2-3') -and -not (Test-ExpectedReplicationIdentity '' 'S-1-5-21-1-2-3')) 'other groups stay suspicious'
-foreach ($line in 'pwd=SECRET1 next','x "password": "SECRET1"','net user bob SECRET1 /add','net use Z: \\srv\s /user:bob SECRET1','psexec \\a -u b -p SECRET1 cmd.exe','schtasks /ru bob /rp SECRET1 /tr calc.exe','https://bob:SECRET1@host:8443/x',"ConvertTo-SecureString 'SECRET1' -AsPlainText") {
+foreach ($line in 'pwd=SECRET1 next','x "password": "SECRET1"','net user bob SECRET1 /add','net use Z: \\srv\s /user:bob SECRET1','psexec \\a -u b -p SECRET1 cmd.exe','schtasks /ru bob /rp SECRET1 /tr calc.exe','https://bob:SECRET1@host:8443/x',"ConvertTo-SecureString 'SECRET1' -AsPlainText",
+    'strPassword = "SECRET1"','sPassword="a""SECRET1"',"`$pw = 'SECRET1'","`$cred = 'SECRET1'",'$adminPass="SECRET1"',"`$pw2='SECRET1'",'const dbPwd = "SECRET1" : x','set pw=SECRET1','set "userpass=SECRET1 b"','DB_PASSWORD=SECRET1') {
     Assert-Case ((Get-SafeLine $line) -notmatch 'SECRET1' -and (Get-SafeLine $line) -match '\[hidden\]') "hidden password in: $line"
     Assert-Case ((Add-Source $line 'HKLM\There') -match 'HKLM.There') 'the place to read it is named'
 }
 Assert-Case ((Get-SafeLine 'psexec \\a -u bob -p SECRET1 cmd.exe /c dir') -match 'bob.*cmd\.exe /c dir') 'the rest of the command stays'
-foreach ($line in 'C:\x\nc.exe -l -p 4444 -e cmd.exe','powershell -enc SQBFAFgA -w hidden','http://10.0.0.5:8080/a.exe','cmd /c net user guest /active:yes') { Assert-Case ((Add-Source $line 'x') -ceq $line) "shown in full: $line" }
+foreach ($line in 'C:\x\nc.exe -l -p 4444 -e cmd.exe','powershell -enc SQBFAFgA -w hidden','http://10.0.0.5:8080/a.exe','cmd /c net user guest /active:yes','$pw = Read-Host','$cred = Get-Credential','$bypass = 3; $x = "yes"','x.exe --mode=full /path="C:\a b"','if ($password -eq $null) { exit }') { Assert-Case ((Add-Source $line 'x') -ceq $line) "shown in full: $line" }
+Assert-Case ("$(Select-Helper $audit 'Get-SafeLine')" -ceq "$(Select-Helper $clean 'Get-SafeLine')") 'Audit and Cleanup hide passwords with the same function'
 $shown = @(1..12 | Limit-Output 10)
 Assert-Case ($shown.Count -eq 10 -and $log[-1] -match '2 more') 'visible truncation count'
 Assert-Case ($audit.Extent.Text -notmatch '\$gppKey|password .\$plain|plain text: .\$dpw') 'no stored secret output'
