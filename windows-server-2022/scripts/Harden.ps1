@@ -465,7 +465,9 @@ function Get-UsedAccounts {
         if ($identityIndex[$short]) { $used[$identityIndex[$short]] = 'possible cached sign-in' }
         $defaultName = ''
     }
-    Add-Identity $used $defaultName 'the main user'
+    # Only a sign-in reason: it never hides a service, task or web site that has the password of the same account saved.
+    $main = @{}; Add-Identity $main $defaultName 'the main user'
+    foreach ($n in $main.Keys) { if (-not $used.ContainsKey($n)) { $used[$n] = $main[$n] } }
     if ($identityIndex[$meSid]) { $used[$identityIndex[$meSid]] = 'you' }
     return $used
 }
@@ -703,22 +705,68 @@ function Test-PasswordExpired([string]$n) {   # $null = no such account
         return ([int]$expired -ne 0)
     } catch { return $null }
 }
+function Set-NeverExpires([string]$n, [bool]$value) {
+    if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $value -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $value -ErrorAction Stop }
+}
+function Test-NewPasswordDate([string]$n) {
+    $a = if ($isDC) { Get-ADUser -Identity $n -Properties PasswordLastSet -ErrorAction Stop } else { Get-LocalUser -Name $n -ErrorAction Stop }
+    return [bool]($a.PasswordLastSet -and $a.PasswordLastSet -gt (Get-Date).AddDays(-1))
+}
+# "Must change" = no does nothing by itself. It has to be yes for a moment, and taking that back sets the date to today.
+# Call this only while "never expires" is on, so the account can sign in all the time.
 function Restart-PasswordAge([string]$n) {
-    if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop }
-    else { $null = Invoke-Native { net user "$n" /logonpasswordchg:no } }
-    if (Test-PasswordExpired $n) {
-        if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
-        if (Test-PasswordExpired $n) { throw 'its password is still expired: change it, and also where the site or service has it saved' }
-        Say "  $($n): its age could not be restarted, so its password is set to never expire. Give it a new password later." 'Yellow'
+    if ($isDC) { Set-ADUser -Identity $n -Replace @{ pwdLastSet = 0 } -ErrorAction Stop; Set-ADUser -Identity $n -Replace @{ pwdLastSet = -1 } -ErrorAction Stop; return }
+    $null = Invoke-Native { net user "$n" /logonpasswordchg:yes }
+    foreach ($try in 1..2) { if ((Invoke-Native { net user "$n" /logonpasswordchg:no }) -eq 0) { break } }
+}
+# Remembers whose "never expires" this script turned on itself, so that the next run turns it off if this one stops in between
+function Get-Unfinished { $k = 'HKLM:\SOFTWARE\CP-Harden\PasswordDays'; if (Test-Path -LiteralPath $k) { @((Get-Item -LiteralPath $k).GetValueNames()) } }
+function Set-Unfinished([string]$n, [bool]$on) {
+    $k = 'HKLM:\SOFTWARE\CP-Harden\PasswordDays'
+    try {
+        if ($on) {
+            if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -LiteralPath $k -Name $n -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        } elseif (@(Get-Unfinished) -contains $n) { Remove-ItemProperty -LiteralPath $k -Name $n -Force -ErrorAction Stop }
+    } catch { Say "  [?] ${n}: could not note that its password days are being changed. If this run stops now, check its 'password never expires' by hand." 'Yellow' }
+}
+# The password may expire again, but not today. "Never expires" goes off last, when the new date was read back, so the account can sign in
+# also if the run stops anywhere in between. Without a new date it stays on: that costs less than a dead web site or a locked door.
+function Clear-NeverExpires([string]$n) {
+    $ErrorActionPreference = 'Stop'
+    $label = "$n ($($usedAccounts[$n])): the password was older than the new $($targets.MaximumPasswordAge)-day limit"
+    try {
+        Set-Unfinished $n $true
+        Set-NeverExpires $n $true
+        if (-not (Test-NewPasswordDate $n)) {
+            Restart-PasswordAge $n
+            if (-not (Test-NewPasswordDate $n)) { throw 'Windows did not start its days again' }
+        }
+        Set-NeverExpires $n $false
+        if ((Test-PasswordExpired $n) -ne $false) { throw 'it would count as expired' }
+        Set-Unfinished $n $false
+        Say "  ${label}, so its $($targets.MaximumPasswordAge) days start today and it can still sign in" 'Green'
+    } catch {
+        $why = $_.Exception.Message
+        try { Set-NeverExpires $n $true } catch { $why += "; 'password never expires' could not be turned on: $($_.Exception.Message)" }
+        if (Test-PasswordExpired $n) { Say "  FAILED: $label and counts as expired ($why). Give it a new password, also where it is saved." 'Red' }
+        else { Say "  FAILED: $label. It can still sign in, but only because 'password never expires' is on now ($why). Give it a new password, also where it is saved, and turn that off." 'Red' }
     }
 }
-# For you and the main user, after -ReviewedPasswordAge: "never expires" goes off and the days start today, in one go, so the sign-in keeps working.
-function Start-PasswordDays([string]$n) {
-    if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $false -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $false -ErrorAction Stop }
-    try { Restart-PasswordAge $n }
-    catch {
-        if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $true -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $true -ErrorAction Stop }
-        throw
+function Test-OldPassword($account) { return -not $account.PasswordLastSet -or $account.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge) }
+# Which accounts in use get their days started again, before the new maximum age is set
+function Get-OldSignIns {
+    $unfinished = @(Get-Unfinished)
+    foreach ($a in @($script:inventory | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(501|502|503|504)$' })) {
+        $n = if ($isDC) { $a.SamAccountName } else { $a.Name }; $use = $usedAccounts[$n]
+        if (-not $use) { continue }
+        if ($unfinished -contains $n -and $a.PasswordNeverExpires) { $n; continue }
+        if (-not (Test-OldPassword $a)) { continue }
+        if ($a.PasswordNeverExpires) {
+            # For a service, a task or a web site this stays on. You and the main user get an expiry date.
+            if ($SkipUserFlags -or $use -notin 'you','the main user' -or (-not $isDC -and $a.SID.Value -match '-500$')) { continue }
+        } elseif ($expiredBefore -contains $n) { continue }
+        $n
     }
 }
 function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
@@ -1027,12 +1075,12 @@ function Set-LocalUserFlags([switch]$Last) {
     foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -notmatch '-(500|501|503|504)$' -and $_.Name -notmatch $engineUserRx }) {
         try {
             # An account that a service, task or web site uses keeps its password settings: nobody is there to change an expired password.
-            # The main user and you may expire. With a password that is already too old that needs -ReviewedPasswordAge (or your yes): its days then
-            # start today. "Password required" is safe for all of them.
+            # The main user and you may expire, but not with a password that is already too old: with -ReviewedPasswordAge (or your yes) its days
+            # were started again just before this. "Password required" is safe for all of them.
             $use = $usedAccounts[$u.Name]
-            $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
+            $old = Test-OldPassword $u
             $person = $use -in 'you','the main user'
-            $keepExpiry = $use -and (-not $person -or ($old -and -not $ReviewedPasswordAge))
+            $keepExpiry = $use -and (-not $person -or $old)
             if ($keepExpiry -and $Last) { Say "  $($u.Name): $use$(if ($use -in 'you','the main user') { ', with an old password' }), so 'password expires' stays as it is" 'Yellow' }
             if ($u.Name -match '^(?i)(IME_ADMIN|IME_USER|IUSR.*|IWAM_.*|ASPNET)$') { if ($Last) { Say "  user $($u.Name): left alone (a mail or web server's own account)" 'DarkGray' }; continue }
             $w = $flag[$u.SID.Value]
@@ -1040,7 +1088,7 @@ function Set-LocalUserFlags([switch]$Last) {
                 $what = "user $($u.Name): password expires, user may change password"
                 if ($DryRun) { if ($Last) { Say "  would $what" 'Yellow' } }
                 else {
-                    try { if ($person -and $old) { Start-PasswordDays $u.Name }; Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
+                    try { Set-LocalUser -SID $u.SID -PasswordNeverExpires $false -UserMayChangePassword $true -ErrorAction Stop; Say "  $what" 'Green' }
                     catch { if ($Last) { Say "  FAILED: $what - $("$($_.Exception.Message)".Trim())" 'Red'; $script:blankPw += $u.Name } }
                 }
             }
@@ -1052,6 +1100,11 @@ function Set-LocalUserFlags([switch]$Last) {
     }
 }
 $script:blankPw = @()
+if ($ReviewedPasswordAge -and (-not $isDC -or $domainOk)) {
+    foreach ($n in @(Get-OldSignIns | Sort-Object)) {
+        if ($DryRun) { Say "  would start the $($targets.MaximumPasswordAge) days of $n ($($usedAccounts[$n])) again today, so it can still sign in" 'Yellow' } else { Clear-NeverExpires $n }
+    }
+}
 if (-not $isDC -and -not $SkipUserFlags -and -not $DryRun) { Step 'Local users: password expires'; Set-LocalUserFlags }
 
 Step 'Account policy (password + lockout) and dangerous user rights'
@@ -1881,13 +1934,12 @@ if (-not $isDC) {
                 # Accounts in use get the same repairs, because none of them changes a password or stops a sign-in. Two are left out for them:
                 # expiry (nobody would renew the password) and, for services, "may change password".
                 $use = $usedAccounts[$u.SamAccountName]; $sam = $u.SamAccountName; $service = $use -and $use -notin 'you','the main user'
-                $old = -not $u.PasswordLastSet -or $u.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge)
+                $old = Test-OldPassword $u   # with -ReviewedPasswordAge the days of yours were started again before the policy
                 if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop
                                                                 if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
                 if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
                 if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-                if ($u.PasswordNeverExpires -and $use -and ($service -or ($old -and -not $ReviewedPasswordAge))) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
-                elseif ($u.PasswordNeverExpires -and $use -and $old) { Run "AD ${sam}: password expires, and its $($targets.MaximumPasswordAge) days start today" { Start-PasswordDays $sam } }
+                if ($u.PasswordNeverExpires -and $use -and ($service -or $old)) { Say "  AD ${sam}: $use$(if (-not $service) { ', with an old password' }), so 'password never expires' stays. Give it a new password and decide yourself." 'Yellow' }
                 elseif ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
                 elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
                 if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation$(if ($service) { "  ($use; undo if a README service then fails: Set-ADAccountControl '$sam' -TrustedForDelegation `$true)" })" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
@@ -2186,7 +2238,7 @@ if (-not $DryRun) {
     # a service or your own sign-in uses would stop working (The New York Times: HTTP 401, -10 points). It keeps its password; only the age starts again.
     if ($ReviewedPasswordAge) { foreach ($n in @($usedAccounts.Keys | Sort-Object)) {
         if ($expiredBefore -contains $n -or -not (Test-PasswordExpired $n)) { continue }
-        Run "$n ($($usedAccounts[$n])): the password was older than the new $($targets.MaximumPasswordAge)-day limit, so its $($targets.MaximumPasswordAge) days start today and it can still sign in" { Restart-PasswordAge $n }
+        Clear-NeverExpires $n
     } }
     # An account that something signs in with must not have lost its sign-in through this run
     $expiredNow = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })

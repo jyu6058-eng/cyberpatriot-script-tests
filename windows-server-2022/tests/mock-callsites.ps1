@@ -25,11 +25,20 @@ function New-World {
         users = @(); services = @(@{ Name='Spooler'; StartName='LocalSystem' }); tasks = @(@{ TaskName='t'; Principal=@{ LogonType='S4U'; UserId='SYSTEM' } }); iis = @{}; expired = @()
         profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
         active = @('Public'); listeners = @(); rules = @(); svc = @{ MpsSvc='Running'; BFE='Running' }; start = @{}; deps = @{}; missing = @(); sfcWorks = $false
+        maxAge = 0; steps = 0; stopAfter = -1; netWorks = $true; watch = @(); lockedOut = @()
     }
 }
 function New-User([string]$name, [int]$rid, [int]$age = 4) {
     [pscustomobject]@{ Name=$name; SamAccountName=$name; FullName=''; Description=''; SID=[pscustomobject]@{ Value="S-1-5-21-1-2-3-$rid" }; Enabled=$true; PasswordRequired=$true; UserMayChangePassword=$true; PasswordExpires=(Get-Date).AddDays(30)
         PasswordLastSet=(Get-Date).AddDays(-$age); PasswordNeverExpires=$false; LastLogon=$null }
+}
+# Passwords as Windows treats them: "never expires" wins, no date means "must change", and "must change = no" gives today's date only
+# when "yes" was set before. Every change is one step. After $stopAfter steps nothing works any more, as if the PC had lost its power.
+function Test-Expired($u) { return -not $u.PasswordNeverExpires -and (-not $u.PasswordLastSet -or ($script:world.maxAge -and $u.PasswordLastSet -lt (Get-Date).AddDays(-$script:world.maxAge))) }
+function Set-Mock($u, [scriptblock]$do) {
+    if ($script:world.stopAfter -ge 0 -and $script:world.steps -ge $script:world.stopAfter) { return }
+    $script:world.steps++; . $do
+    foreach ($w in $script:world.users | Where-Object { $script:world.watch -contains $_.Name -and (Test-Expired $_) }) { $script:world.lockedOut += "$($w.Name) after step $($script:world.steps)" }
 }
 $hardenStandIns = {
     function Write-Host { $script:out.Add("$args") }
@@ -47,9 +56,9 @@ $hardenStandIns = {
     function Save-Old { param($key, $path, $name) if ($script:world.saveFails) { throw 'mock: cannot save' }; $script:events.Add("save $path|$name") }
     function New-ItemProperty { param($LiteralPath, $Name, $Value, $PropertyType, [switch]$Force, $ErrorAction)
         if (-not $script:world.reg.ContainsKey($LiteralPath)) { $script:world.reg[$LiteralPath] = @{} }
-        $script:events.Add("write $LiteralPath|$Name=$($Value -join ',')"); $script:world.reg[$LiteralPath][$Name] = $Value }
+        $script:events.Add("write $LiteralPath|$Name=$($Value -join ',')"); if ($LiteralPath -like '*\PasswordDays') { Set-Mock $null { $script:world.reg[$LiteralPath][$Name] = $Value } } else { $script:world.reg[$LiteralPath][$Name] = $Value } }
     function Set-ItemProperty { param($LiteralPath, $Name, $Value, $Type, $ErrorAction) New-ItemProperty $LiteralPath $Name $Value }
-    function Remove-ItemProperty { param($LiteralPath, $Name, [switch]$Force, $ErrorAction) $script:events.Add("remove $LiteralPath|$Name"); $script:world.reg[$LiteralPath].Remove($Name) }
+    function Remove-ItemProperty { param($LiteralPath, $Name, [switch]$Force, $ErrorAction) $script:events.Add("remove $LiteralPath|$Name"); if ($LiteralPath -like '*\PasswordDays') { Set-Mock $null { $script:world.reg[$LiteralPath].Remove($Name) } } else { $script:world.reg[$LiteralPath].Remove($Name) } }
     function New-Item { param($Path, $ItemType, [switch]$Force, $ErrorAction) if ("$Path" -like 'HK*') { $script:world.reg["$Path"] = @{} } }
     function Test-Path { param($LiteralPath, $ErrorAction)
         if ("$LiteralPath" -like 'HK*') { return $script:world.reg.ContainsKey("$LiteralPath") }
@@ -97,21 +106,25 @@ $hardenStandIns = {
     function Set-Content { param($LiteralPath, $Encoding, [Parameter(ValueFromPipeline)]$Value) begin { $a = @() } process { $a += $Value } end { $script:world["file:$(Split-Path $LiteralPath -Leaf)"] = $a -join "`n" } }
     function Get-Content { param($LiteralPath, $ErrorAction) if ("$LiteralPath" -like '*secpol-before.inf') { $script:world.policy } }
     function Restore-WindowsFile { param($file) $n = Split-Path $file -Leaf; $script:events.Add("sfc $n"); if ($script:world.sfcWorks) { $script:world.missing = @($script:world.missing | Where-Object { $_ -ne $n }) } }
-    function secedit { if ($script:world.missing -contains 'secedit.exe') { throw "mock: The term 'secedit' is not recognized" }; $script:events.Add("secedit $args"); $global:LASTEXITCODE = 0 }
+    function secedit { if ($script:world.missing -contains 'secedit.exe') { throw "mock: The term 'secedit' is not recognized" }; $script:events.Add("secedit $args"); $global:LASTEXITCODE = 0; if ($args -contains '/configure' -and $script:world['file:cp-hardened.inf'] -match 'MaximumPasswordAge = (\d+)') { $age = [int]$Matches[1]; Set-Mock $null { $script:world.maxAge = $age } } }
     function auditpol { if ($script:world.missing -contains 'auditpol.exe') { throw "mock: The term 'auditpol' is not recognized" }; if ($script:world.missing -contains 'audit backup' -and $args -contains '/backup') { throw 'mock: no copy of the audit policy' }; $script:events.Add("auditpol $args"); $global:LASTEXITCODE = 0 }
     function gpupdate { $script:events.Add('gpupdate'); $global:LASTEXITCODE = 0 }
     function netsh { $global:LASTEXITCODE = [int]$script:world.exportFails; $script:events.Add("netsh $args") }
     function reg.exe { $global:LASTEXITCODE = [int]$script:world.regExportFails; $script:events.Add("reg $args") }
-    function net { $script:events.Add("net $args"); $global:LASTEXITCODE = 0 }
-    function Set-ADUser { throw 'mock: unexpected' }
+    function net { $script:events.Add("net $args"); $global:LASTEXITCODE = 0; $n = $args[1]; $u = $script:world.users | Where-Object { $_.Name -eq $n }
+        if ($args[2] -like '/logonpasswordchg:*') { if (-not $script:world.netWorks) { $global:LASTEXITCODE = 2; return }; if ($args[2] -like '*:yes') { Set-Mock $u { $u.PasswordLastSet = $null } } else { Set-Mock $u { if (-not $u.PasswordLastSet) { $u.PasswordLastSet = Get-Date } } } } }
+    function Set-ADUser { param($Identity, $PasswordNeverExpires, $Replace, $ErrorAction) $u = Get-ADUser -Identity $Identity
+        if ($Replace -and $Replace.ContainsKey('pwdLastSet')) { if (-not $script:world.netWorks) { throw 'mock: refused' }; $script:events.Add("set-aduser $($u.Name) pwdLastSet=$($Replace.pwdLastSet)"); if ($Replace.pwdLastSet -eq 0) { Set-Mock $u { $u.PasswordLastSet = $null } } else { Set-Mock $u { if (-not $u.PasswordLastSet) { $u.PasswordLastSet = Get-Date } } } }
+        elseif ($null -ne $PasswordNeverExpires) { $script:events.Add("set-aduser $($u.Name) never=$PasswordNeverExpires"); Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } }
+        else { throw 'mock: unexpected' } }
     function Get-LocalUser { param($Name, $SID, $ErrorAction) $script:world.users | Where-Object { (-not $Name -or $_.Name -eq $Name) -and (-not $SID -or $_.SID.Value -eq $SID.Value) } }
-    function Set-LocalUser { param($SID, $Name, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $u = $script:world.users | Where-Object { ($Name -and $_.Name -eq $Name) -or ($SID -and $_.SID.Value -eq $SID.Value) }; $script:events.Add("set-localuser $($u.SID.Value) never=$PasswordNeverExpires"); if ($null -ne $PasswordNeverExpires) { $u.PasswordNeverExpires = $PasswordNeverExpires } }
+    function Set-LocalUser { param($SID, $Name, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $u = $script:world.users | Where-Object { ($Name -and $_.Name -eq $Name) -or ($SID -and $_.SID.Value -eq $SID.Value) }; $script:events.Add("set-localuser $($u.SID.Value) never=$PasswordNeverExpires"); if ($null -ne $PasswordNeverExpires) { Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } } }
     function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
         if ($ClassName -eq 'Win32_Service') { if ($script:world.services -eq 'fail') { throw 'mock: services cannot be read' }; $script:world.services }
         elseif ($ClassName -eq 'Win32_UserAccount') { $script:world.users | ForEach-Object { [pscustomobject]@{ SID=$_.SID.Value; PasswordExpires=(-not $_.PasswordNeverExpires) } } } }
     function Get-ScheduledTask { param($ErrorAction) $script:world.tasks }
     function Get-IisAccounts { $f = @{}; foreach ($k in $script:world.iis.Keys) { Add-Identity $f $k $script:world.iis[$k] }; $f }
-    function Test-PasswordExpired { param($n) $script:world.expired -contains $n }
+    function Test-PasswordExpired { param($n) $u = $script:world.users | Where-Object { $_.Name -eq $n }; [bool]($script:world.expired -contains $n -or ($u -and (Test-Expired $u))) }
     function Get-AllWebAnswers { @{} }
     function Get-SmbShare { }
     function Get-EffectiveProfiles { $script:world.profiles }
@@ -149,7 +162,9 @@ function Invoke-Harden([hashtable]$given = @{}, $sections, [string[]]$types = @(
     $script:failures = 0; $script:logFile = $null; $script:held = @(); $script:started = $false; $script:fwReboot = $false; $script:before = @{}; $script:pending = @{}; $script:blankPw = @(); $script:Desired = @{}; $script:Undesired = @{}
     $script:riskProfiles = @(); $script:planProblem = ''; $domainOk = $true; $ageByRefresh = $false; $deferAge = $false
     $applyAudit = { }
-    Test-Closed $text $types
+    # The same section with the same stand-ins needs only one check
+    if (-not $script:checked) { $script:checked = @{} }
+    if (-not $script:checked[$text]) { Test-Closed $text $types; $script:checked[$text] = $true }
     $ErrorActionPreference = 'Continue'
     $script:exit = ''; $usedAccounts = @{}
     try { . ([scriptblock]::Create($text)) } catch { if ("$($_.Exception.Message)" -match '^EXIT (\d+)$') { $script:exit = $Matches[1] } else { throw } }
@@ -215,13 +230,16 @@ Run-Lab 'after the new maximum age, accounts that something signs in with keep w
     $node = @($tree.FindAll({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$ReviewedPasswordAge' -and $n.Extent.Text -match 'usedAccounts' }, $true))
     Assert-Lab ($node.Count -eq 1) 'the step is missing'
     . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames)))
-    foreach ($reviewed in $true, $false) {
+    foreach ($reviewed in $true, $false) { foreach ($works in $true, $false) {
         New-World; . $hardenStandIns; $isDC = $false; $DryRun = $false; $ReviewedPasswordAge = $reviewed; $script:failures = 0; $script:logFile = $null; $log = New-Object System.Collections.Generic.List[string]
-        $usedAccounts = @{ mail='the service SMTP'; fresh='you'; dead='a task' }; $targets = @{ MaximumPasswordAge = 60 }; $expiredBefore = @('dead'); $script:world.expired = @('mail','dead')
-        function net { $script:events.Add("net $args"); $global:LASTEXITCODE = 0; $who = $args[1]; $script:world.expired = @($script:world.expired | Where-Object { $_ -ne $who }) }
+        $w = $script:world; $w.maxAge = 60; $w.netWorks = $works; $w.users = @((New-User mail 1002 500), (New-User fresh 1003 1), (New-User dead 1004 500))
+        $usedAccounts = @{ mail='the service SMTP'; fresh='you'; dead='a task' }; $targets = @{ MaximumPasswordAge = 60 }; $expiredBefore = @('dead')
         . ([scriptblock]::Create($node[0].Extent.Text))
-        Assert-Lab ((@($script:events) -join ';') -eq $(if ($reviewed) { 'net user mail /logonpasswordchg:no' } else { '' })) "reviewed $($reviewed): $($script:events -join ';')"
-    }
+        $m = $w.users[0]; $said = ($script:out -join ' ') -match 'mail.*its 60 days start today'
+        Assert-Lab ((Test-Expired $m) -ne $reviewed) "reviewed ${reviewed}, net works ${works}: mail can sign in: $(-not (Test-Expired $m))"
+        Assert-Lab ([bool]$said -eq ($reviewed -and $works) -and [bool]$script:failures -eq ($reviewed -and -not $works)) "reviewed ${reviewed}, net works ${works}: $($script:out -join ' / ')"
+        Assert-Lab (-not ($script:events -match '-1003|-1004|fresh|dead')) "others were changed: $($script:events -join ';')"
+    } }
 }
 Run-Lab 'H5 planted policy values are replaced' {
     New-World; $script:world.users = @((New-User console 1000))
@@ -656,6 +674,7 @@ Run-Lab 'Users: a source that cannot be read holds back deleting and new passwor
         Assert-Lab ($ev -notmatch 'delete |set |saved password') "deleted or changed a password without knowing who uses it: $ev"
         Assert-Lab ($ev -match 'disable extra' -and $ev -match 'demote li' -and $ev -match 'enable fay') "the rest did not run ($what): $ev"
         Assert-Lab (($script:out -join "`n") -match 'HELD BACK: deleting accounts and changing passwords.*mock: (Task Scheduler|services)') 'it does not say what could not be read'
+        $q = @($script:prompts -match "Remove 'li' from"); Assert-Lab ($q.Count -eq 1 -and [bool]($q[0] -match 'one may need this account') -eq ($what -eq 'tasks')) "the question about the administrators: $($q -join ' / ')"
     } }
 }
 Run-Lab 'Users: Guest and DefaultAccount in an administrators group are offered, the built-in Administrator is not' {
@@ -712,34 +731,82 @@ Run-Lab 'Harden: without a copy of the audit policy only that policy stays as it
     Invoke-Harden @{} @($startPart, $policyPart, @('^Step ''Audit policy''', 'auditing on every subcategory'))
     Assert-Lab (-not $script:exit -and (& $age) -and $script:held -match 'audit policy' -and -not ($script:events -match '^auditpol /set')) "exit $($script:exit), held $($script:held -join '; ')"
 }
-Run-Lab 'Harden: after -ReviewedPasswordAge you and the main user also get an expiry date, and can still sign in' {
-    foreach ($reviewed in $true, $false) {
-        New-World; $w = $script:world; $w.users = @((New-User console 1000 400), (New-User mail 1002 500)); $w.services += @{ Name='SMTP'; StartName='.\mail' }; foreach ($u in $w.users) { $u.PasswordNeverExpires = $true }
-        $w.policy = $w.policy -replace 'Age = 42','Age = -1'
-        Invoke-Harden @{ ReviewedPasswordAge = $reviewed } @($startPart, $policyPart)
-        $ev = @($script:events)
-        Assert-Lab (-not ($ev -match 'set-localuser .*-1002 never=False')) 'the service account got an expiry date'
-        Assert-Lab ([bool]($ev -match 'set-localuser .*-1000 never=False') -eq $reviewed) "reviewed ${reviewed}: $($ev -join '; ')"
-        if ($reviewed) { Assert-Lab ($ev -contains 'net user console /logonpasswordchg:no' -and $ev.IndexOf('net user console /logonpasswordchg:no') -lt [array]::FindIndex([string[]]$ev, [Predicate[string]]{ param($x) $x -like 'secedit /configure*' })) 'the days of the password did not start again before the new policy' }
+# you, the main user, a service and a web site account, all with an old password. The last one had an expiry date before.
+function New-OldWorld([bool]$dc) {
+    New-World; $w = $script:world; $w.isDC = $dc; $w.policy = $w.policy -replace 'Age = 42','Age = -1'
+    $w.users = @((New-User console 1000 400), (New-User kiosk 1001 300), (New-User mail 1002 500), (New-User web 1003 90), (New-User olga 1004 400))
+    foreach ($u in $w.users[0..2]) { $u.PasswordNeverExpires = $true }; foreach ($u in $w.users) { $u | Add-Member NoteProperty userAccountControl 512; $u | Add-Member NoteProperty PrimaryGroupID 513 }
+    $w.services += @{ Name='SMTP'; StartName='.\mail' }; $w.iis = @{ web = 'the web site Shop' }; $w.watch = 'console','kiosk','mail','web'
+    $w.reg['HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'] = @{ DefaultUserName = 'kiosk' }
+}
+# The start, the account flags and the policy. On a domain controller also its account loop, and then the new age comes.
+function Invoke-AgeRun([bool]$dc, [hashtable]$given) {
+    if (-not $dc) { Invoke-Harden $given @($startPart, $policyPart); return }
+    . Invoke-Harden ($given + @{ AllowDomainChanges = $true }) @(,$startPart)
+    $tree = Get-Script Harden; . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames))); . $hardenStandIns
+    $isDC = $true; $domainOk = $true; $DryRun = [bool]$given.DryRun; $ReviewedPasswordAge = [bool]$given.ReviewedPasswordAge; $SkipUserFlags = $false; $engineUserRx = '^reserved$'; $usedAccounts = $script:used; $targets = @{ MaximumPasswordAge = 60 }; $privDn = @(); $expiredBefore = @(); $log = New-Object System.Collections.Generic.List[string]
+    $step = @($tree.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^if \(\$ReviewedPasswordAge -and' }); if ($step.Count) { . ([scriptblock]::Create($step[0].Extent.Text)) }
+    if ($ReviewedPasswordAge) { Set-Mock $null { $script:world.maxAge = 60 } }
+    $loop = @($tree.FindAll({ param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and $n.Condition.Extent.Text -match 'DoesNotRequirePreAuth' }, $true))
+    . ([scriptblock]::Create($loop[0].Extent.Text))
+}
+Run-Lab 'Harden: after -ReviewedPasswordAge the days of old passwords in use really start again, and nobody is locked out on the way' {
+    foreach ($dc in $false, $true) {
+        New-OldWorld $dc; $w = $script:world
+        Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }
+        Assert-Lab (-not $w.lockedOut.Count) "DC ${dc}: could not sign in: $($w.lockedOut -join '; ')"
+        foreach ($i in 0,1,3) { $u = $w.users[$i]; Assert-Lab (-not $u.PasswordNeverExpires -and $u.PasswordLastSet -gt (Get-Date).AddMinutes(-9)) "DC ${dc}: $($u.Name) never expires: $($u.PasswordNeverExpires), date $($u.PasswordLastSet)"; Assert-Lab (@($script:out -match "$($u.Name) \(.*its 60 days start today").Count -eq 1) "DC ${dc}: $($u.Name) is not named once" }
+        Assert-Lab ($w.users[2].PasswordNeverExpires -and $w.users[2].PasswordLastSet -lt (Get-Date).AddDays(-400)) 'the service account was changed'
+        Assert-Lab ($w.users[4].PasswordLastSet -lt (Get-Date).AddDays(-300) -and -not $script:failures) "an ordinary user got new days, or something failed: $($script:out -join ' / ')"
+        # nothing happens without the switch, or in a dry run
+        foreach ($g in @{}, @{ ReviewedPasswordAge = $true; DryRun = $true }) {
+            New-OldWorld $dc; $given = $g; if ($dc -and $g.DryRun) { continue }
+            Invoke-AgeRun $dc $given
+            Assert-Lab (-not ($script:events -match 'logonpasswordchg|pwdLastSet|(console|kiosk|mail|web|100[0-3]) never=')) "changed although not allowed: $($script:events -join '; ')"
+            Assert-Lab (-not ($script:out -match 'days start today')) 'a text says the days started'
+        }
     }
 }
-Run-Lab 'Harden: on a domain controller you also get an expiry date after -ReviewedPasswordAge' {
-    $tree = Get-Script Harden
-    foreach ($reviewed in $true, $false) { foreach ($fails in $false, $true) {
-        New-World; . ([scriptblock]::Create((Get-LabFunctions $tree $hardenNames))); . $hardenStandIns
-        $isDC = $true; $DryRun = $false; $ReviewedPasswordAge = $reviewed; $script:failures = 0; $script:logFile = $null; $log = New-Object System.Collections.Generic.List[string]; $targets = @{ MaximumPasswordAge = 60 }; $privDn = @()
-        $u = New-User console 1000 400; $u.PasswordNeverExpires = $true; $script:world.users = @($u); $usedAccounts = @{ console = 'you' }; $engineUserRx = '^reserved$'
-        function Set-ADUser { param($Identity, $PasswordNeverExpires, $Replace, $ErrorAction) if ($Replace -and $fails) { throw 'mock: refused' }; $script:events.Add("set-aduser $(if ($Replace) { "pwdLastSet=$($Replace.pwdLastSet)" } else { "never=$PasswordNeverExpires" })") }
-        $loop = @($tree.FindAll({ param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and $n.Condition.Extent.Text -match 'DoesNotRequirePreAuth' }, $true))
-        . ([scriptblock]::Create($loop[0].Extent.Text))
-        $want = if (-not $reviewed) { '' } elseif ($fails) { 'set-aduser never=False;set-aduser never=True' } else { 'set-aduser never=False;set-aduser pwdLastSet=0;set-aduser pwdLastSet=-1' }
-        Assert-Lab ((@($script:events) -join ';') -eq $want -and [bool]$script:failures -eq ($reviewed -and $fails)) "reviewed $reviewed, fails ${fails}: $($script:events -join ';')"
-        if ($reviewed -and -not $fails) {   # an odd account costs only itself
-            $odd = New-User odd 1001 1; $odd | Add-Member NoteProperty userAccountControl 'no number' -Force; $script:world.users = @($odd, $u); $script:events.Clear(); $script:failures = 0
-            . ([scriptblock]::Create($loop[0].Extent.Text))
-            Assert-Lab ((@($script:events) -join ';') -eq $want -and $script:failures -eq 1) "after an odd account: $($script:events -join ';'), failed $($script:failures)"
+Run-Lab 'Harden: when Windows gives an old password no new date, the account can still sign in and the text says so' {
+    foreach ($dc in $false, $true) {
+        New-OldWorld $dc; $w = $script:world; $w.netWorks = $false
+        Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }
+        Assert-Lab (-not $w.lockedOut.Count) "DC ${dc}: could not sign in: $($w.lockedOut -join '; ')"
+        foreach ($i in 0,1,3) { Assert-Lab ($w.users[$i].PasswordNeverExpires) "$($w.users[$i].Name) lost 'never expires' with an old password" }
+        Assert-Lab (-not ($script:out -match 'days start today') -and @($script:out -match "FAILED: (console|kiosk|web) .*never expires' is on now").Count -eq 3) "DC ${dc}: $($script:out -join ' / ')"
+    }
+}
+Run-Lab 'Harden: a run that stops anywhere locks nobody out, and the next run finishes the work' {
+    foreach ($dc in $false, $true) {
+        New-OldWorld $dc; $script:world.users = $script:world.users[1..3]; Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }; $all = $script:world.steps
+        Assert-Lab ($all -ge 13) "only $all steps"
+        foreach ($k in 0..$all) {
+            New-OldWorld $dc; $w = $script:world; $w.users = $w.users[1..3]; $w.stopAfter = $k
+            Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }
+            Assert-Lab (-not $w.lockedOut.Count) "DC ${dc}, stopped after step ${k}: $($w.lockedOut -join '; ')"
+            $w.stopAfter = -1; $script:out.Clear(); Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }
+            Assert-Lab (-not $w.lockedOut.Count) "DC ${dc}, second run after step ${k}: $($w.lockedOut -join '; ')"
+            foreach ($i in 0,2) { Assert-Lab (-not $w.users[$i].PasswordNeverExpires -and $w.users[$i].PasswordLastSet -gt (Get-Date).AddDays(-1)) "DC ${dc}, stopped after step ${k}: $($w.users[$i].Name) is not finished" }
+            Assert-Lab ($w.users[1].PasswordNeverExpires -and $w.users[1].PasswordLastSet -lt (Get-Date).AddDays(-400)) 'the service account was changed'
         }
+    }
+}
+Run-Lab 'Harden: an odd AD account costs only itself' {
+    New-OldWorld $true; $script:world.users[4].PasswordNeverExpires = $true; $script:world.users[0].userAccountControl = 'no number'
+    Invoke-AgeRun $true @{ ReviewedPasswordAge = $true }
+    Assert-Lab ($script:events -contains 'set-aduser olga never=False' -and $script:failures -eq 1) "failed $($script:failures): $($script:events -join '; ')"
+}
+Run-Lab 'Users and Harden: the automatic sign-in does not hide that a service, task or web site has the password' {
+    foreach ($dc in $false, $true) { foreach ($by in 'service','task','site') {
+        New-UsersWorld $dc; $w = $script:world; $w.mainUser = 'li'
+        if ($by -eq 'service') { $w.services += @{ Name='ShopSvc'; StartName='.\li' } } elseif ($by -eq 'task') { $w.tasks += @{ TaskName='Backup'; TaskPath='\'; Principal=@{ LogonType='Password'; UserId='li' } } } else { $w.iis = @{ li = 'the web site Shop' } }
+        Invoke-Users $usersList $true { param($p) if ($p -match 'random password|Rotate') { 'y' } else { 'n' } } $true
+        Assert-Lab (-not ($script:events -match '^set li')) "DC ${dc}, ${by}: got a new password: $($script:events -join '; ')"
+        Assert-Lab (($script:out -join ' ') -match 'li NOT changed: it is used by .*(ShopSvc|Backup|Shop)') 'the use is not named'
     } }
+    New-OldWorld $false; $w = $script:world; $w.services += @{ Name='ShopSvc'; StartName='.\kiosk' }
+    Invoke-AgeRun $false @{ ReviewedPasswordAge = $true }
+    Assert-Lab ($w.users[1].PasswordNeverExpires -and $script:used.kiosk -match 'ShopSvc') "kiosk is treated as a person: $($script:used.kiosk)"
 }
 $svcPart = @('^if \(-not \$KeepServices\)', '^if \(-not \$KeepServices\)')
 Run-Lab 'Harden: Remote Registry goes off on a domain controller, and DFS Namespace keeps running' {
@@ -887,6 +954,38 @@ Run-Lab 'Cleanup firewall: a rule for a program in a temp, public or user folder
     $off = ($script:events -match '^rule off' | ForEach-Object { ($_ -split ' ')[-1] }) -join ','
     Assert-Lab ($off -eq 'r1,r2,r3,r4,r5,r6,r7,r11') "turned off: $off  $($script:out -join ' / ')"
     Assert-Lab (@($script:offered | Where-Object { $_.Bad }).Count -eq 7) 'not marked [!]'
+}
+
+Run-Lab 'Cleanup firewall: part of a name keeps a program in a user folder, but not a shell or a program in a temp or public folder' {
+    $n = 0; $rule = { param($name, $program, $port) [pscustomobject]@{ Name=$name; DisplayName=$name; Group=''; Enabled='True'; Profile='Any'; PolicyStoreSourceType='Local'; Program=$program; Protocol='TCP'; LocalPort=$port; Service='Any' } }
+    foreach ($keep in @('mumble'), @()) {
+        New-World; $script:world.services = @([pscustomobject]@{ Name='MpsSvc'; State='Running' })
+        $script:world.fw = @((& $rule 'Mumble server' 'C:\Users\bob\Mumble Server\murmur.exe' 'Any'), (& $rule 'Voice' 'C:\Users\bob\Mumble Server\voice.exe' '64738'), (& $rule 'mumble temp' 'C:\Users\bob\AppData\Local\Temp\m.exe' 'Any'), (& $rule 'mumble public' 'C:\Users\Public\m.exe' '64738'), (& $rule 'mumble shell' 'C:\Windows\System32\cmd.exe' 'Any'), (& $rule 'mumble port' 'C:\Users\bob\Mumble Server\x.exe' '4444'))
+        Invoke-Cleanup $keep 'firewall' '.'
+        $off = ($script:events -match '^rule off' | ForEach-Object { $_ -replace '^rule off ' }) -join ','
+        Assert-Lab ($off -eq $(if ($keep.Count) { 'mumble temp,mumble public,mumble shell,mumble port' } else { 'Mumble server,Voice,mumble temp,mumble public,mumble shell,mumble port' })) "-Keep '$keep' turned off: $off"
+        if ($keep.Count) { Assert-Lab (@($script:out -match 'keep: (Mumble server|Voice)  \(-Keep mumble\)  \[\?\]').Count -eq 2) "it does not say that they were kept: $($script:out -join ' / ')" }
+    }
+}
+Run-Lab 'Cleanup firewall: the question says when a rule also covers Remote Desktop' {
+    New-World; $script:world.services = @([pscustomobject]@{ Name='MpsSvc'; State='Running' })
+    $rule = { param($name, $program, $port) [pscustomobject]@{ Name=$name; DisplayName=$name; Group=''; Enabled='True'; Profile='Any'; PolicyStoreSourceType='Local'; Program=$program; Protocol='TCP'; LocalPort=$port; Service='Any' } }
+    $script:world.fw = @((& $rule 'wide' 'Any' @('4444','3000-4000')), (& $rule 'narrow' 'Any' '4444'), (& $rule 'one program' 'C:\Users\Public\e.exe' '3000-4000'))
+    Invoke-Cleanup @() 'firewall' 'nothing is picked'
+    $t = @{}; foreach ($o in $script:offered) { $t[($o.Text -split '  ')[0]] = $o.Text }
+    Assert-Lab ($t['wide'] -match 'a port that Telnet or backdoors use\. It also lets in Remote Desktop \(3389\)') "wide: $($t['wide'])"
+    Assert-Lab ($t['narrow'] -and $t['one program'] -and "$($t['narrow'])$($t['one program'])" -notmatch 'Remote Desktop') "others: $($t.Values -join ' / ')"
+}
+Run-Lab 'Cleanup: write access to SYSVOL and NETLOGON is offered, except what Windows gives signed-in users on SYSVOL' {
+    New-World
+    $sddl = 'D:(A;;0x1301bf;;;AU)(A;;FA;;;WD)(A;;FA;;;BA)'
+    $name = { param($sid) (New-Object Security.Principal.SecurityIdentifier $sid).Translate([Security.Principal.NTAccount]).Value }
+    $script:world.shares = @('SYSVOL','NETLOGON','C$' | ForEach-Object { [pscustomobject]@{ Name=$_; Path="X:\$_"; SecurityDescriptor=$sddl } })
+    foreach ($n in 'SYSVOL','NETLOGON','C$') { if (-not $script:world.access) { $script:world.access = @{} }; $script:world.access[$n] = @('S-1-5-11','S-1-1-0' | ForEach-Object { [pscustomobject]@{ AccountName=(& $name $_); AccessControlType='Allow'; AccessRight='Full' } }) }
+    Invoke-Cleanup @() 'shares'
+    $w = @($script:offered | Where-Object { $_.Verb -like 'Make read-only*' } | ForEach-Object { $_.Text -replace ' has .*' }) -join '|'
+    Assert-Lab ($w -eq "SYSVOL: $(& $name 'S-1-1-0')|NETLOGON: $(& $name 'S-1-5-11')|NETLOGON: $(& $name 'S-1-1-0')") "offered: $w"
+    Assert-Lab (-not @($script:offered | Where-Object { $_.Verb -like 'Stop sharing*' }).Count) 'a share of the domain controller itself is offered to be removed'
 }
 
 # ------------------------------------------------------------------ Audit

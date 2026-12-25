@@ -888,8 +888,9 @@ if (Want 'shares') {
     $canSetAcl = (Get-Command Set-SmbShare -ErrorAction SilentlyContinue).Parameters
     foreach ($sh in @(if ($shareList.Count) { Get-ShareList | Where-Object { $_ } })) {
         try {
-            if ($sh.Name -match $defaults -or $sh.Path -match $engineRx -or (Get-NamedKeep $sh.Name $sh.Path)) { continue }
+            if ($sh.Name -match '^(ADMIN\$|IPC\$|[A-Z]\$|print\$)$' -or $sh.Path -match $engineRx -or (Get-NamedKeep $sh.Name $sh.Path)) { continue }
             foreach ($ac in @(Get-ShareAllow $sh.Name | Where-Object { "$($_.AccessRight)" -in 'Full', 'Change' -and $_.AccountName -match $broadRx })) {
+                if ($sh.Name -eq 'SYSVOL' -and $ac.AccountName -like '*Authenticated Users') { continue }   # Windows default on a domain controller
                 try {
                     if (-not $canSetAcl -or -not $canSetAcl.ContainsKey('SecurityDescriptor')) { throw 'no atomic ACL update available' }
                     $account = New-Object Security.Principal.NTAccount($ac.AccountName)
@@ -1011,6 +1012,13 @@ function Add-PortRule([string]$port, $from) {
         } { Test-RuleState $id 'True' } "Remove-NetFirewallRule -Name $(Q $id)"
     }
 }
+# Turning off a rule for every program also closes the ways in that its ports cover
+function Get-WaysIn($ports, [string]$program) {
+    if ($program -notin '','Any','System' -and $program -notmatch '\\svchost\.exe$') { return }
+    foreach ($way in @('3389','Remote Desktop'), @('22','SSH'), @('5985','WinRM')) {
+        if (@($ports | Where-Object { "$_" -eq $way[0] -or ("$_" -match '^(\d+)-(\d+)$' -and [int]$way[0] -ge [int]$Matches[1] -and [int]$way[0] -le [int]$Matches[2]) }).Count) { "$($way[1]) ($($way[0]))" }
+    }
+}
 # $why says that the rule itself is bad. Then a broad port list is no reason to leave it on. $badProgram: a rule for a shell, or for a program
 # in a temporary, public or user folder, lets in only that program, so no port, group label or missing filter protects it.
 function Get-RuleBlock([string]$review, [string]$why, [bool]$badProgram, [string]$service) {
@@ -1046,9 +1054,12 @@ if (Want 'firewall') {
             if ($path -match $engineRx) { continue }
             $badProgram = -not $noProg -and ($path -match $shellRx -or $path -match $badDirRx -or ($path -match '(?i)^[A-Z]:\\Users\\' -and -not (Test-Signed $path)))
             $why = ''; $note = ''
+            $backdoorPort = @($ports | Where-Object { $_ -in '23', '1337', '4444', '4445', '5555', '6666', '6667', '12345', '31337' }).Count -gt 0
+            # A server program can live in a user folder, so there part of its name is enough for -Keep. Shells, temporary and public folders need the full name.
+            $userFolder = $badProgram -and -not $backdoorPort -and $path -notmatch $shellRx -and $path -notmatch $badDirRx
             if ($every) { if ($from -in '', 'Any') { $why = 'opens EVERY port to everyone' } else { $note = "opens every port to $from" } }
             elseif ($badProgram) { $why = 'for a shell, or a program in a public, temporary or user folder' }
-            elseif (@($ports | Where-Object { $_ -in '23', '1337', '4444', '4445', '5555', '6666', '6667', '12345', '31337' }).Count) { $why = 'a port that Telnet or backdoors use' }
+            elseif ($backdoorPort) { $why = 'a port that Telnet or backdoors use' }
             elseif (-not $noProg -and -not (Test-Path -LiteralPath $path)) { $note = 'the program does not exist any more' }
             $word = Get-ProtectedRule $fr $ports $path $sv
             $review = Get-RuleBlock (Get-RuleReviewReason $fr $ports $path $sv) $why $badProgram $sv
@@ -1058,8 +1069,10 @@ if (Want 'firewall') {
                 continue
             }
             if (-not $why -and -not $noProg -and (Test-Signed $path)) { $normal++; continue }
-            if (-not $why) { $word = Get-KeepWord @($fr.DisplayName,$path,$sv) }
-            if ($word) { Say "    keep: $($fr.DisplayName)  (-Keep $word)" 'DarkGray'; continue }
+            if (-not $why -or $userFolder) { $word = Get-KeepWord @($fr.DisplayName,$path,$sv) }
+            if ($word) { Say "    keep: $($fr.DisplayName)  (-Keep $word)$(if ($why) { "  [?] $why" })" $(if ($why) { 'Yellow' } else { 'DarkGray' }); continue }
+            $ways = @(Get-WaysIn $ports $path)
+            if ($ways.Count) { $note += "$(if ($why -or $note) { '. ' })It also lets in $($ways -join ', '): check that another rule does, or you may lose that way in" }
             if ($every) { $everyRule += @{ Rule = $fr; Text = "$($fr.DisplayName)  [$($pf.Protocol) every port, profile $($fr.Profile)]   ($why$note)"; Bad = [bool]$why }; continue }
             $list += New-Entry "$($fr.DisplayName)  [$($pf.Protocol) port $($ports -join ','), profile $($fr.Profile)]$(if (-not $noProg) { " $path" })$(if ($why -or $note) { "   ($why$note)" })" ([bool]$why) $fr
         }

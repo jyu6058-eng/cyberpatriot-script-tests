@@ -455,7 +455,9 @@ function Get-UsedAccounts {
         if ($identityIndex[$short]) { $used[$identityIndex[$short]] = 'possible cached sign-in' }
         $defaultName = ''
     }
-    Add-Identity $used $defaultName 'the main user'
+    # Only a sign-in reason: it never hides a service, task or web site that has the password of the same account saved.
+    $main = @{}; Add-Identity $main $defaultName 'the main user'
+    foreach ($n in $main.Keys) { if (-not $used.ContainsKey($n)) { $used[$n] = $main[$n] } }
     if ($identityIndex[$meSid]) { $used[$identityIndex[$meSid]] = 'you' }
     return $used
 }
@@ -474,6 +476,7 @@ function Get-AppUse([string]$acct) {
 }
 # A README user that something uses is still created, enabled or made administrator, but you see what depends on the account.
 function Show-AppUse([string]$acct) { $use = Get-AppUse $acct; if ($use) { Write-Host "    note: $acct $use. Check that this still works afterwards." -ForegroundColor Yellow } }
+function Get-TaskDoubt { if (@($script:unreadable) -match '^scheduled tasks') { ' The scheduled tasks could not be read: one may need this account as an administrator.' } }
 function Show-TaskOwner([string]$acct) { if ($script:taskOwners[$acct]) { Write-Host "    note: a scheduled task runs as ${acct}: $($script:taskOwners[$acct]). It stops when the account is disabled or deleted. Look at it first." -ForegroundColor Yellow } }
 function Test-Engine([string]$acct) { if ($acct -match $engineUserRx) { Write-Host "    ${acct}: scoring engine account - leave it alone" -ForegroundColor DarkGray; return $true }; return $false }
 function Add-Failure([string]$what, $e) { $script:failed++; Write-Host "    FAILED: $what - $($e.Exception.Message) The rest goes on." -ForegroundColor Red }
@@ -605,7 +608,7 @@ if (-not $isDC) {
                 $use = Get-AppUse $short
                 if ($use) { Write-Host "[?] $($m.Name) $use. Check it by hand." -ForegroundColor Yellow; continue }
                 if ($keepAdmins) { continue }
-                if (Ask "    Remove '$($m.Name)' from Administrators?") {
+                if (Ask "    Remove '$($m.Name)' from Administrators?$(Get-TaskDoubt)") {
                     Change 'removed from Administrators' { Save-AccountRecord ([pscustomobject]@{ Name=$m.Name; SID=$m.SID.Value; Groups=$adminGroup.Name; Saved=(Get-Date) }); Remove-LocalGroupMember -Group $adminGroup -Member $m.SID.Value -ErrorAction Stop } { -not (Test-Member $adminGroup $m) }
                 }
                 continue
@@ -623,7 +626,7 @@ if (-not $isDC) {
                     continue
                 }
                 Show-TaskOwner $short
-                if (Ask "    Remove '$short' from Administrators (it stays a normal user)?") {
+                if (Ask "    Remove '$short' from Administrators (it stays a normal user)?$(Get-TaskDoubt)") {
                     Change 'removed from Administrators and verified in Users' { Save-AccountRecord (Get-LocalRecord $account); Remove-AdminSafely $account } {
                         (Test-Member $usersGroup $account) -and -not (Test-Member $adminGroup $account)
                     }
@@ -785,7 +788,7 @@ else {
                     $rid = [int]((Get-ADGroup -Identity $gName -ErrorAction Stop).SID.Value -split '-')[-1]
                     $hidden = [int](Get-ADUser -Identity $m.SID -Properties PrimaryGroupID -ErrorAction Stop).PrimaryGroupID -eq $rid
                     if ($hidden) { Write-Host "    (hidden member: $gName is its PRIMARY group, so it is not in the Members list)" -ForegroundColor Yellow }
-                    if (Ask "    Remove '$($m.SamAccountName)' from ${gName}?") {
+                    if (Ask "    Remove '$($m.SamAccountName)' from ${gName}?$(Get-TaskDoubt)") {
                         Change "removed from $gName" {
                             Save-AccountRecord (Get-AdRecord $m)
                             if ($hidden) {

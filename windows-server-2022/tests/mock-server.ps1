@@ -70,7 +70,7 @@ if ($CompareBaseline) {
         Change 'simulated success' { throw 'mock recovery refused' } { $true }
         Assert-Case ($changes -eq 1 -and $failed -eq 0) 'baseline should falsely report success'
         Assert-Case (-not (Get-UsedAccounts).ContainsKey('night')) 'baseline should miss task-only identity'
-        Assert-Case (-not (Get-LookAlike alee 'Amy Lee' @('Amy Lee'))) 'baseline should miss short display name'
+        Assert-Case (-not (Get-LookAlike ilee 'Ida Lee' @('Ida Lee'))) 'baseline should miss short display name'
     }
     'BASELINE 784bff5: reproduced false success, missed task principal and missed short name (synthetic)'
 }
@@ -81,7 +81,7 @@ foreach ($def in Select-Helper $clean @('Get-ProtectedRule','Get-RuleReviewReaso
 
 # The inputs are synthetic examples. The expectations below never go to the scripts.
 $intro = "[admins]`nkori`n[users]`n"
-$manual = @('', 'Only approved personnel', "[users]`nari", "[admins]`nkori", ($intro+'Staff'), ($intro+'Technicians'), ($intro+'Amy Lee'),
+$manual = @('', 'Only approved personnel', "[users]`nari", "[admins]`nkori", ($intro+'Staff'), ($intro+'Technicians'), ($intro+'Ida Lee'),
     ($intro+"ari`nEveryone in accounting"), ($intro+'ari (no longer works here)'), "Everyone in IT may sign in`n$($intro)ari")
 $i = 0
 foreach ($inputText in $manual) {
@@ -101,10 +101,10 @@ Assert-Case (((Read-Roster ($intro+"ari (see the note`nli")).Users -join ',') -c
 $r = Read-Roster ($intro+"ari`nzed (former)`nmo (admin)")
 Assert-Case (($r.Users -join ',') -ceq 'ari,mo' -and $r.Maybe -contains 'zed' -and $r.Doubt -contains 'mo') 'an unclear comment holds back only that person'
 # These lists name everybody. One odd line is reported and the rest is used, as in 784bff5.
-$people = @([pscustomobject]@{Name='alee';Display='Amy Lee'}, [pscustomobject]@{Name='maximilian.longsurna';Display=''}, [pscustomobject]@{Name='ari';Display=''})
-$r = Read-Roster ($intro+"ari (do not remove)`nAmy Lee`nmaximilian.longsurname`n[users]`ntom, uma`n[group Finance]`nclaire`n[admins]`nzed") $people
-Assert-Case (-not $r.Issues.Count -and ($r.Admins -join ',') -ceq 'kori,zed' -and ($r.Users -join ',') -ceq 'ari,alee,maximilian.longsurna,tom,uma') 'full name, long name, comma list, second list and a group'
-Assert-Case ($r.Groups['Finance'] -contains 'claire' -and ($r.Notes -match 'Finance') -and ($r.Notes -match 'Amy Lee')) 'interpreted lines are shown'
+$people = @([pscustomobject]@{Name='ilee';Display='Ida Lee'}, [pscustomobject]@{Name='maximilian.longsurna';Display=''}, [pscustomobject]@{Name='ari';Display=''})
+$r = Read-Roster ($intro+"ari (do not remove)`nIda Lee`nmaximilian.longsurname`n[users]`ntom, uma`n[group Finance]`nclaire`n[admins]`nzed") $people
+Assert-Case (-not $r.Issues.Count -and ($r.Admins -join ',') -ceq 'kori,zed' -and ($r.Users -join ',') -ceq 'ari,ilee,maximilian.longsurna,tom,uma') 'full name, long name, comma list, second list and a group'
+Assert-Case ($r.Groups['Finance'] -contains 'claire' -and ($r.Notes -match 'Finance') -and ($r.Notes -match 'Ida Lee')) 'interpreted lines are shown'
 $r = Read-Roster ($intro+"kori`nari`nJo Unknown") $people
 Assert-Case (-not $r.Issues.Count -and ($r.Users -join ',') -ceq 'ari' -and $r.Maybe -contains 'Jo Unknown') 'a name in both lists is an administrator, an unknown person is a note'
 $r = Read-Roster "[admins]`nkori`n[users]`nAll staff" $people
@@ -113,8 +113,8 @@ foreach ($bad in "[admins]`nAll staff`n[users]`nari", "[users]`nari", '') { $r =
 $r = Read-Roster "Authorized Administrators (user:password):`nkori:sample`nAuthorized Users:`n$([char]0x2022) Jos$([char]233)`n+ li`nCompetition Guidelines`nignore"
 Assert-Case (!$r.Issues.Count -and $r.Admins[0] -ceq 'kori' -and ($r.Users -join ',') -ceq "Jos$([char]233),li") 'UTF8 bullets, credential column and footer'
 Assert-Case (-not (Read-Roster ($intro+'none')).Issues.Count) 'explicit empty standard list'
-Assert-Case ((Get-LookAlike alee 'Amy Lee' @('Amy Lee')) -eq 'Amy Lee') 'short display name'
-Assert-Case ((Get-LookAlike alee '' @('Amy Lee')) -eq 'Amy Lee') 'initial and surname'
+Assert-Case ((Get-LookAlike ilee 'Ida Lee' @('Ida Lee')) -eq 'Ida Lee') 'short display name'
+Assert-Case ((Get-LookAlike ilee '' @('Ida Lee')) -eq 'Ida Lee') 'initial and surname'
 $Apply = $true; $reportOnly = $true
 function Read-Host { throw 'unsafe prompt' }
 Assert-Case (-not (Ask 'should not ask')) 'review-only guard'

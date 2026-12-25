@@ -232,7 +232,9 @@ if (Planted 'site-old-password') {
     Restart-WebAppPool CI_OldPw; Start-Sleep 3
     $code = try { (Invoke-WebRequest http://localhost:8086/ -UseBasicParsing).StatusCode } catch { $_.Exception.Message }
     Rec 'Harden.ps1' 'Site that signs in with a 90-day-old password still works after the 60-day limit' ("$code" -eq '200') "$code"
-    Rec 'Harden.ps1' 'Says that the old password got a new start' (Has (Read-Report out\harden-1.txt) 'webuser \(the web site CI OldPw\): the password was older')
+    $wu = U 'webuser'; $wuFlag = (Get-CimInstance Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='webuser'").PasswordExpires
+    Rec 'Harden.ps1' 'The old password really has a new date, and can expire again' ($wu.PasswordLastSet -gt (Get-Date).AddDays(-1) -and $wuFlag) "date $($wu.PasswordLastSet), can expire: $wuFlag"
+    Rec 'Harden.ps1' 'Says that the 60 days of the old password start today' ("$((Read-Report out\harden-1.txt) -join ' ')" -match 'webuser \(the web site CI OldPw\): the password was older than the new\s+60-day\s+limit, so its 60\s+days\s+start\s+today')
     $h0 = Read-Report out\harden-held.txt; $held = Get-Content out\held.json -Raw | ConvertFrom-Json
     Rec 'Harden.ps1' 'Without -ReviewedPasswordAge: only the maximum age is held back, and webuser is named' ($held.Exit -eq 2 -and (Has $h0 'webuser \(the web site CI OldPw\)') -and (Has $h0 'HELD BACK: maximum password age') -and @($h0 | Where-Object { $_ -match 'HELD BACK: ' }).Count -eq 1) "exit $($held.Exit)"
     Rec 'Harden.ps1' 'Without -ReviewedPasswordAge: the rest of the policy is set, the password untouched' ($held.MinLength -eq 14 -and $held.MaxAge -eq $held.MaxAgeBefore -and $held.PasswordAge -eq $held.PasswordAgeBefore) "$($held | ConvertTo-Json -Compress)"
