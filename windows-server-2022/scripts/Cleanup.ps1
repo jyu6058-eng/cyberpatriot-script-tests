@@ -26,7 +26,8 @@
 
   UNDO: everything goes into a CP-Cleanup-<time> folder on the Desktop, with an
   UNDO.txt of ready-to-paste commands. Files are MOVED there, not deleted.
-  The one thing that cannot be undone is uninstalled software.
+  Two things cannot be undone: uninstalled software, and picked files that
+  Defender blocks as malware (they are deleted, because nobody can move them).
 
 .USAGE
   Elevated PowerShell:
