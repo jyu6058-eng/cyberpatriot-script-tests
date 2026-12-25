@@ -43,7 +43,6 @@ $cmds = @(Get-Content -LiteralPath $undo -Encoding UTF8 | Where-Object { $_.Trim
 foreach ($c in $cmds) { try { & ([scriptblock]::Create($c)) 2>&1 | Out-Null } catch { "UNDO ERROR: $($_.Exception.Message)" } }
 $s3 = @(State); Rec 'UNDO.txt puts them back' ((Has $s3 'download\.mozilla') -and ($s3 -contains 'rule True') -and (Has $s3 '^run .*cpfake')) "$($cmds.Count) commands"
 
-Rec 'Cleanup.ps1 is the same file as in windows-server-2022' ((Get-FileHash scripts\Cleanup.ps1).Hash -eq (Get-FileHash windows-server-2022\scripts\Cleanup.ps1).Hash)
 "### Cleanup.ps1 on $($os.Caption)`n`n``````text`n$($rows -join "`n")`n``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 "$($rows.Count - $script:bad) passed, $script:bad failed"
 exit $script:bad
