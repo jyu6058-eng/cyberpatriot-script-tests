@@ -61,7 +61,7 @@ Do-It 'DFS Namespace runs' {
 # ======================================================================================================================
 # dsa.msc > Users > Enterprise Admins > Properties > Managed By: Domain Users, so everybody could be allowed to change its members
 Do-It 'Enterprise Admins is no longer managed by Domain Users' {
-    foreach ($g in Get-ADGroup -Filter 'managedBy -like "*"' -Properties managedBy -ErrorAction Stop) {
+    foreach ($g in Get-ADGroup -LDAPFilter '(managedBy=*)' -Properties managedBy -ErrorAction Stop) {
         Info "group $($g.Name) was managed by $($g.managedBy)"
         Set-ADGroup $g -Clear managedBy -ErrorAction Stop
     }
@@ -85,12 +85,17 @@ Do-It 'krbtgt has a new password' {
         Set-ADAccountPassword krbtgt -Reset -NewPassword (ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($b)) -AsPlainText -Force) -ErrorAction Stop
     }
 }
-# PetitPotam: anybody can make a domain controller sign in to a machine of the attacker through the EFS remote interface. Nobody here uses EFS.
-# netsh > rpc > filter: block both interface numbers for remote calls. Check: netsh rpc filter show filter
-Do-It 'PetitPotam: remote calls to the EFS interfaces are blocked (RPC filter)' {
-    $ids = 'c681d488-d850-11d0-8c52-00c04fd90f7e', 'df1941c5-fe89-4e79-bf10-463657acf44d'
+# "Coercion" attacks: anybody can make a domain controller sign in to a machine of the attacker through a remote interface. Nobody here needs them from outside.
+# PetitPotam = EFS (two numbers), DFSCoerce = DFS management, ShadowCoerce = shadow copies of file shares. The builder's own list block_efsr.txt, left in Frieren's
+# Temp\vmware-Frieren\VMwareDnD folder, blocks the DFS one for everybody except domain administrators.   netsh > rpc > filter; check: netsh rpc filter show filter
+Do-It 'coercion attacks (PetitPotam, DFSCoerce, ShadowCoerce): the interfaces are blocked for remote calls (RPC filter)' {
+    $ids = 'c681d488-d850-11d0-8c52-00c04fd90f7e', 'df1941c5-fe89-4e79-bf10-463657acf44d', '4fc742e0-4a10-11cf-8273-00aa004ae673', 'a8e0653c-2744-4389-a61d-7373df8b2292'
     $now = (& netsh.exe rpc filter show filter 2>&1 | Out-String); $lines = @('rpc', 'filter')
-    foreach ($i in $ids) { if ($now -notmatch $i.Substring(0, 8)) { $lines += 'add rule layer=um actiontype=block', "add condition field=if_uuid matchtype=equal data=$i", 'add filter' } }
+    foreach ($i in $ids) {
+        if ($now -match $i.Substring(0, 8)) { continue }
+        if ($i -like '4fc742e0*') { $lines += 'add rule layer=um actiontype=permit', "add condition field=if_uuid matchtype=equal data=$i", 'add condition field=remote_user_token matchtype=equal data=D:(A;;CC;;;DA)', 'add filter' }
+        $lines += 'add rule layer=um actiontype=block', "add condition field=if_uuid matchtype=equal data=$i", 'add filter'
+    }
     if ($lines.Count -gt 2) { $f = "$quarantine\rpc-filter.txt"; [IO.File]::WriteAllLines($f, [string[]]($lines + 'quit')); & netsh.exe -f $f 2>&1 | Out-Null; Remove-Item $f -Force }
     $now = (& netsh.exe rpc filter show filter 2>&1 | Out-String); foreach ($i in $ids) { if ($now -notmatch $i.Substring(0, 8)) { throw "no filter for $i" } }
 }
@@ -140,8 +145,12 @@ Do-It 'no unsigned programs or stray scripts are left in System32 and SysWOW64' 
     $from = [datetime]'2024-03-09 19:24'; $to = [datetime]'2024-04-17 12:00'
     $skip = '(?i)^C:\\Windows\\(System32|SysWOW64)\\(DriverStore|CatRoot2?|config|winevt|LogFiles|spp|sru|wbem|dns|GroupPolicy|GroupPolicyUsers|Tasks|Tasks_Migrated|WDI|Microsoft|SMI|ias|inetsrv|com\\dmp|Recovery|restore|NDF|MsDtc|FxsTmp|networklist|LServer|ServerManager)\\'
     foreach ($f in @(Get-ChildItem 'C:\Windows\System32', 'C:\Windows\SysWOW64' -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -gt $from -and $_.FullName -notmatch $skip })) {
+        if ($f.Name -match '(?i)^(nc|nc64|ncat|netcat|rvlkl)\.exe$') {      # nc64.exe is netcat with a real signature. Defender lets nobody open it, but it can be deleted
+            Info "planted: $($f.FullName) created $($f.CreationTime) $($f.Length) bytes"; Get-Process -Name $f.BaseName -ErrorAction SilentlyContinue | Stop-Process -Force
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $f.FullName) { Info "$($f.FullName) could not be deleted" }; continue
+        }
         if ($f.Extension -match '(?i)^\.(exe|dll|scr|cpl|com|ocx)$') {
-            $s = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            try { $s = Get-AuthenticodeSignature -LiteralPath $f.FullName -ErrorAction Stop } catch { Info "$($f.FullName): $($_.Exception.Message)"; continue }
             if ("$($s.Status)" -in 'NotSigned', 'HashMismatch' -or $f.Name -match '(?i)^(nc|nc64|ncat|netcat|rvlkl)') { Info "planted: $($f.FullName) created $($f.CreationTime) $($f.Length) bytes $($s.Status) SHA256 $((Get-FileHash -LiteralPath $f.FullName).Hash)"; Move-Bad $f.FullName }
         }
         elseif ($f.CreationTime -lt $to) {
@@ -230,6 +239,24 @@ Do-It 'no planted WMI event subscriptions in any namespace' {
 Do-It 'no volume shadow copies are left' {
     for ($i = 0; $i -lt 3; $i++) { $sc = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop); if (-not $sc.Count) { break }; $sc | Remove-CimInstance -ErrorAction SilentlyContinue; Start-Sleep 3 }
     if (@(Get-CimInstance Win32_ShadowCopy).Count) { throw 'still there' }
+}
+
+# ======================================================================================================================
+# Usual hardening of a domain controller and DNS server that Harden.ps1 leaves out
+# ======================================================================================================================
+Do-It 'Schema Admins is empty (it is only needed to change the schema)' { foreach ($m in @(Get-ADGroupMember 'Schema Admins')) { Remove-ADGroupMember 'Schema Admins' -Members $m -Confirm:$false -ErrorAction Stop } }
+Do-It 'not every domain user is in Pre-Windows 2000 Compatible Access' { $g = Get-ADGroup 'Pre-Windows 2000 Compatible Access' -Properties member; foreach ($m in @($g.member | Where-Object { $_ -match 'S-1-(5-11|1-0|5-7)\b' })) { Set-ADGroup $g -Remove @{ member = $m } -ErrorAction Stop } }
+Do-It 'administrator accounts cannot be delegated' { foreach ($m in @(Get-ADGroupMember 'Domain Admins' | Where-Object objectClass -eq 'user')) { Set-ADUser $m.distinguishedName -AccountNotDelegated $true -ErrorAction Stop } }
+Do-It 'DNS: answers are rate-limited, random ports, log of changes and queries' {
+    Set-DnsServerResponseRateLimiting -Mode Enable -Force -ErrorAction Stop
+    & dnscmd.exe /config /SocketPoolSize 5000 | Out-Null; if ($LASTEXITCODE) { throw "dnscmd $LASTEXITCODE" }
+    Set-DnsServerDiagnostics -EventLogLevel 4 -Queries $true -Answers $true -Notifications $true -Update $true -QuestionTransactions $true -UnmatchedResponse $true -SendPackets $true -ReceivePackets $true -UdpPackets $true -TcpPackets $true -EnableLoggingToFile $true -MaxMBFileSize 500000000 -ErrorAction Stop
+    Restart-Service DNS -Force -ErrorAction Stop; Start-Sleep 8
+    if (-not (Resolve-DnsName $zone -Server 127.0.0.1 -DnsOnly -ErrorAction SilentlyContinue)) { throw 'DNS does not answer' }
+}
+Do-It 'Edge: dangerous sites, downloads and pop-ups are blocked, no saved passwords' {
+    $e = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+    foreach ($v in @(@('PreventSmartScreenPromptOverride', 1), @('PreventSmartScreenPromptOverrideForFiles', 1), @('SSLErrorOverrideAllowed', 0), @('PasswordManagerEnabled', 0), @('DefaultPopupsSetting', 2), @('SitePerProcess', 1), @('EnhanceSecurityMode', 1), @('TrackingPrevention', 2), @('ConfigureDoNotTrack', 1), @('AutomaticHttpsDefault', 2), @('BasicAuthOverHttpEnabled', 0), @('DownloadRestrictions', 1))) { Set-Value $e $v[0] $v[1] }
 }
 
 # ======================================================================================================================
