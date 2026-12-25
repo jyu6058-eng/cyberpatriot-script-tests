@@ -642,7 +642,7 @@ $cleanStandIns = {
     function Pick { param($items, $verb) foreach ($i in @($items | Where-Object { $_ })) { $script:offered.Add([pscustomobject]@{ Verb=$verb; Text=$i.Text; Bad=$i.Bad }) } }
     function Do-It { throw 'mock: nothing was picked' }
     function Show-Script { }
-    function Test-Signed { param($path, $who) -not $script:world.noSigs -and "$path" -like 'C:\Windows\System32\*' -and "$path" -notin @($script:world.foreign) + $script:world.missing }
+    function Test-Signed { param($path, $who) if ('throw' -eq $script:world.noSigs -and "$path" -like '*svchost.exe') { throw 'mock: the check is broken' }; -not $script:world.noSigs -and "$path" -like 'C:\Windows\System32\*' -and "$path" -notin @($script:world.foreign) + $script:world.missing }
     function Get-RegData { param($key, $name) if ($script:world.reg["$key"]) { $script:world.reg["$key"][$name] } }
     function Get-Item { param($LiteralPath, $Path, [switch]$Force, $ErrorAction) if ($LiteralPath -and $script:world.reg["$LiteralPath"]) { [pscustomobject]@{ V=$script:world.reg["$LiteralPath"] } | Add-Member ScriptMethod GetValueNames { @($this.V.Keys) } -PassThru | Add-Member ScriptMethod GetValue { $this.V[$args[0]] } -PassThru } }
     function Get-ChildItem { }
@@ -1222,12 +1222,27 @@ Run-Lab 'Cleanup: when Windows cannot read signatures, its own tasks are only [?
     Assert-Lab ($bad -eq 'shell,temp' -and $script:offered.Count -eq 5) "[!]: $bad, offered $($script:offered.Count)"
     Assert-Lab (@($script:out -match 'cannot check signatures').Count -eq 1) 'not said once'
     New-World; $script:world.tasks = @((& $task 'a' "$s\good.exe")); Invoke-Cleanup @() 'tasks'; Assert-Lab (-not ($script:out -match 'cannot check signatures')) 'said on a normal server'
+    New-World; $script:world.noSigs = 'throw'; $script:world.tasks = @((& $task 'shell' 'powershell.exe' '-enc QQBB'), (& $task 'temp' 'C:\Users\Public\x.exe')); Invoke-Cleanup @() 'tasks'
+    Assert-Lab (@($script:offered | Where-Object { $_.Bad }).Count -eq 2 -and @($script:out -match 'cannot check signatures').Count -eq 1) "an error in the check of svchost.exe: offered $($script:offered.Count)"
+}
+Run-Lab 'Audit: every line of the policy tables is shown in full' {
+    foreach ($n in 0, 1, 7, 4294967295) {
+        $sec = @{}; foreach ($k in 'MinimumPasswordAge','MaximumPasswordAge','MinimumPasswordLength','PasswordComplexity','PasswordHistorySize','ClearTextPassword','LockoutBadCount','LockoutDuration','ResetLockoutCount','LSAAnonymousNameLookup') { $sec["System Access|$k"] = $(if ($n -gt 999) { '-1' } else { "$n" }) }
+        New-World; $r = Invoke-Audit '^(\$acct = |foreach \(\$a in \$acct\))' @{ sec = $sec }
+        Assert-Lab (@($r -split "`n").Count -eq $sec.Count -and $r -notmatch 'hidden') "with ${n}: $r"
+        foreach ($k in $sec.Keys) { Assert-Lab ($r -match "\] $($k.Split('|')[1])\s+= $($sec[$k])(\s|$)") "$k with ${n}: $r" }
+        New-World; foreach ($m in [regex]::Matches((Get-Script Audit).Extent.Text, "(?m)^\s+,@\('(HK[^']+)','([^']+)',")) { $key = $m.Groups[1].Value; if (-not $script:world.reg[$key]) { $script:world.reg[$key] = @{} }; $script:world.reg[$key][$m.Groups[2].Value] = $n }
+        $r = Invoke-Audit '^(\$opts = |\$plantedOpts = |foreach \(\$o in \$(opts|plantedOpts)\))'
+        $lines = @($r -split "`n"); $wrong = @($lines -notmatch (" = $n" + '(  \(want|$)')); Assert-Lab ($lines.Count -gt 50 -and -not $wrong.Count) "with ${n}: $($lines.Count) lines, wrong: $($wrong -join ' / ')"
+        Assert-Lab ($r -match 'plaintext passwords' -and ($n -eq 0 -or $r -match 'machine account password changes')) 'a password setting is missing'
+    }
 }
 Run-Lab 'Audit: commands of tasks and Run keys are shown, the password in them is not' {
     New-World
-    $task = [pscustomobject]@{ TaskName='Night'; TaskPath='\'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\tools\nc.exe'; Arguments='-l -p 4444 -e cmd.exe' }, [pscustomobject]@{ Execute='net.exe'; Arguments='user bob SECRET1 /add' }) }
+    $task = [pscustomobject]@{ TaskName='Night'; TaskPath='\'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\tools\nc.exe'; Arguments='-l -p 4444 -e cmd.exe' }, [pscustomobject]@{ Execute='net.exe'; Arguments='user bob SECRET1 /add' }, [pscustomobject]@{ Execute='powershell.exe'; Arguments="-c `$pw = 'SECRET1'; `$passwordFile = 'C:\in\x.txt'" }) }
     $r = Invoke-Audit '^foreach \(\$t in \$allTasks \| Where-Object \{ \$_\.TaskPath -notlike' @{ allTasks = @($task) }
-    Assert-Lab ($r -match 'nc\.exe -l -p 4444 -e cmd\.exe' -and $r -match 'user bob \[hidden\] /add' -and $r -notmatch 'SECRET1' -and $r -match 'taskschd\.msc') "got: $r"
+    Assert-Lab ($r -match 'nc\.exe -l -p 4444 -e cmd\.exe' -and $r -match 'user bob \[hidden\] /add' -and $r -notmatch 'SECRET1' -and $r -match 'C:\\in\\x\.txt' -and $r -match 'taskschd\.msc') "got: $r"
+    $script:world.tasks = @($task); Invoke-Cleanup @() 'tasks'; $c = $script:offered.Text -join ' '; Assert-Lab ($c -match 'nc\.exe -l' -and $c -match 'C:\\in\\x\.txt' -and $c -notmatch 'SECRET1') "Cleanup: $c"
     $script:world.reg['HKLM:\Run'] = @{ Upd = 'C:\up\u.exe --server 10.1.2.3:8080 --password SECRET1' }
     $r = Invoke-Audit '^foreach \(\$rk in \$runKeys\)' @{ runKeys = @('HKLM:\Run') }
     Assert-Lab ($r -match '10\.1\.2\.3:8080' -and $r -notmatch 'SECRET1' -and $r -match 'HKLM:\\Run, value Upd') "got: $r"

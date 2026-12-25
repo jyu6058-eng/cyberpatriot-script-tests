@@ -95,7 +95,7 @@ $oldData = $env:ProgramData
 try {
 
 # ------------------------------------------------------------------ WMI triggers
-$script1 = "Set s = CreateObject(`"WScript.Shell`")`r`ns.Run `"it's`"  ' two  spaces`r`n"
+$script1 = "strPassword = `"SECRET1`"`r`nSet s = CreateObject(`"WScript.Shell`")`r`ns.Run `"it's`"  ' two  spaces`r`n"
 function Add-Triggers {
     $script:w.wmi = @(
         [pscustomobject]@{ Class = 'CommandLineEventConsumer'; Name = 'Evil "one"'; CommandLineTemplate = 'C:\Users\Public\e.exe --password SECRET1 -p 4444'; ExecutablePath = $null; WorkingDirectory = $null; Stuck = $false },
@@ -117,6 +117,14 @@ Test-Case 'WMI triggers: listed, deleted with their event, and the undo line bui
     Assert-Lab ($script:ranThings -and $script:ev -match '^leftover C:\\Users\\Public\\e\.exe') 'the program it started is not offered later'
     $script:w.wmi = @($script:w.wmi | Where-Object { $_.Name -ne 'Shared' }); Assert-Lab ((Invoke-Undo) -eq 3) 'undo lines'
     $after = Get-Triggers; Assert-Lab ($after.Replace('\\PC\ROOT\subscription:', '') -ceq $before.Replace('\\PC\ROOT\subscription:', '')) "undo gives:`n$after`ninstead of`n$before"
+}
+Test-Case 'The first lines of a script are shown, the password in them is not' {
+    New-Lab; Write-Lab 'Users\a.vbs' "strUser = `"bob`"`r`nstrPassword = `"SECRET1`"`r`nstrPasswordFile = `"C:\in\x.txt`"`r`n"
+    . ([scriptblock]::Create((@($cleanTree.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in 'Show-Script', 'Get-SafeLine' } | ForEach-Object { $_.Extent.Text }) -join "`n")))
+    function Get-CommandFiles { "$lab\Users\a.vbs" }
+    function Say { param($t, $c) $script:out.Add("$t") }
+    Show-Script 'x'; $r = $script:out -join "`n"
+    Assert-Lab ($r -match 'strUser = "bob"' -and $r -match 'strPassword = \[hidden\]' -and $r -match 'C:\\in\\x\.txt' -and $r -notmatch 'SECRET1') "shown: $r"
 }
 Test-Case 'WMI triggers: -Keep needs the exact name, and an error costs only one trigger' {
     New-Lab '.'; Add-Triggers; Invoke-Clean 'startup' 1 @('Script', 'cmd', 'evil')

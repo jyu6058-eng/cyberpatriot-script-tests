@@ -295,11 +295,13 @@ function Get-SafeLine([string]$text) {
     $quoted = '(?:(?:"[^"]*")+|(?:''[^'']*'')+)'      # "a""b" is one text in VBScript
     $value = "(?:$quoted|[^\s`"',;&|]+)"
     $h = '[hidden]'
+    $path = '["'']?(?:[a-z]\w*:\\|\\\\[\w.-]+\\|%\w+%\\)'        # $passwordFile = 'C:\x.txt' says where to look
+    $setting = '(?:-?\d{1,3}|(?<=\s)-?\d+|["'']?(?:true|false)["'']?)(?=[\s,;&|)]|$)'   # MinimumPasswordLength = 7, PasswordRequired=FALSE
     # script variables: strPassword = "x", $pw = 'x', $cred = 'x', set pw=x
-    $text = $text -replace "(?i)((?<![\w-])[`$]?\w*(?:password|passwd|passphrase|pwd)\w*\s*=\s*)(?![=`$(\[])$value", "`$1$h"
-    $text = $text -replace "(?i)((?<![\w-])(?:[`$]\w*(?:pw|pass|creds?|credentials?|secret|token)|\w*_?(?:pw|creds?|credentials?|secret|token))\d*\s*=\s*)$quoted", "`$1$h"
-    $text = $text -replace "(?i)(\bset\s+`"?\w*(?:pw|pass|cred|secret|token)\d*=)(?!\[)[^`"&|\r\n]+", "`$1$h"
-    $text = $text -replace "(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|credential|cpassword)\b[`"']?\s*[:=]\s*)(?!\[hidden\])$value", "`$1$h"
+    $text = $text -replace "(?i)((?<![\w-])[`$]?\w*(?:password|passwd|passphrase|pwd)(?!\w*(?:file|path|folder|dir)\d*\s*=)\w*\s*=\s*)(?!$path|$setting|[=`$(\[])$value", "`$1$h"
+    $text = $text -replace "(?i)((?<![\w-])(?:[`$]\w*(?:pw|pass|creds?|credentials?|secret|token)|\w*_?(?:pw|creds?|credentials?|secret|token))\d*\s*=\s*)(?!$path)$quoted", "`$1$h"
+    $text = $text -replace "(?i)(\bset\s+`"?\w*(?:pw|pass|cred|secret|token)\d*=)(?!$path|\[)[^`"&|\r\n]+", "`$1$h"
+    $text = $text -replace "(?i)(\b(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|credential|cpassword)\b[`"']?\s*[:=]\s*)(?!$path|\[hidden\])$value", "`$1$h"
     $text = $text -replace "(?i)((?:^|\s)(?:--?|/)(?:password|passwd|passphrase|pass|pwd|pw|rp|token|secret)\s+)(?![-/\[])$value", "`$1$h"
     $text = $text -replace "(?i)(\bp[sa]exec\S*\s.*?\s[-/]p\s+)(?!\[)$value", "`$1$h"
     $text = $text -replace "(?i)((?:^|\s)[-/]p\s+)(?!\d{1,5}(?:\s|`$))(?![-/\[])$value", "`$1$h"          # -p 4444 is a port
@@ -741,8 +743,8 @@ if (Want 'tasks') {
     $coreRx = '(?i)(^|\\)(wininit|csrss|smss|lsass|services|winlogon|svchost)(\.exe)?$'   # never launched by a task; wininit = instant blue screen
     $list = @(); $normal = 0
     # svchost.exe is always signed by Microsoft. If Windows says no, it cannot read signatures now, and "not signed" means nothing.
-    $canSign = Test-Known "$env:windir\System32\svchost.exe"
-    if (-not $canSign) { Say '    Windows cannot check signatures now (even svchost.exe counts as unsigned). Tasks listed only for a missing signature are therefore [?]: most of them belong to Windows.' 'Yellow' }
+    $canSign = $false; try { $canSign = Test-Known "$env:windir\System32\svchost.exe" } catch { }
+    if (-not $canSign) { Say '    Windows cannot check signatures now (not even the one of svchost.exe). Tasks listed only for a missing signature are therefore [?]: most of them belong to Windows.' 'Yellow' }
     foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
         try {
             $acts = @($t.Actions | Where-Object { $_.Execute })

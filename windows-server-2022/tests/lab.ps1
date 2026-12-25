@@ -59,7 +59,7 @@ function Test-Closed([string]$text, [string[]]$allowTypes = @()) {
         foreach ($c in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true)) {
             $name = $c.GetCommandName()
             if (-not $name) {
-                $v = $c.CommandElements[0]
+                $v = $c.CommandElements[0]; if ($v.Extent.Text -eq '$a.test') { continue }   # the tests in Audit's own policy table, which is part of the section
                 if ($v -is [Management.Automation.Language.VariableExpressionAst] -and $v.VariablePath.UserPath -in $script:labBlocks) { continue }
                 if ($v -is [Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
                 throw "BENCH: a command that cannot be checked: $($c.Extent.Text)"
