@@ -10,6 +10,7 @@ with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow
 | [`scripts/`](scripts) | The scripts for Windows 10/11, Linux and FreeBSD |
 | [`windows-server-2022/`](windows-server-2022) | The Windows scripts for Server 2022, and [how to use them step by step](windows-server-2022/README.md) |
 | [`cp-practice-playbook/`](cp-practice-playbook) | A guide for an AI agent that finishes a practice image after the scripts |
+| [`answer-key/`](answer-key) | **Spoilers:** answers and scored items of five Server 2022 practice images |
 | [`checklist/`](checklist) | One page to print: what to check by hand on a Windows image |
 | `tests/`, `.github/` | Only for GitHub: they check the scripts after every change |
 
@@ -47,6 +48,9 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
    and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
 4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
    registry value is what it was before.
+
+`tests/account-safety.ps1` checks the rules of `Users.ps1` and `Harden.ps1` about accounts with stand-ins for the Windows
+commands. Apart from a temporary file it changes nothing, so you can also run it on your own PC.
 
 The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 

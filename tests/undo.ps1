@@ -11,6 +11,10 @@ foreach ($e in Import-Clixml "$($dirs[0].FullName)\registry-before.xml") {
     $n++
     $k = Get-Item -LiteralPath $e.Path -ErrorAction SilentlyContinue
     $there = $k -and $k.GetValueNames() -contains $e.Name
+    if ($e.Name -eq 'DefaultPassword' -and $e.Kind) {
+        Rec 'Winlogon backup is a protected string' ($e.Value -is [Security.SecureString])
+        if ($e.Value -is [Security.SecureString]) { $e.Value = [Net.NetworkCredential]::new('', $e.Value).Password }
+    }
     if (-not $e.Kind) { if ($there) { $wrong += "$($e.Name) still there" }; continue }
     if (-not $there -or [string]$k.GetValueKind($e.Name) -ne $e.Kind -or (@($k.GetValue($e.Name, $null, 'DoNotExpandEnvironmentNames')) -join '|') -ne (@($e.Value) -join '|')) { $wrong += "$($e.Name) differs" }
 }
