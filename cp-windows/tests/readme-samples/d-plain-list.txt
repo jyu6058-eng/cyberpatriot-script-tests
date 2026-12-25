@@ -1,0 +1,9 @@
+# Lists copied from the README by hand (Users.ps1 -ListFile format)
+[admins]
+gquartz (you)
+password: Plain-Txt-Pw1
+bslate
+[users]
+kamber
+wonyx
+dpearl
