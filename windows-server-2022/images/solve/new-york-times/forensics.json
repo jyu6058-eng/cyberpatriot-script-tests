@@ -1,13 +1,6 @@
 [
   { "file": "Forensic Question 2.txt", "answers": ["flag{this_was_easy_right?}"] },
-  { "file": "Forensic Question 3.txt", "answers": [
-    ["NYT_Transfer", "5.0 - 6.0", "ftpsvc2.dll", "CVE-2009-3023"],
-    ["NYT_Transfer", "7.0 - 7.5", "ftpsvc.dll", "CVE-2010-3972"],
-    ["NYT_Transfer", "5.0 - 6.0", "ftpsvc.dll", "CVE-2009-3023"],
-    ["NYT_Transfer", "5.0 - 7.0", "ftpsvc2.dll", "CVE-2009-2521"],
-    ["NYT_Transfer", "5.0 - 7.0", "ftpsvc.dll", "CVE-2009-2521"],
-    ["NYT_Transfer", "5.0 - 7.0", "ftpsvc.dll", "CVE-2009-3023"]
-  ] },
+  { "file": "Forensic Question 3.txt", "answers": [["NYT_Transfer", "5.0 - 7.0", "ftpsvc2.dll", "CVE-2009-2521"]] },
   { "file": "Forensic Question 4.txt", "answers": [["315", "flag{turtle_is_proud}"]] },
-  { "file": "Forensic Question 5.txt", "answers": ["idk what to put here so yeah this is the answer", "idkwhattoputheresoyeahthisistheanswer"] }
+  { "file": "Forensic Question 5.txt", "answers": ["idk what to put here so yeah this is the answer"] }
 ]

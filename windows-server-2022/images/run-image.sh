@@ -252,7 +252,7 @@ for j in "${order[@]}"; do
     QARGS+=(-drive "file=$W/disk$j.qcow2,if=none,id=d$j,format=qcow2,cache=unsafe" -device "ide-hd,drive=d$j,bus=ide.$bus")
     bus=$((bus+1))
 done
-MAXRESETS=8; nudged=0; onecpu=0; switch=0   # Windows sometimes hangs very early on these nested VMs; one CPU avoids the race
+MAXRESETS=8; nudged=0; onecpu=0; dead=0; switch=0   # Windows sometimes hangs very early on these nested VMs; one CPU avoids the race
 log "host CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"
 log "booting (nic=$NIC mem=${MEMQ}M firmware=${FW:-bios}); limit ${VM_MINUTES} min"
@@ -307,8 +307,13 @@ while :; do
     # Second freeze watchdog for a blank screen (Cincinnati Zoo showed nothing all run): no disk writes for 20 minutes.
     if (( n % 2 == 0 && done_at == 0 )); then
         wr=$(disk_writes)
-        if [ "$wr" != "$last_wr" ]; then last_wr=$wr; wr_since=$el
+        if [ "$wr" != "$last_wr" ]; then last_wr=$wr; wr_since=$el; dead=0
+        elif (( el - wr_since >= 1200 && resets < MAXRESETS && dead )); then
+            # Not even the firmware came up after the reset (The New York Times, 25 December): the virtual machine itself hangs, not Windows
+            log "the reset changed nothing: stopping the virtual machine program and starting it again"
+            resets=$((resets+1)); dead=0; switch=2; mon quit; sleep 10; kill -9 "$QPID" 2>/dev/null; break
         elif (( el - wr_since >= 1200 && resets < MAXRESETS )); then
+            dead=1
             log "no disk writes for $(( (el - wr_since) / 60 )) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"
             mon system_reset; resets=$((resets+1)); wr_since=$el; same_since=$el; last_shot_hash=""
         fi
@@ -325,6 +330,7 @@ while :; do
     done
     wait "$QPID" 2>/dev/null
     if (( switch )); then
+        if (( switch == 2 )); then switch=0; same_since=$(( $(date +%s) - start )); last_shot_hash=""; continue; fi
         switch=0; same_since=$(( $(date +%s) - start )); last_shot_hash=""; n1=()
         for a in "${QARGS[@]}"; do [ "$a" = 4,sockets=1,cores=4 ] && a=1; n1+=("$a"); done; QARGS=("${n1[@]}")
         echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"; continue

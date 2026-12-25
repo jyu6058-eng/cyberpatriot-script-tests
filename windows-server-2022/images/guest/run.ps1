@@ -307,7 +307,7 @@ function Get-ScoreLines {
 }
 function Enter-Answers {
     $list = ConvertFrom-Json (Get-Content "$base\solve\forensics.json" -Raw); $desk = "C:\Users\$((Get-Content "$base\mainuser.txt" -Raw).Trim())\Desktop"
-    $open = @($list | ForEach-Object { [pscustomobject]@{ File = $_.file; Answers = @($_.answers); Next = 0; Rx = $(if ($_.rx) { $_.rx } else { "(?i)(forensics?|question|FQ)\D{0,15}0*$(([regex]'\d+').Match((Split-Path $_.file -Leaf)).Value)(\D|$)" }) } })
+    $open = @($list | ForEach-Object { [pscustomobject]@{ File = $_.file; Answers = @($_.answers); Next = 0; Skip = $_.skip; Rx = $(if ($_.rx) { $_.rx } else { "(?i)(forensics?|question|FQ)\D{0,15}0*$(([regex]'\d+').Match((Split-Path $_.file -Leaf)).Value)(\D|$)" }) } })
     $most = ($open | ForEach-Object { $_.Answers.Count } | Measure-Object -Maximum).Maximum
     for ($round = 1; $round -le $most -and $open.Count; $round++) {
         foreach ($q in $open) {
@@ -317,8 +317,9 @@ function Enter-Answers {
             $sr = New-Object IO.StreamReader($f, $true); $t = $sr.ReadToEnd(); $enc = $sr.CurrentEncoding; $sr.Close()
             if ([IO.File]::ReadAllBytes($f)[0] -lt 0xEF) { $enc = New-Object Text.UTF8Encoding($false) }     # the file had no byte order mark, so it keeps none
             $given = @($q.Answers[$q.Next]); $q.Next++; $script:ai = 0
-            # one ANSWER: line per part when the question has several
-            $t2 = [regex]::Replace($t, '(?m)^([ \t]*ANSWER:)[^\r\n]*', { param($m) $a = if ($script:ai -lt $given.Count) { $given[$script:ai] } else { '' }; $script:ai++; "$($m.Groups[1].Value) $a" })
+            # one ANSWER: line per part when the question has several; "skip" = how many such lines belong to the example above the question
+            $script:skip = [int]$q.Skip
+            $t2 = [regex]::Replace($t, '(?im)^([ \t]*ANSWER:)[^\r\n]*', { param($m) if ($script:skip -gt 0) { $script:skip--; return $m.Value }; $a = if ($script:ai -lt $given.Count) { $given[$script:ai] } else { '' }; $script:ai++; "$($m.Groups[1].Value) $a" })
             [IO.File]::WriteAllText($f, $t2, $enc)
         }
         Start-Sleep 150

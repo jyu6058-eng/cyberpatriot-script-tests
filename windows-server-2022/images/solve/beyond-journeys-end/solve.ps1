@@ -21,83 +21,14 @@ function Move-Bad([string]$path) {
 }
 
 # ======================================================================================================================
-# Forensics questions. The collected evidence did not hold the answers to 2 and 3, so they are looked up here, on the image, the way a person
-# would. Everything found is printed as "info:", so the wording can be corrected. Answers that are known for sure can be typed into $sure.
+# Forensics questions (the answers are in forensics.json and are entered before anything is changed)
+# 1: on a domain controller the DSRM password is the one of the LOCAL Administrator in the SAM. reg save HKLM\SAM and HKLM\SYSTEM, read the NT hash
+#    offline (secretsdump.py -sam sam -system system LOCAL): 94b1fba2b220b91433c752ad574bb443. The author's CyberChef link holds
+#    d9d09ccbd167cb7d5ea83bdf32389543; that XOR the hash = MagicGrimoires!   Proof: the NT hash of "MagicGrimoires!" is exactly the one in the SAM.
+# 2: regedit > HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_048D&PID_1234\...: CompatibleIDs ends in Prot_50, Capabilities = 0x84 (132);
+#    ...\Enum\USBSTOR\Disk&Ven_General&Prod_UDisk&Rev_5.00\...\Device Parameters\Partmgr: DiskId.
+# 3: not possible on this image: the button in FQ3.pdf lost its macro when the PDF was written (only "ResetForm" is left).
 # ======================================================================================================================
-$sure = @{ 1 = @(); 2 = @(); 3 = @() }        # e.g. 2 = @('50', '148', '{guid}')
-$desk = 'C:\Users\Frieren\Desktop'
-# In these files every "Answer:" line exists twice: first in the example, then the real one. So only the second half of them is filled in.
-function Set-Answer([int]$number, [string[]]$given) {
-    $f = "$desk\Forensics Question $number.txt"; if (-not (Test-Path -LiteralPath $f)) { throw "$f not found" }
-    $script:n = 0; $t = [IO.File]::ReadAllText($f); $rx = '(?m)^([ \t]*Answer:)[^\r\n]*'
-    $script:half = [int]([regex]::Matches($t, $rx).Count / 2); $script:ans = $given
-    $t2 = [regex]::Replace($t, $rx, { param($m) $i = $script:n - $script:half; $script:n++; if ($i -ge 0 -and $i -lt $script:ans.Count -and $script:ans[$i]) { "$($m.Groups[1].Value) $($script:ans[$i])" } else { $m.Value } })
-    if ($t2 -ne $t) { [IO.File]::WriteAllText($f, $t2, (New-Object Text.UTF8Encoding($false))) }
-}
-
-# ---- Question 2: the USB stick. regedit > HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_...\<serial>: CompatibleIDs ends in Prot_xx (the protocol), Capabilities is
-# next to it; ...\Enum\USBSTOR\Disk&Ven_...\<serial>\Device Parameters\Partmgr: DiskId.
-$usbProt = ''; $usbCap = ''; $usbDisk = ''
-Do-It 'question 2: read what Windows remembers about the USB stick' {
-    $enum = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
-    foreach ($d in Get-ChildItem "$enum\USB" -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -LiteralPath $_.PSPath -ErrorAction SilentlyContinue }) {
-        $c = @($d.GetValue('CompatibleIDs')) -join ' '
-        if ($c -notmatch 'Class_08') { continue }
-        Info "USB: $($d.Name -replace '^.*\\Enum\\') | CompatibleIDs $c | Capabilities $($d.GetValue('Capabilities')) = 0x$('{0:x8}' -f [int]$d.GetValue('Capabilities')) | Service $($d.GetValue('Service')) | ContainerID $($d.GetValue('ContainerID'))"
-        if (-not $script:usbProt) { $script:usbProt = [regex]::Match($c, 'Prot_([0-9A-Fa-f]{2})').Groups[1].Value; $script:usbCap = [string]$d.GetValue('Capabilities') }
-    }
-    foreach ($d in @(Get-ChildItem "$enum\USBSTOR", "$enum\SCSI" -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -LiteralPath $_.PSPath -ErrorAction SilentlyContinue })) {
-        $id = ''; $p = Get-Item -LiteralPath "$($d.PSPath)\Device Parameters\Partmgr" -ErrorAction SilentlyContinue; if ($p) { $id = [string]$p.GetValue('DiskId') }
-        Info "disk: $($d.Name -replace '^.*\\Enum\\') | FriendlyName $($d.GetValue('FriendlyName')) | Capabilities $($d.GetValue('Capabilities')) = 0x$('{0:x8}' -f [int]$d.GetValue('Capabilities')) | DiskId $id"
-        if ($d.Name -match '\\USBSTOR\\' -and $id -and -not $script:usbDisk) { $script:usbDisk = $id }
-    }
-    Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Partition/Diagnostic'; Id = 1006 } -ErrorAction SilentlyContinue | ForEach-Object {
-        $h = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $h[$_.Name] = $_.'#text' }
-        if ($h.BusType -eq '7' -or $h.ParentId -match '^USB') { Info "event 1006 $($_.TimeCreated): $(($h.Keys | Where-Object { $_ -notmatch 'Vbr|Mbr|PartitionTable|StorageId' } | Sort-Object | ForEach-Object { "$_=$($h[$_])" }) -join '; ')" }
-    }
-    if (-not ($script:usbProt -and $script:usbDisk)) { throw "no USB stick found (protocol '$($script:usbProt)', disk '$($script:usbDisk)')" }
-}
-# ---- Question 3: the PDF on the desktop holds no script at all (its button only resets the form). The drawing it was made from is still in the
-# folder where VMware puts dragged files: a .odg is a zip file, its macros are in Basic\ and the button's link is in content.xml.
-$pdfName = ''; $pdfUrl = ''
-Do-It 'question 3: read the drawing and the older PDF behind FQ3.pdf' {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $all = @()
-    foreach ($f in @(Get-ChildItem 'C:\Users\*\AppData\Local\Temp\vmware-*\VMwareDnD' -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.odg', '.pdf', '.odt', '.txt' })) {
-        $parts = @()
-        if ($f.Extension -match '^\.od') {
-            $z = [IO.Compression.ZipFile]::OpenRead($f.FullName)
-            try { foreach ($e in $z.Entries) { if ($e.FullName -match '(?i)^(content|settings|meta)\.xml$|^(Basic|Scripts|Dialogs)/' -and $e.Length) { $sr = New-Object IO.StreamReader($e.Open()); $parts += , @($e.FullName, $sr.ReadToEnd()); $sr.Close() } } } finally { $z.Dispose() }
-        }
-        else {
-            $b = [IO.File]::ReadAllBytes($f.FullName); $latin = [Text.Encoding]::GetEncoding(28591); $s = $latin.GetString($b); $txt = $s
-            foreach ($m in [regex]::Matches($s, '(?s)stream\r?\n(.*?)endstream')) {
-                try { $ms = New-Object IO.MemoryStream(, [byte[]]$b[($m.Groups[1].Index + 2)..($m.Groups[1].Index + $m.Groups[1].Length - 1)]); $df = New-Object IO.Compression.DeflateStream($ms, [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $df.CopyTo($o); $txt += "`n" + $latin.GetString($o.ToArray()) } catch { }
-            }
-            $parts += , @('', $txt)
-        }
-        foreach ($p in $parts) {
-            $t = $p[1] -replace '\sxmlns(:[\w-]+)?="[^"]*"' -replace '&quot;', '"' -replace '&apos;', "'" -replace '&amp;', '&' -replace '&#10;|&#13;', "`n"
-            $all += $t
-            if ($p[0] -match '(?i)^Basic/.*(?<!script-lb|script-lc)\.xml$' -or $f.Extension -eq '.txt') { Info "$($f.FullName) $($p[0]): $(($t -replace '<[^>]+>' -replace '\s+', ' ').Trim())" }
-            foreach ($m in [regex]::Matches($t, '(?s)/(JS|JavaScript|Launch|URI|SubmitForm)\b.{0,400}|vnd\.sun\.star\.script:[^"'']+')) { Info "$($f.Name) $($p[0]): $($m.Value -replace '[^\x20-\x7e]+', ' ')" }
-        }
-    }
-    $text = $all -join "`n"
-    $known = '(?i)openoffice\.org|w3\.org|oasis-open|purl\.org|libreoffice|documentfoundation|microsoft\.com|sun\.com|adobe\.com|mozilla\.org|apache\.org|ns\.adobe|gnome\.org'
-    $urls = @([regex]::Matches($text, '(?i)\b(?:https?|ftp)://[^\s"''<>)&]+') | ForEach-Object Value | Where-Object { $_ -notmatch $known } | Select-Object -Unique)
-    if (-not $urls.Count) { $urls = @([regex]::Matches($text, '(?i)(?:Invoke-WebRequest|iwr|DownloadFile|DownloadString|curl|wget|bitsadmin|-Uri)[^\r\n]{0,60}?\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,10}(?:/[^\s"''<>)]*)?)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique) }
-    $names = @([regex]::Matches($text, 'vnd\.sun\.star\.script:([^?"'']+)\?') | ForEach-Object { ($_.Groups[1].Value -split '\.')[-1] }) + @([regex]::Matches($text, '(?im)^\s*(?:Sub|Function)\s+(\w+)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne 'Main' }) | Select-Object -Unique
-    Info "question 3: script names: $($names -join ', ') | addresses: $($urls -join ', ')"
-    if ($names) { $script:pdfName = @($names)[0] }
-    if ($urls.Count) { $script:pdfUrl = $urls[0] -replace '^(?i)https?://' -replace '/$' }        # the question's example has no http://
-    if (-not ($script:pdfName -and $script:pdfUrl)) { throw 'no script name or no address found' }
-}
-Do-It 'answers written into the question files' {
-    if ($sure[2].Count) { Set-Answer 2 $sure[2] } elseif ($usbProt -and $usbDisk) { Set-Answer 2 @($usbProt, $usbCap, $usbDisk); Info "question 2 answered: $usbProt | $usbCap | $usbDisk" }
-    if ($sure[3].Count) { Set-Answer 3 $sure[3] } elseif ($pdfName -and $pdfUrl) { Set-Answer 3 @($pdfName, $pdfUrl); Info "question 3 answered: $pdfName | $pdfUrl" }
-    if ($sure[1].Count) { Set-Answer 1 $sure[1] } else { Info 'question 1 (the DSRM password) is left open: it needs the text behind the author''s link' }
-}
 
 # netsh helper DLL: regedit HKLM\SOFTWARE\Microsoft\NetSh, value mshcfp; the file is not signed.
 # First of all, because every later netsh command would load it.
