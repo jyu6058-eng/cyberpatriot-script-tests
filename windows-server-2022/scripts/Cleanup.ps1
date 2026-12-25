@@ -215,6 +215,13 @@ if ($Apply) {
 }
 
 # ---------------------------------------------------------------- software
+# A program's whole folder goes to the backup folder, so a wrong pick can be put back
+function Move-FolderToBackup([string]$path, [string]$what) {
+    if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
+    $to = Join-Path "$backup\folders" "$(Split-Path $path -Leaf) $(Get-Date -Format HHmmss)"
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$path\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Do-It $what { Move-Item -LiteralPath $path -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $path) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $path)"
+}
 function Get-Programs {
     $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
     $roots += @(Get-UserHiveSids | ForEach-Object { "Registry::HKEY_USERS\$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" })
@@ -359,13 +366,6 @@ function Get-NoteProblem([string]$path) {
     if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
     if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
     return ''
-}
-# A program's whole folder goes to the backup folder, so a wrong pick can be put back
-function Move-FolderToBackup([string]$path, [string]$what) {
-    if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
-    $to = Join-Path "$backup\folders" "$(Split-Path $path -Leaf) $(Get-Date -Format HHmmss)"
-    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$path\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Do-It $what { Move-Item -LiteralPath $path -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $path) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $path)"
 }
 function Remove-PickedFiles($picked) {
     foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
