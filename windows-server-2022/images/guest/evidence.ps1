@@ -85,4 +85,6 @@ Save 'log-system' { Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 70
 Save 'log-tasks' { Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -Oldest | Where-Object { $_.Id -in 106, 140, 141 -and $_.Message -notmatch $engineRx } | ForEach-Object { "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) $($_.Id) $(($_.Message -replace '\s+', ' '))" } }
 Save 'log-rdp-ssh' { foreach ($l in 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational', 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'OpenSSH/Operational') { "## $l"; Get-WinEvent -LogName $l -Oldest | ForEach-Object { "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) $($_.Id) $(($_.Message -replace '\s+', ' '))" } } }
 Save 'log-list' { Get-WinEvent -ListLog * | Where-Object RecordCount -gt 0 | Sort-Object RecordCount -Descending | Format-Table LogName, RecordCount, FileSize -AutoSize }
+# what only this image needs (images/solve/<image>/look.ps1)
+if (Test-Path 'C:\cptest\look.ps1') { . ([scriptblock]::Create([IO.File]::ReadAllText('C:\cptest\look.ps1'))) }
 Write-Host 'DONE: evidence collected'

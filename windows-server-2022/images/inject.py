@@ -381,6 +381,8 @@ if os.environ.get('SOLVE') == 'yes' and os.environ.get('KEY') and os.path.isdir(
 if os.environ.get('EVIDENCE') == '1':
     shutil.copy2(os.path.join(REPO, 'images', 'guest', 'evidence.ps1'), dst)
     open(os.path.join(dst, 'evidence.txt'), 'w').write('look only')
+    if os.path.isfile(os.path.join(solve, 'look.ps1')):
+        shutil.copy2(os.path.join(solve, 'look.ps1'), dst)
 open(os.path.join(dst, 'updates.txt'), 'w').write(os.environ.get('UPDATES') or 'no')
 if os.environ.get('CONTROL', '') == '1':
     open(os.path.join(dst, 'control.txt'), 'w').write('no scripts, only a restart')
