@@ -155,6 +155,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Google Drive blocks a file after a few downloads a day. When one image is run alone, its archive stays in this repository's
+      # cache (10 GB for everything, not downloadable by others), so the next runs of that image do not need Google Drive.
+      - name: Prepare the cache folder
+        if: inputs.only == matrix.key
+        run: sudo mkdir -p /var/tmp/cpcache && sudo chown "$USER" /var/tmp/cpcache
+      - name: Look for a kept copy of the image
+        id: kept
+        if: inputs.only == matrix.key
+        uses: actions/cache/restore@v4
+        with:
+          path: /var/tmp/cpcache
+          key: image-${{ matrix.key }}-${{ matrix.size }}
+
       - name: Run image
         env:
           KEY: ${{ matrix.key }}
@@ -172,6 +185,18 @@ jobs:
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
         run: bash windows-server-2022/images/run-image.sh
+
+      - name: Is there a new copy to keep?
+        id: new
+        if: always() && inputs.only == matrix.key && steps.kept.outputs.cache-hit != 'true'
+        run: if [ -f /var/tmp/cpcache/complete ]; then echo "copy=yes" >> "$GITHUB_OUTPUT"; fi
+      - name: Keep a copy of the image
+        if: always() && steps.new.outputs.copy == 'yes'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /var/tmp/cpcache
+          key: image-${{ matrix.key }}-${{ matrix.size }}
 
       - name: Upload results
         if: always()

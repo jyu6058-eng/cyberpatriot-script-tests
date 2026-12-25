@@ -52,8 +52,9 @@ t0=$(date +%s)
 # When Drive's quota is used up it answers with a ~2 KB HTML page instead of the file; aria2c then
 # "succeeds" once and the size check below stops the run. (Ranged requests can still return 206 while
 # plain ones are refused, so a ranged probe is not a valid availability check.)
-ok=0
-for try in 1 2 3; do
+ok=0; KEPT=/var/tmp/cpcache
+if [ -f "$KEPT/complete" ] && [ "$(stat -c %s "$KEPT/archive" 2>/dev/null)" = "$EXPECT_SIZE" ]; then log "using the copy kept from an earlier run"; ln "$KEPT/archive" archive 2>/dev/null || cp "$KEPT/archive" archive; ok=2; fi
+[ $ok = 2 ] || for try in 1 2 3; do
     aria2c -q -x 8 -s 8 -k 64M --file-allocation=none --max-tries=8 --retry-wait=10 \
         --auto-file-renaming=false --allow-overwrite=true -d "$W" -o archive "$(url "$DRIVE_ID")" && { ok=1; break; }
     log "aria2c attempt $try failed"
@@ -70,6 +71,8 @@ if [ -n "${EXPECT_SIZE:-}" ] && [ "$got" != "$EXPECT_SIZE" ]; then
     fi
     die "size mismatch: got $got, expected $EXPECT_SIZE"
 fi
+
+if [ $ok != 2 ] && [ -d "$KEPT" ] && [ -w "$KEPT" ] && [ -n "${EXPECT_SIZE:-}" ]; then ln archive "$KEPT/archive" 2>/dev/null || cp archive "$KEPT/archive"; date > "$KEPT/complete"; log "keeping a copy for the next run"; fi
 
 if [ -n "${EXTRA_SCORING_ID:-}" ]; then
     curl -sSL --retry 5 -o "$W/scoring.dat" "$(url "$EXTRA_SCORING_ID")" && log "extra scoring.dat: $(stat -c %s "$W/scoring.dat") bytes"
