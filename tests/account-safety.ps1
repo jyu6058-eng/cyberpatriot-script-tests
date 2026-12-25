@@ -12,8 +12,8 @@ function Throws([scriptblock]$action) {
     return $false
 }
 $include = @{
-    'Harden' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse','Get-SignInState','Protect-SignIns','Restart-PasswordAge','Set-NeverExpires','Clear-NeverExpires','Restore-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
-    'Users' = 'Read-AccountList','Get-KeepReason','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Show-Caution','Show-ResetCaution','Get-Label','Ask',
+    'Harden' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse','Get-SignInState','Test-KeepExempt','Test-NewPasswordDate','Protect-SignIns','Restart-PasswordAge','Set-NeverExpires','Clear-NeverExpires','Restore-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
+    'Users' = 'Read-AccountList','Get-KeepReason','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Get-DeleteBlock','Read-AdUsers','New-StrongPassword','Open-RecoveryFile','Show-Caution','Show-ResetCaution','Get-Label','Ask',
               'Confirm-RecoveryAcl','Write-RecoveryRecord','Invoke-PasswordChange','Set-NewPassword','Test-InUsers','Ensure-UsersMembership','Try-Change',
               'Invoke-LocalReview','Invoke-DomainReview'
 }
@@ -28,7 +28,7 @@ foreach ($file in $include.Keys) {
         . ([scriptblock]::Create($def.Extent.Text))
     }
     if ($file -eq 'Harden') { $harden = $tree.Extent.Text }
-    if ($file -eq 'Users') { $usersCode = $tree.Extent.Text }
+    if ($file -eq 'Users') { $usersCode = $tree.Extent.Text -replace "`r",'' }
 }
 # Each script works as a single file, so both hold the same account functions.
 $same = '(?s)# ---- same in Harden\.ps1 and Users\.ps1.*?# ---- end of the part that is the same in both'
@@ -80,11 +80,20 @@ Check ((Get-AppUse job) -match 'scheduled task nightly' -and (Get-AppUse old) -a
 Check ((Get-AppUse web) -match 'web site Example' -and (Get-AppUse svc) -match 'service export' -and $usedAccounts.auto) 'multiline IIS XML, service and qualified default user'
 Check ((Get-AppUse operator) -and (Get-AppUse Magistrate) -and -not (Get-AppUse other) -and -not (Get-AppUse foreign)) 'operator by SID, reserved name, no foreign short-name or S4U collision'
 $services=@(@{Name='export';StartName='CORP\svc'})
-$tasks=@((Task 'job' 6),(Task 'CORP\old'),(Task 'corp.invalid\off'),(Task 'LAB\foreign'),(Task 'web.alias@partner.invalid'))
+$tasks=@((Task 'job' 6),(Task 'CORP\old'),(Task 'corp.invalid\off'),(Task 'OUTSIDE\foreign'),(Task 'web.alias@partner.invalid'))
 $fakeXml="<configuration><identity userName='web.alias@partner.invalid'/><identity userName='OUTSIDE\foreign'/></configuration>"
 $domainUse=Get-AccountUse $accounts $true 'LAB' $meSid
 Check ($domainUse.web -match 'scheduled task' -and $domainUse.web -match 'IIS' -and $domainUse.job -and $domainUse.old -and $domainUse.off -and $domainUse.svc) 'bare name, AD NetBIOS, DNS and exact alternate UPN resolve to SAM account'
-Check (-not $domainUse.foreign -and -not $domainUse.auto) 'domain review excludes machine and unrelated domain accounts'
+Check (-not $domainUse.foreign) 'domain review excludes accounts of another domain'
+$services=@(@{Name='a';StartName='.\svc'},@{Name='b';StartName='LAB\job'}); $tasks=@(); $fakeXml='<configuration/>'
+$u=Get-AccountUse $accounts $true 'LAB' $meSid
+Check ($u.svc -match 'service a' -and $u.job -match 'service b' -and $u.auto) 'domain controller: .\name and COMPUTER\name mean the domain account'
+& {
+    function Get-ADDomain { throw 'unavailable' }
+    $env:USERDOMAIN='CORP'; $script:services=@(@{Name='a';StartName='.\svc'},@{Name='b';StartName='CORP\job'})
+    $u=Get-AccountUse $accounts $true 'LAB' $meSid
+    Check ($u.svc -and $u.job -and $accountWarnings.Count -eq 1) 'domain controller: also when the domain name cannot be read'
+}
 # One unreadable thing is reported and hides nothing else.
 $services=@(@{Name='export';StartName='.\svc'}); $fakeXml="<configuration><identity userName='[enc:x]'/><identity userName='LAB\web'/></configuration>"
 $tasks=@((Task ''),(Task 'job'))
@@ -121,15 +130,22 @@ function Set-LocalUser($SID,$PasswordNeverExpires,$UserMayChangePassword) {
     $a = Get-LocalUser -SID $SID
     if ($null -eq $PasswordNeverExpires) { $events.Add("change $($a.Name)"); return }
     $events.Add("flag $($a.Name) $PasswordNeverExpires")
-    if ($ignoreWrite) { return }
+    if ($ignoreWrite -or (Stopped)) { return }
     $a.UserFlags=if ($PasswordNeverExpires) { 65536 } else { 0 }
     Expire $a
 }
 # What Windows does with the age limit once the policy is on
-function Expire($a) { $a.PasswordExpired=[int]($a.UserFlags -eq 0 -and -not $a.PasswordLastSet -or $policyOn -and $a.UserFlags -eq 0 -and $a.PasswordLastSet.AddDays($maxAge) -le (Get-Date)) }
+function Expire($a) {
+    if ($a.UserFlags -and -not $a.PasswordLastSet) { $a.PasswordExpired=[int]$oddReport; return }   # both answers of Windows are tried
+    $a.PasswordExpired=[int]($a.UserFlags -eq 0 -and -not $a.PasswordLastSet -or $policyOn -and $a.UserFlags -eq 0 -and $a.PasswordLastSet.AddDays($maxAge) -le (Get-Date))
+}
+# A run that is cut short: after $left more changes nothing is written any more
+function Stopped { if ($null -eq $left) { return $false }; $script:left--; return $left -lt 0 }
+$left=$null; $oddReport=$false
 function net {
     $a=Get-LocalUser -Name $args[1]
     $script:LASTEXITCODE=0
+    if (Stopped) { return }
     # like Windows: only taking back "must change" sets the date, an expiry by age stays
     if ($args[2] -eq '/logonpasswordchg:yes') { $events.Add("restart $($a.Name) $($a.UserFlags)"); if (-not $noRestart) { $a.PasswordLastSet=$null }; Expire $a; return }
     if ($args[2] -eq '/logonpasswordchg:no') { if (-not $a.PasswordLastSet) { $a.PasswordLastSet=Get-Date }; Expire $a; return }
@@ -149,10 +165,10 @@ Restore-SignIns $watch
 Check ($events.Count -eq 0) 'dry run makes no password or flag writes'
 $DryRun=$false; $job.PasswordExpired=$null; $log.Clear()
 $watch=Protect-SignIns $accounts
-Check (-not $watch.ContainsKey('job') -and $watch.web -and $watch.svc -and ($log -match '\[!\] job') -and $web.UserFlags -and $svc.UserFlags) 'one account with an unknown state is reported, the others are still protected'
+Check ($watch.job -and $watch.web -and $watch.svc -and ($log -match '\[!\] job') -and $web.UserFlags -and $svc.UserFlags) 'one account with an unknown state is reported, the others are still protected'
 $job.PasswordExpired=0; $web.UserFlags=0; $ignoreWrite=$true; $log.Clear()
 $watch=Protect-SignIns $accounts
-Check (-not $watch.ContainsKey('web') -and ($log -match '\[!\] web')) 'a refused protection is reported and does not stop the run'
+Check ($watch.web -and ($log -match '\[!\] web')) 'a refused protection is reported and does not stop the run'
 $ignoreWrite=$false; $svc.UserFlags=0; $events.Clear()
 $watch=Protect-SignIns $accounts
 Set-OrdinaryUserFlags $accounts
@@ -179,13 +195,47 @@ $accounts+=$guest; $usedAccounts.visitor='runs the scheduled task x'; $log.Clear
 $watch=Protect-SignIns $accounts
 Check ($log -match '\[!\] The Guest account' -and -not $watch.ContainsKey('visitor') -and $watch.job) 'a used Guest is reported and does not stop the run'
 
+# Stop after every single change, then run again
+foreach ($oddReport in $false,$true) { foreach ($wasOn in 0,65536) { foreach ($early in $true,$false) {
+    $bad=@(); $n=0
+    do {
+        $policyOn=-not $early; $web.PasswordLastSet=(Get-Date).AddDays(-90); $web.UserFlags=$wasOn; $web.PasswordExpired=0
+        $left=$null; $watch=Protect-SignIns @($web); $left=$n; $policyOn=$true; Expire $web
+        Restore-SignIns $watch
+        $finished=$left -ge 0; $left=$null
+        if ($web.UserFlags -eq 0 -and $web.PasswordExpired) { $bad+="locked after $n" }
+        $watch=Protect-SignIns @($web); Restore-SignIns $watch
+        if ($web.UserFlags -or $web.PasswordExpired -or -not $web.PasswordLastSet) { $bad+="not repaired after $n" }
+        $n++
+    } until ($finished -or $n -gt 20)
+    Check (-not $bad.Count -and $n -ge 4 -and $n -le 20) "stopped after each of $($n-1) changes: web can sign in, and a second run repairs it (flag before $wasOn, policy later $early, odd report $oddReport) $($bad -join ', ')"
+} } }
+$oddReport=$false
+# The first look fails, the last one works, or fails too
+$web.PasswordLastSet=(Get-Date).AddDays(-90); $web.UserFlags=0; $web.PasswordExpired=$null; $log.Clear()
+$watch=Protect-SignIns @($web); Expire $web
+Check ($web.PasswordExpired -eq 1) 'model: an account that could not be read expires with the policy'
+Restore-SignIns $watch
+Check (-not $web.PasswordExpired -and -not $web.UserFlags -and ($log -match 'web .*can still sign in')) 'an account that could not be read at the start is repaired at the end'
+$web.PasswordExpired=$null; $log.Clear(); $watch=Protect-SignIns @($web); Restore-SignIns $watch
+Check ($log -match 'FAILED: web .*could still not be checked') 'an account that still cannot be read is named at the end'
+$web.PasswordExpired=0
+# Dry run: "never expires" of a needed account is named
+$DryRun=$true; $web.UserFlags=65536; $log.Clear(); $events.Clear()
+$watch=Protect-SignIns @($web); Set-OrdinaryUserFlags @($web)
+Check (($log -match 'would user web .*password expires, but not today') -and -not $events.Count) 'dry run names the "never expires" that the run would turn off'
+$SkipUserFlags=$true; $log.Clear(); $watch=Protect-SignIns @($web)
+Check (-not ($log -match 'would')) 'dry run with -SkipUserFlags does not'
+$SkipUserFlags=$false; $DryRun=$false; $web.UserFlags=0
+
 # Domain controller: the same end result through the AD cmdlets
 & {
     $isDC=$true
     function Get-ADUser($Identity) { $a=$accounts | Where-Object { $_.SID.Value -eq $Identity }; $a | Add-Member AccountExpirationDate $null -Force; $a }
     function Set-ADUser($Identity,$Replace,$PasswordNeverExpires) {
         $a=Get-ADUser -Identity $Identity
-        if ($Replace) { if ($Replace.pwdLastSet -eq -1) { $a.PasswordLastSet=Get-Date; $events.Add("restart $($a.Name)") } } else { $a.UserFlags=if ($PasswordNeverExpires) { 65536 } else { 0 } }
+        if (Stopped) { return }
+        if ($Replace) { if ($Replace.pwdLastSet -eq 0) { $a.PasswordLastSet=$null }; if ($Replace.pwdLastSet -eq -1) { $a.PasswordLastSet=Get-Date; $events.Add("restart $($a.Name)") } } else { $a.UserFlags=if ($PasswordNeverExpires) { 65536 } else { 0 } }
         Expire $a
     }
     $svc.PasswordLastSet=(Get-Date).AddDays(-90); $svc.PasswordExpired=0; $svc.UserFlags=65536; $script:policyOn=$true
@@ -195,6 +245,15 @@ Check ($log -match '\[!\] The Guest account' -and -not $watch.ContainsKey('visit
     $svc.PasswordLastSet=(Get-Date).AddDays(-90); $svc.PasswordExpired=1
     Restore-SignIns $watch
     Check (-not $svc.PasswordExpired) 'domain: a needed account that expired during the run can sign in again'
+    $bad=@()
+    foreach ($n in 0..5) {
+        $svc.PasswordLastSet=(Get-Date).AddDays(-90); $svc.PasswordExpired=0; $svc.UserFlags=65536
+        $script:left=$n; Clear-NeverExpires $svc 'svc'; $script:left=$null
+        if ($svc.PasswordExpired) { $bad+=$n }
+        Clear-NeverExpires $svc 'svc'
+        if ($svc.PasswordExpired -or $svc.UserFlags) { $bad+=$n }
+    }
+    Check (-not $bad.Count) "domain: stopped after each change, the account can sign in and a second run repairs it $bad"
 }
 Check ($harden -match '(?s)if \(\$u\.SamAccountName -eq ''krbtgt'' -or \(Test-ReservedAccount \$u\.SamAccountName\)\) \{ continue \}\s+if \(\$u\.PasswordNotRequired\).*DoesNotRequirePreAuth.*AllowReversiblePasswordEncryption') 'domain: needed and disabled accounts still lose the weak flags'
 
@@ -202,7 +261,7 @@ Check ($harden -match '(?s)if \(\$u\.SamAccountName -eq ''krbtgt'' -or \(Test-Re
 # bypass a protection. Decline only deletion of the control to test F19.
 $people=@('operator','member01','other')
 function Keep($body) { $l=Read-AccountList "[admins]`noperator`n[users]`n$body" $people; [pscustomobject]@{ List=$l; Reason=(Get-KeepReason $l $people) } }
-foreach ($body in 'All employees','Domain Users','Staff','Finance','',"member01`nAll employees",'# member01') {
+foreach ($body in 'All employees','Domain Users','Staff','',"member01`nAll employees",'# member01') {
     $k=Keep $body
     Check ($k.Reason -and $k.List.Admins -contains 'operator') ("no deletions, administrators still compared for [{0}]" -f ($body -replace '\n',' / '))
 }
@@ -214,6 +273,9 @@ $list=Read-AccountList "[admins]`noperator`n[users]`nUsername: member01`nAmy Lee
 Check (($list.Users -join ',') -eq 'member01,Amy Lee,other' -and ($list.Skipped -join ',') -eq '7') 'labels, names with a space and name:password lines are read, a rejected line is only a number'
 $list=Read-AccountList "[admins]`noperator`nadministrator`n[users]`nstaff" @('operator','administrator','staff')
 Check ($list.Admins -contains 'administrator' -and $list.Users -contains 'staff' -and -not $list.Roles.Count) 'an account that exists is a name, also when it looks like a role'
+Check (-not (Keep 'newperson').Reason) 'a listed user that still has to be created does not hold back deletions'
+$list=Read-AccountList "[admins]`noperator`nadmin`n[users]`nmember01" $people
+Check ($list.Admins -contains 'admin' -and -not (Get-KeepReason $list $people)) 'an administrator called admin that does not exist is a name'
 $list=Read-AccountList "[admins]`noperator`n[users]`nmember01`nFinance`n[group Finance]`nmember01" $people
 Check ((Get-KeepReason $list $people) -and $list.Users -notcontains 'Finance') 'a group between the names is not a person'
 $list=Read-AccountList "[admins]`noperator`nAuthorized Users on this server`nmember01" $people
@@ -264,6 +326,7 @@ function New-LocalGroup { $events.Add('unexpected group') }
 function Get-ADGroupMember($Identity) { if ($Identity -eq 'Domain Admins') { $local | Where-Object { $_.Name -ne 'member01' } } }
 function Remove-ADGroupMember($Members) { $events.Add("demote $($Members.SamAccountName)") }
 function Add-ADGroupMember { $events.Add('unexpected promotion') }
+function Get-ADUser { $local }
 function Remove-ADUser { $events.Add('unexpected deletion') }
 function Enable-ADAccount { $events.Add('unexpected enable') }
 function New-LocalUser { $events.Add('unexpected create') }
@@ -282,7 +345,8 @@ Invoke-LocalReview *> $null
 Check (-not ($events -match '^demote') -and ($events -match '^add S-1-5-32-545')) 'unverified Users membership blocks demotion'
 $dropAdd=$false; $events.Clear(); $questions.Clear(); $inUsers=@()
 $out=Said { Invoke-LocalReview }
-Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|jsmith|mr.stevenson|operator)'") -and ($questions -match "Delete.*'other'")) 'needed, reserved, renamed and own accounts are never offered for deletion, others are'
+Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|operator)'") -and ($questions -match "Delete.*'other'")) 'accounts of a service or web site, reserved, named in the list and own accounts are not offered for deletion'
+Check (($questions -match "Delete.*'jsmith'") -and ($out -match 'Careful: jsmith looks like the missing README user john.smith')) 'an account that may be a renamed user is offered with a warning'
 Check (-not ($questions -match 'Magistrate|operator') -and ($questions -match "Remove 'svc' from Administrators") -and ($out -match 'Careful: svc runs the service export')) 'an unlisted administrator that a service uses is offered, with a warning first'
 Check (($out -match 'Magistrate is an administrator') -and ($out -match 'It is reserved')) 'a reserved administrator is named and not offered'
 Check ($events.IndexOf("add S-1-5-32-545 $($ordinary.SID.Value)") -ge 0 -and $events.IndexOf("demote $($ordinary.SID.Value)") -gt $events.IndexOf("add S-1-5-32-545 $($ordinary.SID.Value)")) 'even unlisted retained user joins Users before demotion'
@@ -328,8 +392,29 @@ $passwordsBlocked=$false
 $adUsers=$local; $isDC=$true; $events.Clear(); $questions.Clear(); $groups=@{}
 $uncertain=Get-UncertainNames $adUsers
 $out=Said { Invoke-DomainReview }
-Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|jsmith|mr.stevenson|operator)'") -and -not ($questions -match 'Magistrate|operator') -and
+Check (-not ($questions -match "Delete.*'(Magistrate|svc|web|alee|operator)'") -and -not ($questions -match 'Magistrate|operator') -and
     ($events -contains 'demote other') -and ($events -contains 'demote svc') -and ($out -match 'Careful: svc')) 'domain: same rules for deletion and demotion'
+foreach ($isDC in $true,$false) {
+    foreach ($why in 'has a service principal name','runs the scheduled task Updater','is the default sign-in account') {
+        $usedAccounts.other=$why; $questions.Clear(); $out=Said { if ($isDC) { Invoke-DomainReview } else { Invoke-LocalReview } }
+        Check (($questions -match "Delete.*'other'") -and ($out -match "Careful: other $why")) "unlisted account that $why is offered with a warning (domain $isDC)"
+    }
+    $usedAccounts.other='has a service principal name; runs the service x'; $questions.Clear(); if ($isDC) { Invoke-DomainReview *> $null } else { Invoke-LocalReview *> $null }
+    Check (-not ($questions -match "Delete.*'other'")) "with a service behind it, it is not offered (domain $isDC)"
+    $usedAccounts.Remove('other')
+}
+# Listed people who are disabled, or get enabled in this run, get a new password too
+& {
+    $ResetPasswords=$true; $groups=@{}; $ann=Account 'ann' 720; $ann.Enabled=$false; $local=@($op,$ann); $adUsers=$local
+    $authorized=@('operator','ann'); $admins=@('operator'); $uncertain=@{}
+    function Get-ADUser { $x=Account 'ann' 720; @($op,$x) }
+    function Get-LocalUser { $local }
+    function Invoke-PasswordChange($Name,$Existing) { $events.Add("reset $Name $($Existing.Enabled)"); return $true }
+    foreach ($isDC in $true,$false) {
+        $events.Clear(); if ($isDC) { Invoke-DomainReview *> $null } else { Invoke-LocalReview *> $null }
+        Check (($events -match '^reset') -join ',' -eq "reset ann $isDC") "a listed person who was disabled gets a new password, from the current list (domain $isDC)"
+    }
+}
 & {
     $ResetPasswords=$true
     $authorized=@($script:authorized)+@('web','svc','alee')
@@ -360,6 +445,48 @@ Check ($undo[0].Value -is [Security.SecureString] -and -not ($log -match 'synthe
     $harden -notmatch 'Say .*\$\(\$wlKey.GetValue\(''DefaultPassword''') 'no Winlogon secret in dry run, policy refresh log or serialized plaintext'
 
 ${function:Invoke-PasswordChange}=$realChange
+
+# The lines in the help, exactly as printed, with a real encrypted file in a temporary folder.
+function Get-HelpLines { return [regex]::Match((((Get-Help "$PSScriptRoot\..\scripts\Users.ps1").description | ForEach-Object { $_.Text }) -join "`n"),'(?s)\$name = ''akim''.*?\$secret\)\.Password').Value }
+& {
+    $dir=Join-Path ([IO.Path]::GetTempPath()) "cp-help-$([guid]::NewGuid().ToString('N'))"; $was=$env:LOCALAPPDATA
+    $null=[IO.Directory]::CreateDirectory($dir)
+    try {
+        $made=@{}; $isDC=$false; $uncertain=@{}; $changes=0
+        function New-LocalUser($Name,$Password) { $a=Account $Name 730; $a.PasswordLastSet=Get-Date; $made[$Name]=@{ Account=$a; Text=[Net.NetworkCredential]::new('',$Password).Password }; return $a }
+        function Set-LocalUser($SID,$Password) { $made.akim.Text=[Net.NetworkCredential]::new('',$Password).Password; if ($refuse) { throw 'no' }; $made.akim.Account=Account 'akim' 730; $made.akim.Account.PasswordLastSet=(Get-Date).AddMinutes(1); $made.akim.Account.Enabled=$false }
+        function Get-LocalUser($Name) { $made[$Name].Account }
+        $pwFile=Join-Path $dir 'CP-account-recovery-1.jsonl'
+        $journal=Open-RecoveryFile $pwFile ([Security.Principal.WindowsIdentity]::GetCurrent().User)
+        try {
+            $null=Invoke-PasswordChange 'akim' $null 6>&1; $null=Invoke-PasswordChange 'bwong' $null 6>&1
+            $before=Account 'akim' 730; $before.Enabled=$false
+            $said=Invoke-PasswordChange 'akim' $before 6>&1; $good=$made.akim.Text
+            $refuse=$true; $null=Invoke-PasswordChange 'akim' $before 6>&1
+        } finally { $journal.Dispose() }
+        $env:LOCALAPPDATA=$dir
+        $lines=Get-HelpLines
+        $shown=@(& ([scriptblock]::Create($lines)))
+        Check ("$said" -match 'verified') 'a new password for a disabled account is verified'
+        Check ($shown.Count -eq 1 -and $shown[0] -is [string] -and $shown[0] -ceq $good) 'the lines in the help show the last confirmed password of one account'
+        $shown=& ([scriptblock]::Create(($lines -replace 'akim','bwong')))
+        Check ($shown -ceq $made.bwong.Text) 'the same lines with another name show that password'
+        $shown=& ([scriptblock]::Create(($lines -replace "'verified'","'pending'")))
+        Check ($shown -ceq $made.akim.Text -and $shown -cne $good) 'with pending they show the password that was tried last'
+    } finally { $env:LOCALAPPDATA=$was; [IO.Directory]::Delete($dir,$true) }
+}
+# The last part of Users.ps1: an unused recovery file goes away, a used one stays
+& {
+    $end=$usersCode.Substring($usersCode.LastIndexOf("try {`n    if (`$isDC) { Invoke-DomainReview")) -split "`nif \(\`$Apply\)" | Select-Object -First 1
+    function Invoke-LocalReview { }
+    function Remove-Item($LiteralPath) { $events.Add("removed $LiteralPath") }
+    $isDC=$false; $pwFile='file'
+    foreach ($size in 0,10) {
+        $events.Clear(); $journal=[pscustomobject]@{ Length=$size }; $journal | Add-Member ScriptMethod Dispose { $this.Length=99; $events.Add('closed') }
+        & ([scriptblock]::Create($end))
+        Check (($events -join ',') -eq $(if ($size) { 'closed' } else { 'closed,removed file' })) "recovery file of $size bytes: $(if ($size) { 'kept' } else { 'removed' })"
+    }
+}
 
 # In-memory ACL only. Do not create files or look up real principals.
 $ownerSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1234')

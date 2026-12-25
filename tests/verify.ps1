@@ -186,6 +186,10 @@ if ($pwFile) {
             $secret.Dispose()
         } catch { $ok = $false }
     }
+    $lines = [regex]::Match((((Get-Help .\scripts\Users.ps1).description | ForEach-Object { $_.Text }) -join "`n"),'(?s)\$name = ''akim''.*?\$secret\)\.Password').Value
+    $shown = try { @(& ([scriptblock]::Create($lines))) } catch { @() }
+    Rec 'Users.ps1' 'The lines in the help show the new password of akim' ($shown.Count -eq 1 -and "$($shown[0])".Length -eq 24)
+    Rec 'Users.ps1' 'No empty recovery file stays behind' (-not (Get-ChildItem ([Environment]::GetFolderPath('LocalApplicationData')) -Filter 'CP-account-recovery-*.jsonl' | Where-Object { $_.Length -eq 0 }))
     Rec 'Users.ps1' 'Each verified password has a recoverable protected record' ($ok -and $names.Count -gt 0)
 } else { Rec 'Users.ps1' 'Protected recovery journal created' $false }
 function Compare-Snapshot([string]$a, [string]$b) {
@@ -297,6 +301,7 @@ if (Planted 'local-gpo') {
 if (Planted 'already-stricter') { Rec 'Harden.ps1' 'Stricter values are kept' (((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity') -eq 2) -and ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'InactivityTimeoutSecs') -eq 300)) }
 if (Planted 'service-account') {
     Rec 'Harden.ps1' 'Account of a service can still sign in' ([int]([ADSI]"WinNT://$env:COMPUTERNAME/svcacct,user").PasswordExpired.Value -eq 0)
+    Rec 'Harden.ps1' 'Dry run names "never expires" of a service account' (Has (Read-Report out\harden-dryrun.txt) 'would user svcacct .*password expires')
     Rec 'Harden.ps1' 'Normal account loses "password never expires"' ($null -ne (U 'mlee').PasswordExpires)
 }
 if (Planted 'autologon') { Rec 'Harden.ps1' 'Winlogon password absent in dry run and apply' (-not (Has (@($h1) + @(Read-Report out\harden-dryrun.txt)) 'Plain!Text1')) }

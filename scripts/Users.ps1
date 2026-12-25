@@ -33,23 +33,33 @@
      Same report, but it asks y/N before EACH change (delete user, remove from
      admin groups, add to Administrators, create a missing user, enable a user).
 
-  Use exact account names, one per line. Accounts that a service, task or web
-  site uses are never deleted and never get a new password here. Other changes
-  to them are offered with a warning.
+  Use exact account names, one per line. Accounts that a service or web site
+  signs in with are not offered for deletion. Accounts that a service, task or
+  web site uses get no new password here. Everything else is offered, with a
+  warning when something seems to use the account.
 
   -ResetPasswords offers to reset eligible authorized users except you.
   Before each create/reset, a pending recovery record is saved under Local
   AppData using Windows DPAPI and an operator-only ACL. The next record with
   the same id gives the outcome. A missing outcome, failed or unverified
   change needs manual review. Never assume a pending password took effect.
-  To recover a pending entry as a SecureString on this PC as the same user,
-  substitute the printed file path and the matching entry id, then use:
 
-      $rows = Get-Content -LiteralPath $path -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json }
-      $row = $rows | Where-Object { $_.id -eq $id -and $_.status -eq 'pending' }
-      $password = ConvertTo-SecureString -String $row.protected
+  To read the new password of one account, here akim: put its name in the first
+  line and paste all of this in PowerShell, on this PC as the same Windows user.
+  The last line shows the password.
 
-  Keep the file private until recovery is complete. Do not print the password.
+      $name = 'akim'
+      $files = Get-ChildItem "$env:LOCALAPPDATA\CP-account-recovery-*.jsonl"
+      $rows = $files | Sort-Object LastWriteTime | Get-Content -Encoding UTF8 |
+          ForEach-Object { $_ | ConvertFrom-Json }
+      $done = $rows | Where-Object { $_.name -eq $name -and
+          $_.status -eq 'verified' } | Select-Object -Last 1
+      $row = $rows | Where-Object { $_.id -eq $done.id -and $_.protected }
+      $secret = ConvertTo-SecureString $row.protected
+      [Net.NetworkCredential]::new('', $secret).Password
+
+  An error means that no change of this account was confirmed. With 'pending'
+  instead of 'verified' you see the password that was tried last.
 
   Works on workstations/member servers (local accounts) and on domain
   controllers (AD accounts; admin = Administrators / Domain Admins /
@@ -147,12 +157,12 @@ function Get-AccountUse($Accounts, [bool]$Domain, [string]$Computer, [string]$Op
     $dnsRoot = ''
     $authorities = @('.', $Computer)
     if ($Domain) {
-        $authorities = @($env:USERDOMAIN)
+        # A domain controller has no local accounts: .\name and COMPUTER\name mean the domain account.
         try {
             $ad = Get-ADDomain -ErrorAction Stop
-            $authorities = @(@($ad.NetBIOSName, $ad.DNSRoot) | Where-Object { $_ })
+            $authorities += @($ad.NetBIOSName, $ad.DNSRoot) | Where-Object { $_ }
             $dnsRoot = [string]$ad.DNSRoot
-        } catch { $accountWarnings.Add('the domain name could not be read, so some DOMAIN\name accounts may not be matched') }
+        } catch { $authorities += $env:USERDOMAIN; $accountWarnings.Add('the domain name could not be read, so some DOMAIN\name accounts may not be matched') }
     }
     foreach ($acct in $Accounts) {
         $name = if ($Domain) { $acct.SamAccountName } else { $acct.Name }
@@ -246,7 +256,8 @@ function Read-AccountList([string]$Text, [string[]]$Known = @()) {
         if (-not $mode -or -not $name -or $name -match '["/\\\[\]:;|=,+*?<>]' -or ($name -split '\s+').Count -gt 3) { $skipped += $nr; continue }
         # "All employees", "Domain Users", "Staff": the README allows people by role, not by name.
         if ($Known -notcontains $name -and ($name -match '^(all|any|every)\s' -or
-            $name -match '(^|\s)(everyone|staff|personnel|workers|employees?|departments?|members?|groups?|roles?|teams?|users?|admins?|administrators?)$')) {
+            $name -match '^(everyone|staff|personnel|workers|employees|departments|members|groups|roles|teams|users|admins|administrators)$' -or   # "admin" can be a person's account
+            $name -match '\s(everyone|staff|personnel|workers|employees?|departments?|members?|groups?|roles?|teams?|users?|admins?|administrators?)$')) {
             $roles += $nr; continue
         }
         if ($mode -eq 'admins') { if ($admins -notcontains $name) { $admins.Add($name) } }
@@ -266,7 +277,6 @@ function Get-KeepReason($List, $Names) {
     if ($List.Roles.Count) { return "your list allows people by role or group ($(if ($List.Roles[0] -is [int]) { 'line ' })$($List.Roles -join ', ')), not only by name" }
     if ($List.None) { return '' }
     if (-not $List.Users.Count) { return 'there are no standard user names in the list. If the README really allows none, write  none  under [users]' }
-    if (-not ($List.Users | Where-Object { $Names -contains $_ })) { return 'none of the standard users in the list exists here. Check the names' }
     return ''
 }
 
@@ -308,7 +318,7 @@ function Get-UncertainNames($Accounts) {
 }
 
 $defaultSignIn = 'is the default sign-in account'
-# '' or the reason why an account is not deleted and gets no new password here
+# '' or the reason why an account gets no new password here
 function Get-AppUse([string]$acct) {
     # Being the default sign-in is a person's account, or the last one that signed in: no reason to keep it as it is.
     if ($usedAccounts.ContainsKey($acct) -and $usedAccounts[$acct] -ne $defaultSignIn) { return $usedAccounts[$acct] }
@@ -316,7 +326,15 @@ function Get-AppUse([string]$acct) {
     if ($uncertain.ContainsKey($acct)) { return $uncertain[$acct] }
     return ''
 }
-# The other changes can be put back, so they are offered. This says first what they can break.
+# '' or the reason why deleting is not even offered: it would break a service or web site, or the list names the account
+function Get-DeleteBlock([string]$acct) {
+    $use = [string]$usedAccounts[$acct]
+    if ($use -match '(^|; )(runs the service|signs in for|belongs to a program|is reserved)') { return $use }
+    if (Test-ReservedAccount $acct) { return 'is reserved' }
+    if ("$($uncertain[$acct])" -like 'is in your list file*') { return $uncertain[$acct] }
+    return ''
+}
+# Everything else is offered. This says first what it can break.
 function Show-Caution([string]$acct) {
     $use = if ($usedAccounts.ContainsKey($acct)) { $usedAccounts[$acct] } else { Get-AppUse $acct }
     if ($use) { Write-Host "    Careful: $acct $use. Check that before you answer." -ForegroundColor Yellow }
@@ -431,7 +449,7 @@ function Invoke-PasswordChange([string]$Name, $Existing) {
                 $after = Get-LocalUser -Name $Name -ErrorAction Stop
                 $actual = $after.Name
             }
-            if ($actual -eq $Name -and $after.SID.Value -and $after.Enabled -and $after.PasswordLastSet -and
+            if ($actual -eq $Name -and $after.SID.Value -and ($after.Enabled -or ($Existing -and -not $Existing.Enabled)) -and $after.PasswordLastSet -and
                 (($create -and $createdAccount.SID.Value -eq $after.SID.Value) -or
                  (-not $create -and $after.SID.Value -eq $sid -and $after.PasswordLastSet -gt $Existing.PasswordLastSet))) {
                 $entry.status = 'verified'
@@ -454,6 +472,7 @@ function Invoke-PasswordChange([string]$Name, $Existing) {
 # A problem with the recovery file only stops creating and resetting. Everything else goes on.
 function Set-NewPassword([string]$Name, $Existing) {
     if ($passwordsBlocked) { Write-Host "    $Name NOT changed: there is no safe place to save its new password." -ForegroundColor Red; return $false }
+    if (-not $pwFileShown) { $script:pwFileShown = $true; Write-Host "    New passwords are saved, encrypted, in $pwFile. How to read them: Get-Help .\Users.ps1 -Full" -ForegroundColor Yellow }
     try { return (Invoke-PasswordChange $Name $Existing) }
     catch { $script:passwordsBlocked = $true; Write-Host "    $($_.Exception.Message)" -ForegroundColor Red; return $false }
 }
@@ -489,6 +508,8 @@ function Try-Change([scriptblock]$action, [string]$ok) {
     catch { Write-Host "    FAILED: $($_.Exception.Message)" -ForegroundColor Red; return $false }
 }
 
+function Read-AdUsers { return Get-ADUser -Filter * -Properties Enabled,DisplayName,Description,PasswordLastSet,UserPrincipalName,ServicePrincipalName -ErrorAction Stop }
+
 # UTF-8 (Notepad writes it without a mark) and Unicode with a mark; anything else is read as an old Windows code page.
 try { $listText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $ListFile -ErrorAction Stop).ProviderPath, [Text.UTF8Encoding]::new($false,$true)) }
 catch { $listText = Get-Content -LiteralPath $ListFile -Raw }
@@ -496,7 +517,7 @@ catch { $listText = Get-Content -LiteralPath $ListFile -Raw }
 try {
     if ($isDC) {
         Import-Module ActiveDirectory -ErrorAction Stop
-        $adUsers = @(Get-ADUser -Filter * -Properties Enabled,DisplayName,Description,PasswordLastSet,UserPrincipalName,ServicePrincipalName -ErrorAction Stop)
+        $adUsers = @(Read-AdUsers)
         $accounts = $adUsers; $names = @($adUsers.SamAccountName)
     } else {
         $local = @(Get-LocalUser -ErrorAction Stop)
@@ -526,14 +547,14 @@ $reportOnly = -not ($admins | Where-Object { $names -contains $_ })
 $keepReason = Get-KeepReason $list $names
 if ($reportOnly) { Write-Host 'Report only: none of the administrators in your list exists here. Check the names. Nothing will be changed.' -ForegroundColor Yellow }
 elseif ($keepReason) { Write-Host "Unlisted accounts are shown but NOT offered for deletion: $keepReason." -ForegroundColor Yellow }
+elseif (-not $list.None -and -not ($users | Where-Object { $names -contains $_ })) { Write-Host '[!] None of the standard users in your list exists here yet. Check the names before you delete an account.' -ForegroundColor Yellow }
 
-$journal = $null; $passwordsBlocked = $false
+$journal = $null; $passwordsBlocked = $false; $pwFileShown = $false
 if ($Apply -and -not $reportOnly) {
     try {
         $dir = [Environment]::GetFolderPath('LocalApplicationData')
         $pwFile = Join-Path $dir ("CP-account-recovery-{0}.jsonl" -f [guid]::NewGuid().ToString('N'))
         $journal = Open-RecoveryFile $pwFile ([Security.Principal.WindowsIdentity]::GetCurrent().User)
-        Write-Host "New passwords are saved, encrypted, in $pwFile. How to read them: Get-Help .\Users.ps1 -Full" -ForegroundColor Yellow
     } catch {
         $passwordsBlocked = $true
         Write-Host "No file for new passwords could be made ($($_.Exception.Message)). So no user is created and no password is reset. The rest goes on." -ForegroundColor Red
@@ -557,7 +578,7 @@ function Invoke-LocalReview {
     foreach ($u in $local) {
         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid) { continue }
         if (-not (In-List $u.Name $authorized)) {
-            $use = Get-AppUse $u.Name
+            $use = Get-DeleteBlock $u.Name
             if ($use) { Write-Host "[?] $($u.Name) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
             Write-Host "[!] $($u.Name)  $(Get-Label $u)" -ForegroundColor Red
             if (-not $keepReason) { Show-Caution $u.Name }
@@ -663,7 +684,7 @@ function Invoke-LocalReview {
         if (Ask "Give every authorized user except '$me' who is eligible a new protected random password$($unknownUse)?") {
             foreach ($u in (Get-LocalUser -ErrorAction Stop)) {
                 $n = $u.Name
-                if (-not $u.Enabled -or $u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $deleted.Contains($u.SID.Value) -or
+                if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $deleted.Contains($u.SID.Value) -or
                     -not (In-List $n $authorized) -or (In-List $n $created)) { continue }
                 $use = Get-AppUse $n
                 if ($use) { Write-Host "    $n NOT changed: it $use. Check by hand." -ForegroundColor Yellow; continue }
@@ -681,7 +702,7 @@ function Invoke-DomainReview {
     foreach ($u in $adUsers) {
         if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $u.SamAccountName -ieq $me) { continue }
         if (-not (In-List $u.SamAccountName $authorized)) {
-            $use = Get-AppUse $u.SamAccountName
+            $use = Get-DeleteBlock $u.SamAccountName
             if ($use) { Write-Host "[?] $($u.SamAccountName) $use$(if ($u.Description) { " ($($u.Description))" }) - deleting it can break that, so it is not offered. Check it by hand." -ForegroundColor Yellow; continue }
             Write-Host "[!] $($u.SamAccountName)  $(Get-Label $u)" -ForegroundColor Red
             if (-not $keepReason) { Show-Caution $u.SamAccountName }
@@ -697,7 +718,7 @@ function Invoke-DomainReview {
             if ((Ask "    Create AD user '$n' with a protected random password?") -and (Set-NewPassword $n $null)) { $created.Add($n) }
         }
     }
-    if ($created.Count) { $adUsers = @(Get-ADUser -Filter * -Properties Enabled,DisplayName,Description,PasswordLastSet,UserPrincipalName,ServicePrincipalName -ErrorAction Stop) }
+    if ($created.Count) { $adUsers = @(Read-AdUsers) }
 
     Write-Host "`n--- Admin group membership" -ForegroundColor Cyan
     foreach ($gName in $adminGroups) {
@@ -745,9 +766,11 @@ function Invoke-DomainReview {
         Write-Host "`n--- Reset passwords" -ForegroundColor Cyan
         Show-ResetCaution
         if (Ask "Give every authorized AD user except '$me' who is eligible a new protected random password$($unknownUse)?") {
+            try { $adUsers = @(Read-AdUsers) }   # the review above can have enabled people
+            catch { Write-Host "    The accounts could not be read again, so the list from the start is used: $($_.Exception.Message)" -ForegroundColor Yellow }
             foreach ($u in $adUsers) {
                 $n = $u.SamAccountName
-                if (-not $u.Enabled -or $u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $deleted.Contains($u.SID.Value) -or
+                if ($u.SID.Value -match $skipRid -or $u.SID.Value -eq $meSid -or $deleted.Contains($u.SID.Value) -or
                     -not (In-List $n $authorized) -or (In-List $n $created)) { continue }
                 $use = Get-AppUse $n
                 if ($use) { Write-Host "    $n NOT changed: it $use. Check by hand." -ForegroundColor Yellow; continue }
@@ -759,7 +782,13 @@ function Invoke-DomainReview {
 
 try {
     if ($isDC) { Invoke-DomainReview } else { Invoke-LocalReview }
-} finally { if ($journal) { $journal.Dispose() } }
+} finally {
+    if ($journal) {
+        $empty = $journal.Length -eq 0
+        $journal.Dispose()
+        if ($empty) { Remove-Item -LiteralPath $pwFile -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 if ($Apply) { Write-Host "$changes change(s) made. Review any failed, unverified or pending entries." -ForegroundColor Cyan }
 else { Write-Host 'Dry run: nothing changed. Check your list before using -Apply.' -ForegroundColor Cyan }

@@ -226,12 +226,12 @@ function Get-AccountUse($Accounts, [bool]$Domain, [string]$Computer, [string]$Op
     $dnsRoot = ''
     $authorities = @('.', $Computer)
     if ($Domain) {
-        $authorities = @($env:USERDOMAIN)
+        # A domain controller has no local accounts: .\name and COMPUTER\name mean the domain account.
         try {
             $ad = Get-ADDomain -ErrorAction Stop
-            $authorities = @(@($ad.NetBIOSName, $ad.DNSRoot) | Where-Object { $_ })
+            $authorities += @($ad.NetBIOSName, $ad.DNSRoot) | Where-Object { $_ }
             $dnsRoot = [string]$ad.DNSRoot
-        } catch { $accountWarnings.Add('the domain name could not be read, so some DOMAIN\name accounts may not be matched') }
+        } catch { $authorities += $env:USERDOMAIN; $accountWarnings.Add('the domain name could not be read, so some DOMAIN\name accounts may not be matched') }
     }
     foreach ($acct in $Accounts) {
         $name = if ($Domain) { $acct.SamAccountName } else { $acct.Name }
@@ -308,15 +308,18 @@ function Get-SignInState($Account) {
         $flags = $entry.UserFlags.Value
     }
     if ($null -eq $expired -or [int]$expired -notin 0,1) { throw 'Unknown password state' }
+    # "never expires" counts first, also when a run was cut short and the password has no date
+    if (-not $isDC) { if ($null -eq $flags) { throw 'Missing account flags' }; if ($flags -band 0x10000) { return 'exempt' } }
     if ([int]$expired -eq 1) { return 'expired' }
     if ($isDC) { return 'active' } # this script never sets the domain maximum
-    if ($null -eq $flags) { throw 'Missing account flags' }
-    if ($flags -band 0x10000) { return 'exempt' }
     if ($null -eq $u.PasswordLastSet) { throw 'Unknown last password change' }
     # Include a day of margin for the rest of the run and policy refresh.
     if ($u.PasswordLastSet.AddDays($maxAge) -le (Get-Date).AddDays(1)) { return 'at risk' }
     return 'active'
 }
+
+# "never expires" that was on before this run stays on for these
+function Test-KeepExempt($Account) { return $SkipUserFlags -or $Account.SID.Value -match '-500$' }
 
 # Before the age limit: accounts that are needed and would expire at once get
 # "never expires" for the time of this run, so a run that is cut short locks
@@ -345,8 +348,12 @@ function Protect-SignIns($Accounts) {
                     if ((Get-SignInState $account) -ne 'exempt') { throw 'the change was not accepted' }
                 }
             }
+            if ($DryRun -and $state -eq 'exempt' -and -not (Test-KeepExempt $account)) { Say "  would user $name ($why): password expires, but not today" 'Yellow' }
             $watch[$name] = [pscustomobject]@{ Account=$account; WasExempt=($state -eq 'exempt') }
-        } catch { Say "  [!] $name ($why): could not check or protect its sign-in ($($_.Exception.Message)). Check after this run that it still works." 'Red' }
+        } catch {
+            Say "  [!] $name ($why): could not check or protect its sign-in now ($($_.Exception.Message)). It is checked again at the end." 'Red'
+            if ($why -ne 'is reserved' -and $account.SID.Value -notmatch '-501$') { $watch[$name] = [pscustomobject]@{ Account=$account; WasExempt=$true } }
+        }
     }
     return $watch
 }
@@ -369,19 +376,25 @@ function Set-NeverExpires($Account, [bool]$Value) {
     else { Set-LocalUser -SID $Account.SID -PasswordNeverExpires $Value -ErrorAction Stop }
 }
 
-# The password may expire again, but not today. If Windows does not do that, "never
-# expires" stays on: a flag that is on costs less than a dead web site.
+function Test-NewPasswordDate($Account) {
+    $u = if ($isDC) { Get-ADUser -Identity $Account.SID.Value -Properties PasswordLastSet -ErrorAction Stop } else { Get-LocalUser -SID $Account.SID -ErrorAction Stop }
+    return $u.PasswordLastSet -and $u.PasswordLastSet -gt (Get-Date).AddDays(-1)
+}
+
+# The password may expire again, but not today. "never expires" goes off last, when the
+# password date is new, so the account can sign in also if the run stops anywhere here.
+# If Windows does not give a new date, the flag stays on: that costs less than a dead web site.
 function Clear-NeverExpires($Account, [string]$Text) {
     $ErrorActionPreference = 'Stop'
     try {
         try {
-            Set-NeverExpires $Account $false
-            if ((Get-SignInState $Account) -ne 'active') {
-                Set-NeverExpires $Account $true
+            Set-NeverExpires $Account $true
+            if (-not (Test-NewPasswordDate $Account)) {
                 Restart-PasswordAge $Account
-                Set-NeverExpires $Account $false
-                if ((Get-SignInState $Account) -ne 'active') { throw 'Windows did not start its password days again' }
+                if (-not (Test-NewPasswordDate $Account)) { throw 'Windows did not start its password days again' }
             }
+            Set-NeverExpires $Account $false
+            if ((Get-SignInState $Account) -ne 'active') { throw 'without it the password counts as expired' }
             Say "  ${Text}: the password can expire again, but not now, so it can still sign in" 'Green'
         } catch {
             $reason = $_.Exception.Message
@@ -398,8 +411,9 @@ function Restore-SignIns($Watch) {
         $w = $Watch[$name]
         try { $state = Get-SignInState $w.Account } catch { $state = 'unknown' }
         if ($state -eq 'active') { continue }
-        if ($state -eq 'exempt' -and $w.WasExempt -and ($SkipUserFlags -or $w.Account.SID.Value -match '-500$')) { continue }
+        if ($state -eq 'exempt' -and $w.WasExempt -and (Test-KeepExempt $w.Account)) { continue }
         if ($state -in 'expired','exempt','at risk') { Clear-NeverExpires $w.Account "$name ($($usedAccounts[$name]))" }
+        elseif ($state -eq 'unknown') { Say "  FAILED: $name ($($usedAccounts[$name])) could still not be checked. Check by hand that it can sign in." 'Red' }
         else { Say "  FAILED: $name ($($usedAccounts[$name])) is $state now. Check that it can still sign in." 'Red' }
     }
 }

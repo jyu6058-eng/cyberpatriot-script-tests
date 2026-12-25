@@ -49,7 +49,7 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
    registry value is what it was before.
 
 `tests/account-safety.ps1` checks the rules of `Users.ps1` and `Harden.ps1` about accounts with stand-ins for the Windows
-commands. It changes nothing, so you can also run it on your own PC.
+commands. Apart from a temporary file it changes nothing, so you can also run it on your own PC.
 
 The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
