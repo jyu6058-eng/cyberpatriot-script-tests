@@ -23,6 +23,12 @@ url() { echo "https://drive.usercontent.google.com/download?id=$1&export=downloa
 [ -z "${ONLY:-}" ] && [ -f "$REPO/images/only.txt" ] && ONLY=$(tr -d ' \n' < "$REPO/images/only.txt")
 if [ -n "${ONLY:-}" ] && [[ ",${ONLY// /}," != *",$KEY,"* ]]; then log "skipped (only=$ONLY)"; exit 0; fi
 
+# Windows often freezes while it starts on this runner processor (8 of 12 runs, against 0 of 22 on all others, December 2026), and
+# such a run wastes a Google Drive download. When one image is run alone, stop before the download; start the run again for another machine.
+if [ "${ONLY:-}" = "$KEY" ] && [ "${ANY_CPU:-}" != yes ] && grep -q 'EPYC 9V74' /proc/cpuinfo; then
+    echo "WRONG MACHINE: EPYC 9V74, nothing downloaded. Start this run again."; rm -rf "$OUT"; exit 75
+fi
+
 # fail fast on PowerShell syntax errors
 if command -v pwsh >/dev/null; then
     pwsh -NoProfile -Command '$bad=0; foreach ($f in Get-ChildItem images/guest/*.ps1, scripts/*.ps1) { $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$null,[ref]$e); if ($e) { $bad++; $e | % { "$($f.Name): $_" } } }; exit $bad' \
