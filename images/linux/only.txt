@@ -1,2 +1,3 @@
 # keys of the images to run, empty = all
 ubu22-arena
+# Ubuntu 22 with the final version

@@ -797,13 +797,13 @@ drop_old_snaps() {
 }
 
 refresh_snaps() {
-  local reserve name size left=""
+  local reserve name size left="" dropped=0
   reserve="$(disk_reserve)"
   while read -r name size; do
     [[ -n "$name" ]] || continue
-    if (( $(free_mb) - size >= reserve )); then
-      timeout 600 snap refresh "$name" >/dev/null 2>&1 </dev/null
-      (( $(free_mb) - size < reserve )) && drop_old_snaps
+    # Too little room: first take away the old versions that snapd keeps
+    (( dropped == 0 && $(free_mb) - size < reserve )) && { drop_old_snaps; dropped=1; }
+    if (( $(free_mb) - size >= reserve )); then timeout 600 snap refresh "$name" >/dev/null 2>&1 </dev/null
     else left+=" $name"; fi
   done < <(LC_ALL=C snap refresh --list 2>/dev/null | awk 'NR > 1 {s = $4; m = s + 0; if (s ~ /GB$/) m *= 1000; else if (s ~ /kB$/) m = 1; print ($1 == "firefox" || $1 == "chromium" ? 0 : 1), int(m) + 1, $1}' | sort -k1,1n -k2,2n | awk '{print $3, $2}')
   [[ -z "$left" ]] || finding WARN "Not refreshed, because the disk has too little room: snap(s)$left"
