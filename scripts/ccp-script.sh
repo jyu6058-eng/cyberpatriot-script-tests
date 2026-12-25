@@ -644,13 +644,38 @@ sed_i() {
 
 try() { "$@" >/dev/null 2>&1 || { EDIT_ERR=1; return 1; }; }
 
+template_starters() {
+  # The sockets, timers and path units that start NAME@.service
+  local f
+  { unit_exists "$1.socket" && [[ "$(systemctl show -p Accept --value "$1.socket" 2>/dev/null)" == yes ]] && echo "$1.socket"
+    for f in /etc/systemd/system/*.{socket,timer,path} /usr/lib/systemd/system/*.{socket,timer,path} /usr/local/lib/systemd/system/*.{socket,timer,path}; do
+      [[ -f "$f" ]] && grep -qE "^[[:space:]]*(Service|Unit)=$1@" "$f" && echo "${f##*/}"
+    done; } | sort -u
+}
+
 stop_units() {
   # Stop and disable units, then check that they really are
-  local u t found=0
+  local u t found=0 base
   [[ $HAS_SYSTEMD -eq 1 ]] || { EDIT_ERR=1; return 1; }
   for u in "$@"; do
     unit_exists "$u" || continue
     found=1
+    if [[ "$u" == *@.service ]]; then
+      # A template: a socket or timer starts one copy of it for each connection, and systemd does not name it under TriggeredBy
+      base="${u%@.service}"
+      for t in $(template_starters "$base"); do
+        [[ " $* " == *" $t "* ]] && continue
+        record_unit "$t"
+        systemctl disable --now "$t" >/dev/null 2>&1 || true
+        if unit_active "$t" || unit_enabled "$t"; then EDIT_ERR=1; fi
+        finding INFO "Also stopped $t, which starts $u."
+      done
+      for t in $(systemctl list-units --all --plain --no-legend --no-pager "$base@*.service" 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$t" >/dev/null 2>&1; systemctl stop "$t" >/dev/null 2>&1
+        unit_active "$t" && EDIT_ERR=1
+      done
+      continue
+    fi
     # A timer, socket or path unit would start it again
     for t in $(systemctl show -p TriggeredBy --value "$u" 2>/dev/null); do
       [[ " $* " == *" $t "* ]] && continue
@@ -671,7 +696,12 @@ stop_user_unit() {
   # A unit in ~/.config/systemd/user belongs to the systemd of that user, not to the system
   local file="$1" base="${1##*/}" dir="${1%/*}" owner uid l t
   owner="$(stat -c %U "${dir%/.config/systemd/user}" 2>/dev/null)"
-  uid="$(id -u "$owner" 2>/dev/null)" || { EDIT_ERR=1; return 1; }
+  if ! uid="$(id -u "$owner" 2>/dev/null)"; then
+    # The account is gone, so nothing of it runs any more: only the files are left
+    find "$dir" -type l -name "$base" -delete 2>/dev/null
+    backup_file "$file"; rm -f -- "$file" || EDIT_ERR=1
+    (( EDIT_ERR == 0 )); return
+  fi
   uctl() { timeout 20 runuser -u "$owner" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user "$@" 2>/dev/null; }
   for t in $(uctl show -p TriggeredBy --value "$base") "$base"; do
     while IFS= read -r l; do record_link "$l"; done < <(find "$dir" -type l -name "$t" 2>/dev/null)
@@ -4750,7 +4780,48 @@ closed_ports() {
       print port "/" $1 " " name }' | sort -u
 }
 
+ssh_extra_ports() {
+  # The README says "SSH (port 22)", and SSH also listens somewhere else
+  local want port f files=() bad=0 mine="${SSH_CONNECTION:-}"
+  mine="${mine##* }"   # the port of the connection this script runs through
+  want="$(grep -oiE '\b(open)?sshd?\b[^.;|0-9]{0,25}\bports?[: ]+[0-9]+' <<< "$README_TEXT" | grep -oE '[0-9]+$' | sort -u)"
+  [[ "$want" =~ ^[0-9]+$ ]] || return 0
+  [[ " $(sshd_ports) " == *" $want/tcp "* ]] || return 0
+  for port in $(sshd_ports); do
+    port="${port%/tcp}"
+    [[ "$port" == "$want" || "$mine" == "$port" ]] && continue
+    finding HIGH "SSH also listens on port $port. The README names only port $want."
+    files=()
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf /etc/systemd/system/ssh.socket /etc/systemd/system/ssh.socket.d/*.conf; do
+      [[ -f "$f" ]] && grep -qiE "^[[:space:]]*(Port[[:space:]=]+|ListenAddress[[:space:]=]+.*:|ListenStream=(.*:)?)${port}[[:space:]]*(#.*)?\$" "$f" && files+=("$f")
+    done
+    (( ${#files[@]} > 0 )) || { finding WARN "Its line is in no file that this script knows (look with: systemctl cat ssh ssh.socket)."; continue; }
+    if ask_yes_no "Take port $port away from SSH (${files[*]}), so that only port $want is left? Test a login in a second window afterwards" destructive; then
+      for f in "${files[@]}"; do
+        backup_file "$f"
+        sed_i "s/^([[:space:]]*([Pp][Oo][Rr][Tt][[:space:]=]+|[Ll]isten[Aa]ddress[[:space:]=]+.*:|ListenStream=(.*:)?)${port}[[:space:]]*(#.*)?)\$/# DISABLED-BY-CCP: \1/" "$f"
+      done
+      systemctl daemon-reload >/dev/null 2>&1
+      if sshd_test; then
+        unit_active ssh.socket && { systemctl restart ssh.socket >/dev/null 2>&1 || bad=1; }
+        if unit_active ssh; then systemctl restart ssh >/dev/null 2>&1; elif unit_active sshd; then systemctl restart sshd >/dev/null 2>&1; fi
+        sleep 1
+        ss -tlnH | awk '{print $4}' | grep -qE ":$want\$" || bad=1
+      else bad=1; fi
+      if (( bad == 1 )); then
+        for f in "${files[@]}"; do restore_backup "$f"; done
+        systemctl daemon-reload >/dev/null 2>&1; unit_active ssh.socket && systemctl restart ssh.socket >/dev/null 2>&1; systemctl restart ssh >/dev/null 2>&1
+        finding WARN "SSH did not work with only port $want, so its files are as they were before."; return 1
+      fi
+      ss -tlnH | awk '{print $4}' | grep -qE ":$port\$" && EDIT_ERR=1
+      command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qE "^${port}(/tcp)?[[:space:]]" && { ufw delete allow "$port/tcp"; ufw delete allow "$port"; } >/dev/null 2>&1
+      finding FIXED "SSH listens only on port $want."
+    fi
+  done
+}
+
 sec_firewall() {
+  [[ -f /etc/ssh/sshd_config ]] && ssh_extra_ports
   banner "5. UFW Firewall & Critical Port Protection"
 
   if ! command -v ufw >/dev/null 2>&1; then
@@ -5422,7 +5493,111 @@ container_weak_lines() {
   done < "$f"
 }
 
+compose_edit() {
+  # compose_edit FILE list|edit: settings of a compose file that give a container the whole computer
+  python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+path, mode = sys.argv[1:3]
+lines = open(path, encoding='utf-8', errors='surrogateescape').read().split('\n')
+out, hits, key, keyline = [], [], '', -1
+items = {}
+for i, l in enumerate(lines):
+    s = l.split(' #')[0].rstrip()
+    m = re.match(r'^\s*([A-Za-z_-]+):\s*$', s)
+    if m:
+        key, keyline = m.group(1), i
+    elif s.strip() and not s.strip().startswith(('-', '#')):
+        key = ''
+    new = l
+    if re.match(r'^\s*privileged:\s*["\']?(true|yes)["\']?$', s):
+        new = re.sub(r'(privileged:\s*).*', r'\1false', l)
+    elif re.match(r'^\s*(pid|ipc):\s*["\']?host["\']?$', s):
+        new = re.sub(r'^(\s*)', r'\1# DISABLED-BY-CCP: ', l, count=1)
+    elif s.strip().startswith('-') and key in ('volumes', 'cap_add', 'security_opt', 'devices'):
+        v = s.strip()[1:].strip().strip('"\'')
+        items.setdefault(keyline, [0, 0]); items[keyline][0] += 1
+        if (key == 'volumes' and re.match(r'^(/|/etc/?|/root/?|/boot/?|/(var/)?run/docker\.sock):', v)) or \
+           (key == 'cap_add' and re.match(r'^(CAP_)?(ALL|SYS_ADMIN|SYS_MODULE|SYS_PTRACE|SYS_RAWIO)$', v)) or \
+           (key == 'security_opt' and re.search(r'(seccomp|apparmor)[:=]unconfined', v)):
+            new = re.sub(r'^(\s*)', r'\1# DISABLED-BY-CCP: ', l, count=1); items[keyline][1] += 1
+    if new != l:
+        hits.append((i + 1, l.strip()))
+    out.append(new)
+for k, (n, gone) in items.items():      # a list without entries is an error
+    if n == gone and gone:
+        out[k] = re.sub(r'^(\s*)', r'\1# DISABLED-BY-CCP: ', out[k], count=1)
+if mode == 'list':
+    print('\n'.join('%d: %s' % h for h in hits))
+elif hits:
+    open(path, 'w', encoding='utf-8', errors='surrogateescape').write('\n'.join(out))
+PYEOF
+}
+
+check_compose_files() {
+  local f hits running c names=()
+  while IFS= read -r f; do
+    [[ -f "$f" && ! "$f" =~ $SCORING_REGEX ]] || continue
+    hits="$(compose_edit "$f" list 2>/dev/null)"
+    [[ -n "$hits" ]] || continue
+    finding HIGH "$f gives a container the rights of this computer's root: $(tr '\n' ';' <<< "$hits" | cut -c1-300)"
+    readme_about "$f" "$(basename "$(dirname "$f")")"; [[ -n "$README_SAYS" ]] && finding WARN "The README says: $README_SAYS"
+    if ask_yes_no "Take these lines out of $f (backed up first; n if the README or the program needs them, for example Portainer or Traefik)?" destructive; then
+      backup_file "$f"
+      names=(); running=""
+      if command -v docker >/dev/null 2>&1; then
+        running="$(cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" ps -q 2>/dev/null)"
+        while IFS= read -r c; do [[ -n "$c" ]] && names+=("$(docker inspect -f '{{.Name}}' "$c" 2>/dev/null | tr -d /)"); done <<< "$running"
+      fi
+      compose_edit "$f" edit || EDIT_ERR=1
+      if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && ! (cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" config -q) >/dev/null 2>&1; then
+        restore_backup "$f"; finding WARN "Docker does not accept $f without these lines, so it is as it was before. Edit it by hand."; continue
+      fi
+      if (( ${#names[@]} > 0 )); then
+        if (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --pull never) >/dev/null 2>&1 </dev/null && container_ok "${names[@]}"; then
+          finding FIXED "The containers of $f run without these rights."
+        else
+          restore_backup "$f"; (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --pull never) >/dev/null 2>&1 </dev/null
+          finding WARN "The containers did not start without these rights, so $f is as it was before."
+        fi
+      else finding FIXED "Took these rights out of $f (its containers do not run now)."; fi
+    fi
+  done < <(find /opt /srv /home /root /var/www /etc -xdev -maxdepth 6 \( -name node_modules -o -name .cache -o -name containerd \) -prune -o -type f \( -iname 'docker-compose*.y*ml' -o -iname 'compose*.y*ml' \) -size -200k -print 2>/dev/null | head -n 20)
+}
+
+check_env_files() {
+  # .env holds passwords and tokens. Its program must still be able to read it
+  local f dir grp u pid
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    grep -qiE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(PASS|SECRET|TOKEN|KEY|PWD|DATABASE_URL)[A-Z0-9_]*=.+' "$f" || continue
+    finding HIGH "Everybody on this computer can read the secrets in $f ($(stat -c '%a %U:%G' "$f"))."
+    keep_by_readme "$f" && continue
+    dir="$(dirname "$f")"; grp=""
+    while IFS= read -r u; do [[ -n "$u" && "$u" != root && "$u" != "$(stat -c %U "$f")" ]] && grp="$(id -gn "$u" 2>/dev/null)"; done < <(grep -lsF "$dir" /etc/systemd/system/*.service /usr/lib/systemd/system/*.service | xargs -r -d'\n' sed -nE 's/^User=(.+)$/\1/p' | sort -u)
+    if [[ -z "$grp" ]]; then
+      for pid in /proc/[0-9]*; do
+        [[ "$(readlink "$pid/cwd" 2>/dev/null)/" == "$dir/"* ]] || continue
+        u="$(stat -c %U "$pid" 2>/dev/null)"; [[ "$u" != root && "$u" != UNKNOWN && "$u" != "$(stat -c %U "$f")" ]] && grp="$(id -gn "$u" 2>/dev/null)"
+      done
+    fi
+    [[ -z "$grp" ]] && in_web_folder "$f" && getent group www-data >/dev/null && grp=www-data
+    if ask_yes_no "Let only its owner${grp:+ and the group $grp} read it?" destructive; then
+      backup_file "$f"
+      if [[ -n "$grp" ]]; then try chgrp "$grp" "$f"; try chmod u=rw,g=r,o= "$f"; else try chmod o= "$f"; fi
+      finding FIXED "Other accounts cannot read $f any more."
+    fi
+  done < <(find /opt /srv /var/www /home -xdev -maxdepth 7 -name node_modules -prune -o -type f \( -name .env -o -name '.env.*' \) ! -name '*example*' ! -name '*sample*' ! -name '*template*' -perm -o=r -print 2>/dev/null | head -n 20)
+}
+
+in_web_folder() {
+  local d
+  while IFS= read -r d; do [[ -n "$d" && "$1" == "$d"/* ]] && return 0; done < <(web_roots)
+  return 1
+}
+
 sec_containers() {
+  check_compose_files
+  check_env_files
   # Services that live in containers: their settings lie in folders of this computer that are mounted into the container
   command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1 || return 0
   local names=() c f src line n new hits files="" compose proj port what before
@@ -5812,6 +5987,17 @@ PYALIAS
           if mysql -e "DROP USER '${my_acc%%@*}'@'${my_acc#*@}'; FLUSH PRIVILEGES;" 2>/dev/null; then finding FIXED "Deleted the database account $my_acc. --undo does not bring it back; the commands for it are in $BACKUP_DIR/mysql-accounts.sql."; else finding WARN "Could not delete it."; fi
         fi
       done < <(mysql -N -B -e "SELECT CONCAT(User,'@',Host) FROM mysql.user WHERE User NOT IN ('','root','mysql','mariadb.sys','mysql.sys','mysql.session','mysql.infoschema','debian-sys-maint') AND (Host='%' OR (authentication_string='' AND plugin NOT IN ('unix_socket','auth_socket')))" 2>/dev/null | grep -E "^[A-Za-z0-9_.-]+@[A-Za-z0-9_.%:-]+\$")
+      while IFS= read -r my_acc; do
+        in_list "${my_acc%%@*}" "$GONE_USERS" || continue
+        finding HIGH "The database still has the account $my_acc of the user who was removed."
+        if ask_yes_no "Delete the database account $my_acc (the tables stay)?" destructive; then
+          { mysql -N -B -e "SHOW CREATE USER '${my_acc%%@*}'@'${my_acc#*@}'; SHOW GRANTS FOR '${my_acc%%@*}'@'${my_acc#*@}'" 2>/dev/null | sed 's/$/;/'; } >> "$BACKUP_DIR/mysql-accounts.sql"
+          chmod 600 "$BACKUP_DIR/mysql-accounts.sql" 2>/dev/null
+          if mysql -e "DROP USER '${my_acc%%@*}'@'${my_acc#*@}'; FLUSH PRIVILEGES;" 2>/dev/null; then finding FIXED "Deleted the database account $my_acc. The commands for it are in $BACKUP_DIR/mysql-accounts.sql."; else finding WARN "Could not delete it."; fi
+        fi
+      done < <(mysql -N -B -e "SELECT CONCAT(User,'@',Host) FROM mysql.user" 2>/dev/null | grep -E "^[A-Za-z0-9_.-]+@[A-Za-z0-9_.%:-]+\$")
+      my_acc="$(mysql -N -B -e "SELECT CONCAT(User,'@',Host) FROM mysql.user WHERE User NOT IN ('','root','mysql','mariadb.sys','mysql.sys','mysql.session','mysql.infoschema','debian-sys-maint') AND (Super_priv='Y' OR Grant_priv='Y' OR File_priv='Y')" 2>/dev/null | xargs)"
+      [[ -n "$my_acc" ]] && finding WARN "These database accounts have rights over the whole server (SUPER, GRANT or FILE). A program normally needs only its own database: $my_acc. Look with: SHOW GRANTS FOR 'name'@'host'"
       if ask_yes_no "Remove MySQL anonymous users, remote root accounts, and 'test' database?" destructive; then
         mysql -e "DELETE FROM mysql.user WHERE User=''; DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost','127.0.0.1','::1'); DROP DATABASE IF EXISTS test; FLUSH PRIVILEGES;" 2>/dev/null \
           && finding FIXED "Cleaned MySQL anonymous users, remote root, and test DB."
@@ -6771,6 +6957,14 @@ install_hooks() {
   rm -f "$tmp"
 }
 
+pip_script_ok() {
+  # Did pip install this program, and is it unchanged? pip writes down a checksum of each file
+  local sum
+  sum="$(python3 -I -c 'import base64, hashlib, sys; print(base64.urlsafe_b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode().rstrip("="))' "$1" 2>/dev/null)"
+  # not as a pipe: with pipefail, a missing folder would count as "no"
+  [[ -n "$sum" ]] && grep -q '^\.\./.*bin/' < <(grep -hsF "/${1##*/},sha256=$sum," /usr/local/lib/python3*/dist-packages/*.dist-info/RECORD /usr/local/lib/python3*/site-packages/*.dist-info/RECORD)
+}
+
 foreign_programs() {
   # Programs and scripts named in a command that belong to no package
   local tok prog
@@ -7505,7 +7699,8 @@ sec_backdoors() {
     fi
   done
 
-  for cronf in /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/*; do
+  for cronf in /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/* \
+               /etc/cron.d/.[!.]* /etc/cron.hourly/.[!.]* /etc/cron.daily/.[!.]* /etc/cron.weekly/.[!.]* /etc/cron.monthly/.[!.]*; do
     [[ -f "$cronf" ]] || continue
     if [[ "$cronf" != "/etc/crontab" ]] && ! not_owned "$cronf"; then
       # A packaged file can be edited too
@@ -7521,6 +7716,12 @@ sec_backdoors() {
         finding CRITICAL "Suspicious content in non-packaged cron $cronf!"
         if ask_yes_no "Remove suspicious non-packaged cron file $cronf?" destructive; then
           backup_file "$cronf"
+          rm -f "$cronf" && finding FIXED "Removed $cronf."
+        fi
+      elif [[ "${cronf##*/}" == .* ]]; then
+        finding HIGH "Hidden file among the timed jobs: $cronf: $(grep -vE '^[[:space:]]*(#|$)' "$cronf" 2>/dev/null | head -n 3 | tr '\n' ';' | cut -c1-200)"
+        if ask_yes_no "Remove the hidden file $cronf (backed up first)?" destructive; then
+          backup_file "$cronf"; chattr -ia "$cronf" 2>/dev/null
           rm -f "$cronf" && finding FIXED "Removed $cronf."
         fi
       fi
@@ -7746,7 +7947,7 @@ sec_backdoors() {
   done
 
   # 4. Non-packaged systemd units (system + user), init.d, rc.local
-  local unit unit_base
+  local unit unit_base u gone_units=()
   for unit in /etc/systemd/system/*.service /etc/systemd/system/*.timer /etc/systemd/system/*.socket \
               /usr/lib/systemd/system/*.service /lib/systemd/system/*.service /usr/local/lib/systemd/system/*.service \
               /home/*/.config/systemd/user/*.service /root/.config/systemd/user/*.service; do
@@ -7759,7 +7960,13 @@ sec_backdoors() {
       if grep -qiE "ExecStart.*$re_susp" "$unit" 2>/dev/null; then
         finding CRITICAL "Suspicious ExecStart in custom systemd unit: $unit"
         if ask_yes_no "Disable and stop '$unit_base'?" destructive; then
-          if [[ "$unit" == */.config/systemd/user/* ]]; then stop_user_unit "$unit"; else stop_units "$unit_base"; fi
+          if [[ "$unit" == */.config/systemd/user/* ]]; then stop_user_unit "$unit"
+          else
+            if [[ "$unit_base" == *@.service ]]; then
+              for u in $(template_starters "${unit_base%@.service}" | sed 's~.*~/etc/systemd/system/& /usr/lib/systemd/system/&~'); do [[ -f "$u" ]] && not_owned "$u" && gone_units+=("$u"); done
+            fi
+            stop_units "$unit_base" && gone_units+=("$unit")
+          fi
           finding FIXED "Disabled $unit_base."
         fi
       fi
@@ -7982,6 +8189,12 @@ sec_backdoors() {
     fi
   done
 
+  # The files of the units that were switched off above (the steps in between still read them)
+  if (( ${#gone_units[@]} > 0 )); then
+    for u in "${gone_units[@]}"; do [[ -f "$u" ]] || continue; backup_file "$u"; rm -f -- "$u" && finding INFO "Took away $u (backed up)."; done
+    systemctl daemon-reload >/dev/null 2>&1
+  fi
+
   # 8. PATH-shadow binaries in /usr/local/{bin,sbin}
   local ulb
   for ulb in /usr/local/bin/* /usr/local/sbin/*; do
@@ -7989,6 +8202,7 @@ sec_backdoors() {
     if not_owned "$ulb"; then
       local bname="${ulb##*/}"
       if [[ -e "/usr/bin/$bname" || -e "/bin/$bname" || -e "/usr/sbin/$bname" || -e "/sbin/$bname" ]]; then
+        pip_script_ok "$ulb" && { finding INFO "$ulb was installed by pip and is unchanged, so it stays."; continue; }
         finding CRITICAL "PATH-shadow binary in /usr/local: $ulb shadows system '$bname'!"
         keep_by_readme "$ulb" && continue
         if ask_yes_no "Remove $ulb, so that the system's own '$bname' is used (backed up first)?" destructive; then
@@ -8026,6 +8240,8 @@ sec_backdoors() {
   local _ubf
   while IFS= read -r _ubf; do
     [[ -z "$_ubf" || "$_ubf" =~ $SCORING_REGEX ]] && continue
+    # The package cups links its programs into this folder while it is installed
+    [[ "$_ubf" == /usr/lib/cups/backend/* ]] && cmp -s "$_ubf" "/usr/lib/cups/backend-available/${_ubf##*/}" && ! not_owned "/usr/lib/cups/backend-available/${_ubf##*/}" && continue
     in_list "$_ubf" "$div_all" && { finding INFO "$_ubf is the original of a diverted program (see above), so it stays."; continue; }
     finding CRITICAL "Unpackaged file in system dir: $_ubf (possible exploit/PoC/backdoor)"
     keep_by_readme "$_ubf" "${_ubf##*/}" && continue
@@ -8101,6 +8317,18 @@ sec_backdoors() {
   mapfile -t web_dirs < <(web_roots)
   hits="$(find "${web_dirs[@]}" -xdev \( -name .git -o -name .svn -o -iname '*.sql' -o -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -iname '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' -o -iname 'adminer*.php' \) -print 2>/dev/null | head -n 20 | xargs -d'\n')"
   [[ -n "$hits" ]] && finding WARN "Everybody can perhaps download this from the web server, look at it and move it away: $hits"
+  while IFS= read -r desk; do
+    [[ -f "$desk" ]] || continue
+    case "${desk##*/}" in
+      *.[bB][aA][kK]|*.old|*.OLD|*.swp|*~) ;;
+      *.php) grep -qiE 'phpinfo[[:space:]]*\(' "$desk" && [[ "$(stat -c %s "$desk")" -lt 400 ]] || continue ;;
+      *) continue ;;
+    esac
+    keep_by_readme "$desk" "${desk##*/}" && continue
+    if ask_yes_no "Take $desk out of the web folder (a copy is kept in the backup)?" destructive; then
+      backup_file "$desk"; rm -f -- "$desk" && finding FIXED "Removed $desk from the web folder."
+    fi
+  done < <(find "${web_dirs[@]}" -xdev -type f \( -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -name '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' \) -print 2>/dev/null | head -n 15)
 
   # 10. PHP webshells & exposed credential files in web folders
   if (( ${#web_dirs[@]} > 0 )); then

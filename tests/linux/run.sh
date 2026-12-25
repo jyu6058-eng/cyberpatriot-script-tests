@@ -7,7 +7,7 @@
 set -uo pipefail
 LIVE=0; [[ "${1:-}" == live ]] && { LIVE=1; shift; }
 V="${1:-ubuntu24}"; REPO="$(cd "$(dirname "$0")/../.." && pwd)"; SCRIPT="$(realpath "${2:-$REPO/scripts/ccp-script.sh}")"
-TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places exam second corners proof crash readme-find readme unit)
+TESTS=(packages backdoors-mawk backdoors-gawk sudoers permissions users passwords web audit updates files truth hooks lockout undo purge firewall distro accounts configs hidden needed rights places exam second corners proof crash traps readme-find readme unit)
 PKGS="python3 sudo procps iproute2 cron libpam-pwquality cracklib-runtime pamtester openssh-server apache2 nginx samba dovecot-core ufw file gawk vim lightdm lightdm-gtk-greeter hydra netcat-openbsd"
 SETUP=""
 case "$V" in
@@ -28,7 +28,7 @@ RUN apt-get update -q && apt-get install -y -q --allow-downgrades --no-install-r
 D
 OUT="$(mktemp -d)"
 if (( LIVE == 1 )); then
-  TESTS=(units undo nfs web database firewall services login effect boot lost)
+  TESTS=(units undo nfs web database firewall services login effect boot lost planted)
   docker build --network host -q -t "ccp-live:$V" - >/dev/null <<D || exit 1
 FROM ccp-test:$V
 ENV DEBIAN_FRONTEND=noninteractive

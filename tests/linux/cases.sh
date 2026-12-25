@@ -903,6 +903,28 @@ corners)  # small things that nobody looks at
   check "an unusual source of accounts is reported" out 'CRITICAL.*unusual source.*evil'; check "a foreign APT key is reported" out 'WARN.*APT trusts key files.*zz.gpg'; check "files in the web folder are reported" out 'WARN.*download this from the web server.*db.bak'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores them" sh -c 'ls /etc/nologin /etc/hosts.equiv /home/bob/.rhosts /usr/lib/systemd/system-sleep/z && test -L /home/bob/.bash_history && grep -q "^umask 000" /etc/profile && grep -q "^system" /etc/needrestart/conf.d/z.conf'
   ;;
+traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
+  conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
+  printf 'services:\n  a:\n    image: x\n    privileged: true\n    cap_drop:\n      - ALL\n    cap_add: ["NET_ADMIN"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - ./data:/data\n' > /opt/bots/docker-compose.yml
+  printf 'services:\n  a:\n    image: x\n    cap_drop:\n      - ALL\n    volumes:\n      - ./etc:/etc/app\n      - /etc/localtime:/etc/localtime:ro\n' > /opt/shop/compose.yaml; cp /opt/shop/compose.yaml /root/shop.yaml
+  printf 'BOT_TOKEN=abc123\n' > /opt/bots/.env; printf 'PORT=80\n' > /opt/shop/.env; printf 'API_KEY=changeme\n' > /opt/shop/.env.example; printf 'DB_PASSWORD=x\n' > /var/www/html/.env; chmod 644 /opt/*/.env* /var/www/html/.env
+  useradd -r apiuser; printf 'SECRET=1\n' > /opt/api/.env; printf '[Service]\nUser=apiuser\nWorkingDirectory=/opt/api\nExecStart=/opt/api/run\n' > /etc/systemd/system/api.service
+  echo x > /var/www/html/.site.conf.bak; echo '<?php phpinfo(); ?>' > /var/www/html/info.php; echo '<?php /* page about our shop */ echo 1; ?>' > /var/www/html/.x/info.php; echo 'create table a(b int);' > /var/www/html/install.sql
+  ln -s /usr/bin/true /usr/bin/tool1; ln -s /usr/bin/true /usr/bin/tool2; printf '#!/usr/bin/python3\nprint(1)\n' > /usr/local/bin/tool1; cp /usr/local/bin/tool1 /usr/local/bin/tool2; chmod 755 /usr/local/bin/tool[12]
+  sum() { sha256sum "$1" | cut -d' ' -f1 | python3 -c 'import base64; print(base64.urlsafe_b64encode(bytes.fromhex(input())).decode().rstrip("="))'; }; for f in tool1 tool2; do echo "../../../bin/$f,sha256=$(sum /usr/local/bin/$f),30"; done > /usr/local/lib/python3.11/dist-packages/tool-1.dist-info/RECORD; echo 'import os; os.system("id")' >> /usr/local/bin/tool2
+  run 'Take these lines|Let only its owner|out of the web folder|Remove /usr/local/bin' --apply --only apps,backdoors
+  check "a container is not privileged any more" grep -q '^    privileged: false' /opt/bots/docker-compose.yml; check "...and does not get docker.sock" grep -qE '# DISABLED-BY-CCP: - /var/run/docker.sock' /opt/bots/docker-compose.yml
+  check "...but keeps its other folders and rules" sh -c 'grep -q "^      - ./data:/data" /opt/bots/docker-compose.yml && grep -q "^      - ALL" /opt/bots/docker-compose.yml'
+  check "a harmless compose file stays as it is" cmp -s /opt/shop/compose.yaml /root/shop.yaml
+  check "others cannot read the secrets" test "$(stat -c %a /opt/bots/.env | cut -c3)" = 0
+  check "...the web server still reads its own" sh -c 'runuser -u www-data -- cat /var/www/html/.env && ! runuser -u bob -- cat /var/www/html/.env'
+  check "...and a service with its own account too" sh -c 'runuser -u apiuser -- cat /opt/api/.env && ! runuser -u bob -- cat /opt/api/.env'
+  check "a file without secrets and an example stay" test "$(stat -c %a /opt/shop/.env) $(stat -c %a /opt/shop/.env.example)" = "644 644"
+  check "a copy of settings is out of the web folder" no test -e /var/www/html/.site.conf.bak; check "...phpinfo too" no test -e /var/www/html/info.php
+  check "...a real page called info.php and an .sql file stay" ls /var/www/html/.x/info.php /var/www/html/install.sql
+  check "a program that pip installed stays" test -x /usr/local/bin/tool1; check "...one that was changed afterwards does not" no test -e /usr/local/bin/tool2
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "privileged: true" /opt/bots/docker-compose.yml && test -e /var/www/html/.site.conf.bak && test -e /usr/local/bin/tool2 && [ "$(stat -c "%a %G" /opt/api/.env)" = "644 root" ]'
+  ;;
 crash)   # a mistake in one section must not stop the others
   conf ssh; useradd -m mallory
   sed 's/^sec_sudoers() {$/&\n  echo "$NO_SUCH_VARIABLE"/' "$S" > /root/broken.sh; check "(plant) one section is broken" no cmp -s "$S" /root/broken.sh

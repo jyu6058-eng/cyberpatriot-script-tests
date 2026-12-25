@@ -1,2 +1,2 @@
 # keys of the images to run, empty = all
-lolmebsd
+botforge
