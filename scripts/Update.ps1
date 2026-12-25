@@ -7,7 +7,8 @@
 .DESCRIPTION
   apps      Firefox and Thunderbird: compares them with Mozilla's newest version
             and installs it over the old one. Settings, mail, bookmarks and
-            policies.json stay. An ESR copy gets the newest ESR.
+            policies.json stay. An ESR copy gets the newest ESR. A copy that
+            is open is left alone. Nothing is closed for you.
   others    names the other programs you should update by hand
   windows   Windows updates straight from Microsoft, even when a planted policy
             points to another update server. Smallest first. Never a new Windows
@@ -87,11 +88,38 @@ function Get-Newest([string]$app, [bool]$esr) {
     if ("$n" -notmatch '^\d+(\.\d+)+(esr)?$') { throw "Mozilla's version list has no usable answer ('$n')" }
     return "$n"
 }
+# Who uses this copy: 'open' (a person), 'hidden' (Windows does not show the folder), 'task' (only Mozilla's own background task) or ''
+function Get-MozillaUse($a) {
+    try { $running = @(Get-CimInstance Win32_Process -Filter "Name='$($a.App).exe'" -ErrorAction Stop) }
+    catch { if (@(Get-Process $a.App -ErrorAction SilentlyContinue).Count) { return 'hidden' }; return '' }
+    $use = @(foreach ($q in $running) {
+        # GetFullPath also turns a short path like C:\PROGRA~1 into the long one
+        try { $same = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($q.ExecutablePath)) -eq [IO.Path]::GetFullPath($a.Dir).TrimEnd('\') } catch { 'hidden'; continue }
+        if (-not $same) { continue }
+        # Setup and the scheduled task "Firefox Default Browser Agent" start: "...\firefox.exe" --backgroundtask defaultagent do-task ...
+        if ($q.CommandLine -match '^\s*("[^"]*"|\S+)\s+--backgroundtask\s+\S') { 'task' } else { 'open' }
+    })
+    foreach ($u in 'open', 'hidden', 'task') { if ($use -contains $u) { return $u } }
+    return ''
+}
+# Answers '' when this copy is free, or the reason why not. It waits up to a minute for a background task, and never closes anything.
+function Wait-Mozilla($a) {
+    $end = (Get-Date).AddSeconds(60); $last = ''
+    while ($use = Get-MozillaUse $a) {
+        # Look twice: a program that is just closing has no path or command line any more
+        if ($use -ne 'task' -and $last -and $last -ne 'task') {
+            if ($use -eq 'open') { return "$($a.App) is open in $($a.Dir). Close it and run Update.ps1 again" }
+            return "$($a.App) is open, but Windows does not show from which folder, so $($a.Dir) was left alone. Close it and run Update.ps1 again"
+        }
+        if ((Get-Date) -ge $end) { return "$($a.App) is still busy with its own background task in $($a.Dir). Run Update.ps1 again in a few minutes" }
+        if ($use -eq 'task' -and $last -ne 'task') { Say "    waiting up to a minute for $($a.App)'s own background task to end" 'DarkGray' }
+        $last = $use; Start-Sleep 2
+    }
+    return ''
+}
 function Update-MozillaApp($a, [string]$new) {
     $name = $a.App
-    # Firefox and Thunderbird have a task of their own that starts them for a moment without a window. Wait for that one, but never for a person's window.
-    for ($w = 0; $w -lt 30 -and @(Get-CimInstance Win32_Process -Filter "Name='$name.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--?backgroundtask' }).Count; $w++) { if (-not $w) { Say "    $name is doing a background task, waiting for it" 'DarkGray' }; Start-Sleep 3 }
-    if (@(Get-Process $name -ErrorAction SilentlyContinue).Count) { Failed-It "$name is open. Close it and run Update.ps1 again"; return }
+    if ($why = Wait-Mozilla $a) { Failed-It $why; return }
     $tmp = Join-Path $env:SystemRoot "Temp\CP-Update-$([guid]::NewGuid().ToString('N'))"
     try {
         New-Item -ItemType Directory -Path $tmp -Force -ErrorAction Stop | Out-Null
@@ -101,6 +129,7 @@ function Update-MozillaApp($a, [string]$new) {
         Invoke-WebRequest $url -OutFile $file -UseBasicParsing -TimeoutSec 900 -ErrorAction Stop
         $sig = Get-AuthenticodeSignature -LiteralPath $file
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=(Mozilla Corporation|MZLA Technologies Corporation)(,|$)') { throw "the download is not signed by Mozilla ($($sig.Status)), so it was not run" }
+        if ($why = Wait-Mozilla $a) { throw $why }      # it may have been opened during the download
         # Without RemoveDistributionDir=false the installer deletes policies.json
         $p = Start-Process -FilePath $file -ArgumentList "/S /InstallDirectoryPath=`"$($a.Dir)`" /RemoveDistributionDir=false" -PassThru -ErrorAction Stop; $null = $p.Handle
         if (-not $p.WaitForExit(600000)) { throw 'the installer did not finish in 10 minutes' }

@@ -1,4 +1,5 @@
 [
+  { "file": "Forensic Question 1.txt", "answers": ["flag{c0nn3ct10ns_m4st3r}"] },
   { "file": "Forensic Question 2.txt", "answers": ["flag{this_was_easy_right?}"] },
   { "file": "Forensic Question 3.txt", "answers": [["NYT_Transfer", "5.0 - 7.0", "ftpsvc2.dll", "CVE-2009-2521"]] },
   { "file": "Forensic Question 4.txt", "answers": [["315", "flag{turtle_is_proud}"]] },

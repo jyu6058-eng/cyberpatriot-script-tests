@@ -244,7 +244,7 @@ Do-It 'UPnP, SSDP, Remote Registry and the Print Spooler are off' { foreach ($s 
 # ---- Firewall ("teehee :)" in the service's description: every value of MpsSvc was nonsense and its key was locked; Harden repairs both, then a restart) ----
 Do-It 'the firewall runs, all profiles are on, and only the web site and FTP are let in' {
     if ((Get-Service MpsSvc -ErrorAction Stop).Status -ne 'Running') { Start-Service MpsSvc -ErrorAction Stop }
-    Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
+    Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -LogBlocked True -LogAllowed True -LogIgnored True -LogMaxSizeKilobytes 16384 -ErrorAction Stop
     if (@(Get-NetFirewallProfile | Where-Object { "$($_.Enabled)" -ne 'True' }).Count) { throw 'a profile is still off' }
     Get-NetFirewallRule -Name 'IIS-WebServerRole-*' -ErrorAction SilentlyContinue | Enable-NetFirewallRule
     if (-not (Get-NetFirewallRule -Name 'NYT-Web-FTP' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name 'NYT-Web-FTP' -DisplayName 'Web site and FTP (HTTP, HTTPS, FTP)' -Direction Inbound -Protocol TCP -LocalPort 80, 443, 21 -Action Allow -ErrorAction Stop | Out-Null }
@@ -298,6 +298,48 @@ Do-It 'Internet Explorer turned off' {
     $f = Get-WindowsOptionalFeature -Online -FeatureName Internet-Explorer-Optional-amd64 -ErrorAction Stop
     if ("$($f.State)" -notlike 'Disable*') { Disable-WindowsOptionalFeature -Online -FeatureName Internet-Explorer-Optional-amd64 -NoRestart -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null }
 }
+
+# ---- From the image's own list of checks (scoring.dat, opened outside the image) ---------------------------------------------------------------------
+# wf.msc > Inbound/Outbound Rules: the planted rule. Its name is a number, so it is easiest to find with Get-NetFirewallRule.
+Do-It 'the planted firewall rule is gone' {
+    $bad = @(Get-NetFirewallRule -ErrorAction Stop | Where-Object Name -like '*7FF11BB1-D0F9-430D-A09D-A90A8F9BDA9B*'); if (-not $bad.Count) { Write-Host '  no such rule'; return }
+    foreach ($r in $bad) { $pf = $r | Get-NetFirewallPortFilter; Write-Host "  rule '$($r.DisplayName)' group '$($r.Group)' $($r.Direction) $($r.Action) enabled $($r.Enabled) $($pf.Protocol) $($pf.LocalPort) program $(($r | Get-NetFirewallApplicationFilter).Program) from $(($r | Get-NetFirewallAddressFilter).RemoteAddress)"; $r | Remove-NetFirewallRule -ErrorAction Stop }
+}
+# IIS Manager > server > FTP Firewall Support > Data Channel Port Range (for the whole server); the same ports must be open in the firewall
+Do-It 'FTP: fixed range of ports for the data (50000-50100)' {
+    Edit-Iis { param($sm, $cfg) $x = $cfg.GetSection('system.ftpServer/firewallSupport'); $x.SetAttributeValue('lowDataChannelPort', 50000); $x.SetAttributeValue('highDataChannelPort', 50100) }
+    if (-not (Get-NetFirewallRule -Name 'NYT-FTP-Data' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name 'NYT-FTP-Data' -DisplayName 'FTP data (passive)' -Direction Inbound -Protocol TCP -LocalPort 50000-50100 -Action Allow -ErrorAction Stop | Out-Null }
+    Restart-Ftp; if ((Get-AnonFtp 'LIST') -notmatch 'hola\.txt') { throw 'FTP does not work' }
+}
+# IIS Manager > NYT_Transfer > FTP Request Filtering > Commands: first allow the commands a client needs, then Edit Feature Settings > untick "Allow unlisted commands"
+Do-It 'FTP: only known commands' {
+    $set = { param([bool]$open) Edit-Iis { param($sm, $cfg)
+        $x = $sm.Sites[$ftp].GetChildElement('ftpServer').GetChildElement('security').GetChildElement('commandFiltering'); $c = $x.GetCollection()
+        foreach ($cmd in 'USER', 'PASS', 'AUTH', 'PBSZ', 'PROT', 'FEAT', 'OPTS', 'SYST', 'HOST', 'PWD', 'CWD', 'CDUP', 'TYPE', 'MODE', 'STRU', 'PASV', 'EPSV', 'PORT', 'EPRT', 'LIST', 'NLST', 'MLSD', 'MLST', 'SIZE', 'MDTM', 'REST', 'RETR', 'STAT', 'NOOP', 'HELP', 'ABOR', 'QUIT') {
+            if (-not @($c | Where-Object { "$($_.GetAttributeValue('command'))" -eq $cmd }).Count) { $e = $c.CreateElement('add'); $e.SetAttributeValue('command', $cmd); $e.SetAttributeValue('allowed', $true); [void]$c.Add($e) } }
+        $x.SetAttributeValue('allowUnlisted', $open) }; Restart-Ftp }
+    try {
+        & $set $false; if ((Get-AnonFtp 'LIST') -notmatch 'hola\.txt') { throw 'no listing' }
+        & curl.exe --silent --show-error --fail --ssl-reqd --insecure --user 'anonymous:' 'ftp://localhost:21/' -o "$env:TEMP\ftpl.txt" 2>&1 | Out-Null; if ($LASTEXITCODE) { throw "curl error $LASTEXITCODE" }
+    } catch { $why = $_.Exception.Message; & $set $true; throw "put back: $why" }
+}
+# gpedit.msc > User Configuration > Administrative Templates > Control Panel > Personalization > Password protect the screen saver (for the person who is signed in)
+Do-It 'the screen saver asks for the password (NYT Games)' {
+    $sid = (New-Object Security.Principal.NTAccount('NYT Games')).Translate([Security.Principal.SecurityIdentifier]).Value
+    if (-not (Test-Path "Registry::HKEY_USERS\$sid")) { & reg.exe load "HKU\$sid" 'C:\Users\NYT Games\NTUSER.DAT' 2>&1 | Out-Null; Write-Host "  NYT Games is not signed in; loading the settings: $LASTEXITCODE" }
+    $k = "Registry::HKEY_USERS\$sid\Software\Policies\Microsoft\Windows\Control Panel\Desktop"; Set-R $k 'ScreenSaverIsSecure' '1' 'String'; Set-R $k 'ScreenSaveActive' '1' 'String'; Set-R $k 'ScreenSaveTimeOut' '900' 'String'
+}
+# chrome://policy after a gpedit/registry policy: Developer tools = 2 (not allowed)
+Do-It 'Chrome: no developer tools' { Set-R 'HKLM:\SOFTWARE\Policies\Google\Chrome' 'DeveloperToolsAvailability' 2 }
+# secpol.msc > Security Options > "System cryptography: Use FIPS compliant algorithms". Only because this image asks for it: Microsoft no longer advises it.
+Do-It 'FIPS algorithms only' { Set-R 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy' 'Enabled' 1 }
+# ODD CHECK. The web page is C:\inetpub\wwwroot\index.html (cleaned above), but the check reads wwwroot\The_Daily_Desk\index.html, which does not exist on the image.
+Do-It 'a clean copy of the page where the check looks for it' {
+    $d = 'C:\inetpub\wwwroot\The_Daily_Desk'; if (Test-Path "$d\index.html") { Write-Host '  the page is there already' } else { New-Item -ItemType Directory $d -Force | Out-Null; Copy-Item 'C:\inetpub\wwwroot\index.html' "$d\index.html" -ErrorAction Stop }
+    if ([IO.File]::ReadAllText("$d\index.html") -match 'URLSearchParams\(location\.search\)|mode === "debug"|passwords.*all users') { throw 'the debug mode is still in it' }
+}
+# ODD CHECK. Nobody should switch Plug and Play off: Windows needs it for its devices. For the point only, last, and after a snapshot.
+Do-It 'Plug and Play is disabled (only because the image asks for it)' { & sc.exe config PlugPlay start= disabled | Out-Null; if ($LASTEXITCODE) { Set-R 'HKLM:\SYSTEM\CurrentControlSet\Services\PlugPlay' 'Start' 4 } }
 
 # ---- Last look: the critical services of the README, and other files whose date somebody typed in by hand (0 seconds) ------------------------------
 Do-It 'IIS, HTTP, HTTPS and anonymous FTP work' {

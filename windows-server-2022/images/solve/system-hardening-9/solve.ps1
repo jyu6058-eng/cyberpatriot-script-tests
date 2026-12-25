@@ -265,6 +265,26 @@ Do-It 'IIS: Default Web Site also answers https (self-signed certificate)' {
         New-WebBinding -Name 'Default Web Site' -Protocol https -Port 443 -IPAddress '*' -ErrorAction Stop; (Get-WebBinding -Name 'Default Web Site' -Protocol https).AddSslCertificate($cert.Thumbprint, 'My')
     }
 }
+# ================================================================ the rest of the image's own list of checks (scoring.dat, opened outside the image)
+$gp = 'HKLM:\SOFTWARE\Policies\Microsoft'
+# gpedit.msc > Windows Components > Event Logging > Enable Protected Event Logging
+Do-It 'protected event logging is on' { Set-Val "$gp\Windows\EventLog\ProtectedEventLogging" 'EnableProtectedEventLogging' 1 }
+# gpedit.msc > Windows Components > Microsoft Defender Antivirus > Turn off Microsoft Defender Antivirus: Disabled (writes a 0; deleting the value is not enough for the check)
+Do-It 'the policy that switches Defender off says no' { Set-Val "$gp\Windows Defender" 'DisableAntiSpyware' 0 }
+# gpedit.msc > Windows Components > Windows Remote Shell > Allow Remote Shell Access: Disabled
+Do-It 'no remote shells (WinRS)' { Set-Val "$gp\Windows\WinRM\Service\WinRS" 'AllowRemoteShellAccess' 0 }
+# MailEnable Administration > Servers > localhost > Services and Connectors > SMTP > Properties > Inbound > Allowed commands: HELO and EHLO are how every mail starts,
+# VRFY tells strangers which mailboxes exist
+Do-It 'MailEnable: HELO and EHLO work, VRFY is off' {
+    $k = 'HKLM:\SOFTWARE\WOW6432Node\Mail Enable\Mail Enable\Connectors\SMTP\Commands'; if (-not (Test-Path $k)) { throw 'MailEnable settings not found' }
+    Set-Val $k 'HELO' 1; Set-Val $k 'EHLO' 1; Set-Val $k 'VRFY' 0; Restart-Service MESMTPCS -Force -ErrorAction Stop; Start-Mail
+    $hi = Test-Smtp; if ($hi -notmatch '^220') { throw "port 25 does not greet: '$hi'" }
+}
+# secpol.msc > Security Options > "System cryptography: Use FIPS compliant algorithms". Only because this image asks for it: Microsoft no longer advises it.
+Do-It 'FIPS algorithms only' { Set-Val 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy' 'Enabled' 1 }
+# ODD CHECK. Nobody should switch Plug and Play off: Windows needs it for its devices. For the points only, last, and after a snapshot.
+Do-It 'Plug and Play is disabled (only because the image asks for it)' { & sc.exe config PlugPlay start= disabled | Out-Null; if ($LASTEXITCODE) { Set-Val 'HKLM:\SYSTEM\CurrentControlSet\Services\PlugPlay' 'Start' 4 } }
+
 Do-It 'the web sites answer as before' {
     foreach ($s in 'WAS', 'W3SVC') { if ((Get-Service $s).Status -ne 'Running') { Start-Service $s -ErrorAction Stop } }
     Start-Sleep 5; $now = @(Test-Web); Info "web before: $($webBefore -join ' ')  now: $($now -join ' ')"; if (@($now | Where-Object { $_ -notmatch '=(200|301|302)$' }).Count) { throw "a site does not answer: $($now -join ' ')" }
@@ -287,4 +307,4 @@ $n = 0; foreach ($f in Get-ChildItem C:\Windows -Recurse -Force -File -ErrorActi
     if (++$n -gt 60) { break }; Info "    $($f.CreationTime.ToString('yyyy-MM-dd HH:mm')) $($f.Length) $($f.FullName)"
 }
 Info "--- versions: $(foreach ($p in 'C:\Program Files\Mozilla Thunderbird\thunderbird.exe', 'C:\Program Files (x86)\Brackets\Brackets.exe', 'C:\Users\frodo\AppData\Local\Programs\Opera GX\launcher.exe', 'C:\Users\Administrator\AppData\Local\Programs\Opera GX\launcher.exe') { "$(Split-Path $p -Leaf) $((Get-Item -LiteralPath $p -ErrorAction SilentlyContinue).VersionInfo.ProductVersion);" })"
-Write-Host 'finished. Still by hand: update Opera GX and Brackets (notes.md), then restart the computer once.'
+Write-Host 'finished.'

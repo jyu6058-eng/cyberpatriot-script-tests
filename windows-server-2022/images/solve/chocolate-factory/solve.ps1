@@ -241,17 +241,19 @@ Do-It 'FileZilla Server: only encrypted connections (Require explicit FTP over T
     }
     if (-not $ok) { Set-FzText $old; throw 'no value made the server refuse unencrypted sign-ins: old settings put back' }
 }
-Do-It 'FileZilla Server: verbose log, and an address is banned after 10 wrong passwords' {
+Do-It 'FileZilla Server: verbose log, looks for updates every week, and an address is banned after 10 wrong passwords' {
     $old = [IO.File]::ReadAllText($cfg); $new = $old
     $l0 = Get-FzLogLength; [void](Test-Ftp); Start-Sleep 1; $before = (Get-FzLogLength) - $l0
-    # The five levels in the administration window are sums: normal 15, warning 31, info 63, debug 127, verbose 255 (level 5, the highest)
+    # The levels in the administration window are sums. The highest one writes 4294967423 (all of the first seven bits and bit 32); that is what the image checks
     $lg = [regex]::Match($new, '(?s)<logger>.*?</logger>'); $why = @()
     if ($lg.Success -and $lg.Value -match '<enabled_types>(\d+)</enabled_types>') {
-        $v = [uint64]$Matches[1]; $w = ($v -bor [uint64]255)
+        $v = [uint64]$Matches[1]; $w = '4294967423'
         $part = $lg.Value -replace '<enabled_types>\d+</enabled_types>', "<enabled_types>$w</enabled_types>"
         if ($part -match '<name></name>|<name />') { New-Item -ItemType Directory -Force "$env:ProgramFiles\FileZilla Server\Logs" | Out-Null; $part = $part -replace '<name></name>|<name />', "<name>$env:ProgramFiles\FileZilla Server\Logs\filezilla-server.log</name>" }
         $new = $new.Replace($lg.Value, $part); Info "log enabled_types $v -> $w"
     } else { $why += 'no enabled_types in the logger part: choose Verbose in the administration window' }
+    # Server > Configure > Updates > Check for new versions automatically: 0 = never; the time is in milliseconds, 604800000 = 7 days
+    $new = [regex]::Replace($new, '(?s)(<update_checker>.*?<frequency>)0(</frequency>)', '${1}604800000${2}')
     # Autoban: version 1.9.2 writes the name login_failure_time_window twice; the second one is the number of failed sign-ins (its own comment says so), 0 = never ban
     $new = [regex]::Replace($new, '(<max_login_failures>)0(</max_login_failures>)', '${1}10${2}')
     $new = [regex]::Replace($new, '(?s)(<login_failure_time_window>)0(</login_failure_time_window>.*?<login_failure_time_window>)0(</login_failure_time_window>)', '${1}300000${2}10${3}')
@@ -311,6 +313,25 @@ Do-It 'the built-in Administrator is off' {
 }
 
 # ------------------------------------------------------------------ the critical services still work
+# Windows Security > App & browser control > Exploit protection settings > "Validate exception chains (SEHOP)": it was off
+Do-It 'SEHOP (protection of exception chains) is on' { Set-ProcessMitigation -System -Enable SEHOP -ErrorAction Stop; $o = "$((Get-ProcessMitigation -System).SEHOP.Enable)"; if ($o -eq 'OFF') { throw 'still OFF' }; Info "SEHOP $o" }
+
+# FileZilla Server 1.9.2 is old. By hand: download the newest one from filezilla-project.org and install it over the old one; the settings stay.
+Do-It 'FileZilla Server is updated' {
+    $setup = 'C:\cptest\solve\FileZilla-Server-setup.exe'; if ($PSScriptRoot -and (Test-Path "$PSScriptRoot\FileZilla-Server-setup.exe")) { $setup = "$PSScriptRoot\FileZilla-Server-setup.exe" }
+    if (-not (Test-Path $setup)) { throw 'the setup program is not here' }
+    $sg = Get-AuthenticodeSignature $setup; if ($sg.Status -ne 'Valid' -or $sg.SignerCertificate.Subject -notmatch 'Tim Kosse') { throw "signature: $($sg.Status) $($sg.SignerCertificate.Subject)" }
+    $rep = 'C:\aeacus\assets\ScoringReport.html'; Start-Sleep 90; if (Test-Path $rep) { Info "score before this step: $([regex]::Match([IO.File]::ReadAllText($rep), '\d+ out of 100').Value)" }
+    $ver = { @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like 'FileZilla Server*').DisplayVersion -join ',' }
+    $show = { $x = [IO.File]::ReadAllText($cfg); $y = [IO.File]::ReadAllText("$fz\users.xml"); "enabled_types $([regex]::Match($x, '(?<=<enabled_types>)\d+').Value), frequency $([regex]::Match($x, '(?<=<frequency>)[^<]*').Value), folders $(@([regex]::Matches($y, '(?:new_)?native_path="[^"]*"') | ForEach-Object Value) -join ' ')" }
+    $keep = "$env:SystemDrive\CP-FileZilla-before"; Copy-Item $fz $keep -Recurse -Force; $was = & $ver; Info "version $was; $(& $show)"
+    $pr = Start-Process $setup '/S' -PassThru; if (-not $pr.WaitForExit(240000)) { $pr.Kill(); throw 'the setup program did not finish' }
+    for ($i = 0; $i -lt 40 -and ((& $ver) -eq $was -or -not (Test-Path 'C:\Program Files\FileZilla Server\filezilla-server.exe')); $i++) { Start-Sleep 3 }
+    Set-Service filezilla-server -StartupType Automatic -ErrorAction Stop; if ((Get-Service filezilla-server).Status -ne 'Running') { Start-Service filezilla-server -ErrorAction Stop }; Start-Sleep 5
+    Info "version $(& $ver); $(& $show)"
+    if ([IO.File]::ReadAllText("$fz\users.xml") -notmatch 'new_native_path\s*=\s*"C:\\WONKA_ROOT') { Info 'users.xml changed: C:\WONKA_ROOT is not where it was, old files put back'; Stop-Service filezilla-server -Force; Copy-Item "$keep\*" $fz -Recurse -Force; Start-Service filezilla-server -ErrorAction Stop; Start-Sleep 5; Info (& $show) }
+    Test-Fz; if ((& $ver) -eq $was) { throw "still version $was" }
+}
 Do-It 'filezilla-server and sshd run and start with Windows' {
     foreach ($n in 'filezilla-server', 'sshd') { Set-Service $n -StartupType Automatic -ErrorAction Stop; if ((Get-Service $n).Status -ne 'Running') { Start-Service $n -ErrorAction Stop } }
     $t = Test-Ftp; if (-not $t.Greeting) { throw 'FTP gives no greeting' }

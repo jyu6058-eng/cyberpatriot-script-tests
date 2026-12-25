@@ -206,6 +206,15 @@ fi
 
 if [ "${KEEP_RW:-0}" != 1 ]; then mount_win "$WINPART" rw || { nbd_down; die "cannot mount Windows read-write"; }; fi
 extra=(--keep "${KEEP:-}"); [ -s "$W/scoring.dat" ] && extra+=(--scoring-dat "$W/scoring.dat")
+# Files a solution needs from the internet (the VM has no way out): solve/<image>/fetch.txt = address, SHA-256, name inside the zip, new name
+if [ "${SOLVE:-}" = yes ] && [ -f "$REPO/images/solve/$KEY/fetch.txt" ]; then
+    while read -r u h member to; do
+        case "$u" in https://*) ;; *) continue;; esac
+        curl -sSL --retry 5 --max-time 300 -o "$W/fetch.zip" "$u" && python3 -I -c 'import sys,zipfile; open(sys.argv[3],"wb").write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$W/fetch.zip" "$member" "$W/$to" \
+            && echo "$h  $W/$to" | sha256sum -c --quiet - && mv "$W/$to" "$REPO/images/solve/$KEY/$to" && log "fetched $to for the solution" || log "could not fetch $to"
+        rm -f "$W/fetch.zip"
+    done < "$REPO/images/solve/$KEY/fetch.txt"
+fi
 sudo USER_LIST="${USER_LIST:-}" UPDATES="$UPDATES" EVIDENCE="$EVIDENCE" SOLVE="${SOLVE:-}" KEY="$KEY" CONTROL="${CONTROL:-}" "$PY" "$REPO/images/inject.py" /mnt/w "$OUT" "$REPO" "${extra[@]}" 2>&1 | tee -a "$OUT/host.log"
 rc=${PIPESTATUS[0]}
 umount_win

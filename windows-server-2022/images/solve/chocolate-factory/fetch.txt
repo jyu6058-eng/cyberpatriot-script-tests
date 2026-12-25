@@ -1,0 +1,1 @@
+https://community.chocolatey.org/api/v2/package/filezilla.server/1.13.2 c4d0948c5afb2c545232a4978377694be3a71df840cfd5cac6c3b397159b38f5 tools/FileZilla_Server_1.13.2_win64-setup.exe FileZilla-Server-setup.exe
