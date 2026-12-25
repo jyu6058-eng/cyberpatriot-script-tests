@@ -708,6 +708,14 @@ function Test-PasswordExpired([string]$n) {   # $null = no such account
 function Set-NeverExpires([string]$n, [bool]$value) {
     if ($isDC) { Set-ADUser -Identity $n -PasswordNeverExpires $value -ErrorAction Stop } else { Set-LocalUser -Name $n -PasswordNeverExpires $value -ErrorAction Stop }
 }
+function Test-NeverExpires([string]$n) {   # $null = could not be read. An account that is gone counts as no.
+    try {
+        if ($isDC) { return [bool](Get-ADUser -Filter "SamAccountName -eq '$($n -replace "'", "''")'" -Properties PasswordNeverExpires -ErrorAction Stop).PasswordNeverExpires }
+        $all = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=TRUE' -ErrorAction Stop); if (-not $all.Count) { return $null }
+        $sid = "$((Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -eq $n }).SID.Value)"
+        return [bool]($all | Where-Object { "$($_.SID)" -eq $sid -and -not $_.PasswordExpires })
+    } catch { return $null }
+}
 function Test-NewPasswordDate([string]$n) {
     $a = if ($isDC) { Get-ADUser -Identity $n -Properties PasswordLastSet -ErrorAction Stop } else { Get-LocalUser -Name $n -ErrorAction Stop }
     return [bool]($a.PasswordLastSet -and $a.PasswordLastSet -gt (Get-Date).AddDays(-1))
@@ -734,6 +742,7 @@ function Set-Unfinished([string]$n, [bool]$on) {
 # also if the run stops anywhere in between. Without a new date it stays on: that costs less than a dead web site or a locked door.
 function Clear-NeverExpires([string]$n) {
     $ErrorActionPreference = 'Stop'
+    $script:daysTried = @($script:daysTried) + $n
     $label = "$n ($($usedAccounts[$n])): the password was older than the new $($targets.MaximumPasswordAge)-day limit"
     try {
         Set-Unfinished $n $true
@@ -750,7 +759,17 @@ function Clear-NeverExpires([string]$n) {
         $why = $_.Exception.Message
         try { Set-NeverExpires $n $true } catch { $why += "; 'password never expires' could not be turned on: $($_.Exception.Message)" }
         if (Test-PasswordExpired $n) { Say "  FAILED: $label and counts as expired ($why). Give it a new password, also where it is saved." 'Red' }
+        elseif (-not ($on = Test-NeverExpires $n)) { Say "  FAILED: $label ($why). $(if ($null -eq $on) { "It could not be read whether 'password never expires' is on now" } else { "'Password never expires' is off" }), so it may not be able to sign in soon. Give it a new password, also where it is saved." 'Red' }
         else { Say "  FAILED: $label. It can still sign in, but only because 'password never expires' is on now ($why). Give it a new password, also where it is saved, and turn that off." 'Red' }
+    }
+}
+# Notes from an earlier run that this run did not work on. Without -ReviewedPasswordAge "never expires" stays on, and that must be said.
+# If it is off, the earlier run only had no time to remove its note.
+function Show-Unfinished {
+    foreach ($n in @(Get-Unfinished | Where-Object { $script:daysTried -notcontains $_ })) {
+        $on = Test-NeverExpires $n
+        if ($on -eq $false) { if (-not $DryRun) { Set-Unfinished $n $false }; continue }
+        Say "  [?] ${n}$(if ($usedAccounts[$n]) { " ($($usedAccounts[$n]))" }): an earlier run did not finish with its password. $(if ($on) { "'Password never expires' is still on" } else { "It could not be read whether 'password never expires' is on" }). To finish, run Harden.ps1 with -ReviewedPasswordAge, or turn it off yourself." 'Yellow'
     }
 }
 function Test-OldPassword($account) { return -not $account.PasswordLastSet -or $account.PasswordLastSet -le (Get-Date).AddDays(1 - $targets.MaximumPasswordAge) }
@@ -770,6 +789,17 @@ function Get-OldSignIns {
     }
 }
 function Get-Raw([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames') } }
+# Defender is only half on: may a restart still help? Notes when that was first seen. Once Windows has started after that, the answer is no.
+function Test-DefenderWaits {
+    $k = 'HKLM:\SOFTWARE\CP-Harden'
+    try {
+        $seen = Get-Raw $k 'DefenderWaits'
+        if ($seen) { return ([datetime]::Parse($seen, [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind') -ge $osInfo.LastBootUpTime) }
+        if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -LiteralPath $k -Name DefenderWaits -Value ((Get-Date).ToString('o')) -PropertyType String -Force -ErrorAction Stop | Out-Null
+    } catch { Say "  [?] It could not be noted that Defender waits for a restart ($($_.Exception.Message))." 'Yellow' }
+    return $true
+}
 function Get-KeySddl([string]$sub) {
     try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
           $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
@@ -1094,7 +1124,7 @@ try {
     $usedAccounts = @{}; $SkipUserFlags = $true
     $risks = @('every account (the list of used accounts is incomplete)')
 }
-$expiredBefore = @(if (-not $DryRun) { $usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ } })
+$expiredBefore = @($usedAccounts.Keys | Where-Object { Test-PasswordExpired $_ })
 foreach ($n in $expiredBefore) { Say "  [?] $n ($($usedAccounts[$n])): its password has already expired. Give it a new one, also where it is saved." 'Yellow' }
 $deferAge = Test-AgeHold $oldAge $targets.MaximumPasswordAge $risks $ReviewedPasswordAge
 if ($deferAge) {
@@ -1151,10 +1181,10 @@ function Set-LocalUserFlags([switch]$Last) {
         } catch { Step-Error $_ "user $($u.Name)" }
     }
 }
-$script:blankPw = @()
+$script:blankPw = @(); $script:daysTried = @()
 if ($ReviewedPasswordAge -and (-not $isDC -or $domainOk)) {
     foreach ($n in @(Get-OldSignIns | Sort-Object)) {
-        if ($DryRun) { Say "  would start the $($targets.MaximumPasswordAge) days of $n ($($usedAccounts[$n])) again today, so it can still sign in" 'Yellow' } else { Clear-NeverExpires $n }
+        if ($DryRun) { $script:daysTried += $n; Say "  would start the $($targets.MaximumPasswordAge) days of $n ($($usedAccounts[$n])) again today, so it can still sign in" 'Yellow' } else { Clear-NeverExpires $n }
     }
 }
 if (-not $isDC -and -not $SkipUserFlags -and -not $DryRun) { Step 'Local users: password expires'; Set-LocalUserFlags }
@@ -1568,8 +1598,9 @@ if ($wd -and $wd.Status -ne 'Running' -and -not $DryRun) {
 $defReady = $DryRun
 for ($i = 0; $i -lt 30 -and -not $defReady; $i++) { $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and $st.AMServiceEnabled) { $defReady = $true } else { Start-Sleep 2 } }
 if (-not $defReady) {
-    Say '  FAILED: Defender is not fully running yet (it was disabled). REBOOT, then run Harden.ps1 again to finish the Defender settings (real-time, cloud, PUA, ASR).' 'Red'
-}
+    if (Test-DefenderWaits) { Hold 'the Defender settings (real-time, cloud, PUA, ASR)' 'Defender was disabled and is not fully running yet. That needs a restart. REBOOT, then run Harden.ps1 again.' }
+    else { Say '  FAILED: Defender is still not fully running, also after a restart. Look at the service WinDefend and in Event Viewer > Microsoft > Windows > Windows Defender, then run Harden.ps1 again to finish its settings (real-time, cloud, PUA, ASR).' 'Red' }
+} elseif (-not $DryRun -and (Get-Raw 'HKLM:\SOFTWARE\CP-Harden' 'DefenderWaits')) { Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\CP-Harden' -Name DefenderWaits -Force -ErrorAction SilentlyContinue }
 $mpp = Get-MpPreference -ErrorAction SilentlyContinue
 foreach ($lv in 'Severe','High','Moderate','Low') {
     if ($defReady -and $mpp -and $mpp."${lv}ThreatDefaultAction" -in 6, 9) {
@@ -2293,6 +2324,7 @@ if (-not $DryRun) {
     }
     Say "Log and backups: $backup" 'Cyan'
 }
+Show-Unfinished
 Say 'Next steps (manual, README-driven): services, users (Users.ps1), unwanted software, prohibited files, app updates, persistence found by Audit.ps1.' 'Cyan'
 Say 'Check the score report now. If points went DOWN, compare with the backup and undo the last section.' 'Cyan'
 Say 'Reboot when convenient (LSA protection and feature removal finish on reboot).' 'Cyan'

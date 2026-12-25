@@ -23,7 +23,7 @@ function New-World {
         reg = @{}; saveFails = $false; exportFails = $false; regExportFails = $false; isDC = $false
         policy = @('[System Access]','MinimumPasswordAge = 0','MaximumPasswordAge = 42','MinimumPasswordLength = 0','PasswordHistorySize = 0','LockoutBadCount = 0','ResetLockoutCount = 30','LockoutDuration = 30')
         users = @(); services = @(@{ Name='Spooler'; StartName='LocalSystem' }); tasks = @(@{ TaskName='t'; Principal=@{ LogonType='S4U'; UserId='SYSTEM' } }); iis = @{}; expired = @()
-        closed = @(); openFails = $false; profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
+        closed = @(); openFails = $false; boot = (Get-Date).AddHours(-2); defender = $false; neverFails = $false; profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name=$_; Enabled='False'; DefaultInboundAction='Allow'; AllowInboundRules='True'; AllowLocalFirewallRules='True' } })
         active = @('Public'); listeners = @(); rules = @(); svc = @{ MpsSvc='Running'; BFE='Running' }; start = @{}; deps = @{}; missing = @(); sfcWorks = $false
         maxAge = 0; steps = 0; stopAfter = -1; netWorks = $true; watch = @(); lockedOut = @()
     }
@@ -116,18 +116,23 @@ $hardenStandIns = {
         if ($args[2] -like '/logonpasswordchg:*') { if (-not $script:world.netWorks) { $global:LASTEXITCODE = 2; return }; if ($args[2] -like '*:yes') { Set-Mock $u { $u.PasswordLastSet = $null } } else { Set-Mock $u { if (-not $u.PasswordLastSet) { $u.PasswordLastSet = Get-Date } } } } }
     function Set-ADUser { param($Identity, $PasswordNeverExpires, $Replace, $ErrorAction) $u = Get-ADUser -Identity $Identity
         if ($Replace -and $Replace.ContainsKey('pwdLastSet')) { if (-not $script:world.netWorks) { throw 'mock: refused' }; $script:events.Add("set-aduser $($u.Name) pwdLastSet=$($Replace.pwdLastSet)"); if ($Replace.pwdLastSet -eq 0) { Set-Mock $u { $u.PasswordLastSet = $null } } else { Set-Mock $u { if (-not $u.PasswordLastSet) { $u.PasswordLastSet = Get-Date } } } }
-        elseif ($null -ne $PasswordNeverExpires) { $script:events.Add("set-aduser $($u.Name) never=$PasswordNeverExpires"); Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } }
+        elseif ($null -ne $PasswordNeverExpires) { $script:events.Add("set-aduser $($u.Name) never=$PasswordNeverExpires"); if ($PasswordNeverExpires -and $script:world.neverFails) { throw 'mock: refused' }; Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } }
         else { throw 'mock: unexpected' } }
     function Get-LocalUser { param($Name, $SID, $ErrorAction) $script:world.users | Where-Object { (-not $Name -or $_.Name -eq $Name) -and (-not $SID -or $_.SID.Value -eq $SID.Value) } }
-    function Set-LocalUser { param($SID, $Name, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $u = $script:world.users | Where-Object { ($Name -and $_.Name -eq $Name) -or ($SID -and $_.SID.Value -eq $SID.Value) }; $script:events.Add("set-localuser $($u.SID.Value) never=$PasswordNeverExpires"); if ($null -ne $PasswordNeverExpires) { Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } } }
+    function Set-LocalUser { param($SID, $Name, $PasswordNeverExpires, $UserMayChangePassword, $ErrorAction) $u = $script:world.users | Where-Object { ($Name -and $_.Name -eq $Name) -or ($SID -and $_.SID.Value -eq $SID.Value) }; $script:events.Add("set-localuser $($u.SID.Value) never=$PasswordNeverExpires"); if ($PasswordNeverExpires -and $script:world.neverFails) { throw 'mock: refused' }; if ($null -ne $PasswordNeverExpires) { Set-Mock $u { $u.PasswordNeverExpires = $PasswordNeverExpires } } }
     function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
         if ($ClassName -eq 'Win32_Service') { if ($script:world.services -eq 'fail') { throw 'mock: services cannot be read' }; $script:world.services }
-        elseif ($ClassName -eq 'Win32_UserAccount') { $script:world.users | ForEach-Object { [pscustomobject]@{ SID=$_.SID.Value; PasswordExpires=(-not $_.PasswordNeverExpires) } } } }
+        elseif ($ClassName -eq 'Win32_UserAccount') { if ($script:world.noAccounts) { throw 'mock: no answer' }; $script:world.users | ForEach-Object { [pscustomobject]@{ SID=$_.SID.Value; PasswordExpires=(-not $_.PasswordNeverExpires) } } } }
     function Get-ScheduledTask { param($ErrorAction) $script:world.tasks }
     function Get-ServiceKeyNames { 'MpsSvc', 'BFE', 'mpsdrv' }
     function Get-KeySddl { param($sub) $script:events.Add("look at $sub"); if ($script:world.closed -contains (Split-Path $sub -Leaf)) { '' } else { 'D:AI(A;ID;KR;;;BU)' } }
     function Invoke-AsSystem { param($code) $script:events.Add("as SYSTEM: $code"); if ($script:world.saveFails -or $script:world.openFails) { return }
         $m = [regex]::Match($code, "WriteAllText\('((?:''|[^'])+)', \('([^']+)'"); [IO.File]::WriteAllText($m.Groups[1].Value.Replace("''", "'"), "$($m.Groups[2].Value)`r`nD:PAI(A;CI;KA;;;SY)"); $n = Split-Path $m.Groups[2].Value -Leaf; $script:world.closed = @($script:world.closed | Where-Object { $_ -ne $n }) }
+    function Get-WindowsFeature { [pscustomobject]@{ Installed = $true } }
+    function Install-WindowsFeature { throw 'mock: not expected' }
+    function Get-MpComputerStatus { [pscustomobject]@{ AMServiceEnabled = $script:world.defender } }
+    function Remove-RegValue { }
+    function Start-Sleep { }
     function Get-IisAccounts { $f = @{}; foreach ($k in $script:world.iis.Keys) { Add-Identity $f $k $script:world.iis[$k] }; $f }
     function Test-PasswordExpired { param($n) $u = $script:world.users | Where-Object { $_.Name -eq $n }; [bool]($script:world.expired -contains $n -or ($u -and (Test-Expired $u))) }
     function Get-AllWebAnswers { @{} }
@@ -161,11 +166,11 @@ function Invoke-Harden([hashtable]$given = @{}, $sections, [string[]]$types = @(
     foreach ($s in 'DryRun','SkipFeatures','SkipUserFlags','KeepServices','KeepWeb','KeepSMB','KeepAutoLogon','KeepUpdates','ReviewedFirewallRisk','AllowDomainChanges','ExploitProtection','ReviewedPasswordAge') { Set-Variable $s ([bool]$given[$s]) }
     $ReviewedRequirements = -not $given['Attended']; $script:canAsk = [bool]$given['Attended']
     foreach ($d in @('MinPasswordLength',14),@('LockoutThreshold',10),@('LockoutDuration',30),@('LockoutReset',30),@('MinPasswordAge',1),@('MaxPasswordAge',60),@('PasswordHistory',24)) { Set-Variable $d $(if ($given.ContainsKey($d[0])) { $given[$d[0]] } else { $d[1] }) }
-    $isDC = $script:world.isDC; $productType = if ($isDC) { 2 } else { 3 }; $osInfo = @{ BuildNumber = '20348'; Caption = 'mock' }
+    $isDC = $script:world.isDC; $productType = if ($isDC) { 2 } else { 3 }; $osInfo = @{ BuildNumber = '20348'; Caption = 'mock'; LastBootUpTime = $script:world.boot }
     $meSid = 'S-1-5-21-1-2-3-1000'; $meName = 'console'; $engineUserRx = '^reserved$'; $engineRx = '^never$'
     $backup = [IO.Directory]::CreateDirectory((Join-Path $script:labDir 'bk')).FullName; foreach ($x in [IO.Directory]::GetFiles($backup)) { [IO.File]::Delete($x) }
     $log = New-Object System.Collections.Generic.List[string]
-    $script:failures = 0; $script:logFile = $null; $script:held = @(); $script:started = $false; $script:fwReboot = $false; $script:before = @{}; $script:pending = @{}; $script:blankPw = @(); $script:Desired = @{}; $script:Undesired = @{}
+    $script:failures = 0; $script:logFile = $null; $script:held = @(); $script:started = $false; $script:fwReboot = $false; $script:before = @{}; $script:pending = @{}; $script:blankPw = @(); $script:daysTried = @(); $script:Desired = @{}; $script:Undesired = @{}
     $script:riskProfiles = @(); $script:planProblem = ''; $domainOk = $true; $ageByRefresh = $false; $deferAge = $false
     $applyAudit = { }
     # The same section with the same stand-ins needs only one check
@@ -872,6 +877,53 @@ Run-Lab 'Harden: a run that stops anywhere locks nobody out, and the next run fi
             Assert-Lab ($w.users[1].PasswordNeverExpires -and $w.users[1].PasswordLastSet -lt (Get-Date).AddDays(-400)) 'the service account was changed'
         }
     }
+}
+$notes = 'HKLM:\SOFTWARE\CP-Harden\PasswordDays'
+$showPart = @('^Show-Unfinished', '^Show-Unfinished')
+Run-Lab 'Harden: an unfinished account is named by a later run without the switch, and a note without work is removed' {
+    foreach ($dc in $false, $true) { foreach ($case in 'still on','already off','gone','unreadable') {
+        New-OldWorld $dc; $w = $script:world; $w.reg[$notes] = @{ web = 1 }; $w.users[3].PasswordNeverExpires = $case -ne 'already off'
+        if ($case -eq 'gone') { $w.users = $w.users[0..2] }
+        if ($case -eq 'unreadable') { if ($dc) { continue }; $w.noAccounts = $true }
+        Invoke-Harden @{ DryRun = $true } @(,$showPart); Assert-Lab ($w.reg[$notes].web -eq 1 -and -not ($script:events -match '^remove')) 'a dry run removed the note'
+        $script:out.Clear(); Invoke-Harden @{} @(,$showPart); $txt = $script:out -join "`n"; $label = "DC ${dc}, $case"
+        if ($case -eq 'still on') { Assert-Lab ($txt -match "\[\?\] web: .*did not finish.*never expires' is still on.*-ReviewedPasswordAge" -and $w.reg[$notes].web -eq 1) "${label}: $txt" }
+        elseif ($case -eq 'unreadable') { Assert-Lab ($txt -match 'web: .*could not be read' -and $w.reg[$notes].web -eq 1) "${label}: $txt" }
+        else { Assert-Lab (-not $txt -and -not $w.reg[$notes].Count) "${label}: the note stays, or a text without reason: $txt" }
+    } }
+    # an account this run worked on, or would work on, is not named a second time
+    foreach ($dry in $true, $false) {
+        New-OldWorld $false; $script:world.reg[$notes] = @{ web = 1 }; $script:world.users[3].PasswordNeverExpires = $true; $script:world.netWorks = $false
+        Invoke-Harden @{ ReviewedPasswordAge = $true; DryRun = $dry } @($startPart, $policyPart, $showPart)
+        Assert-Lab (@($script:out -match '(would start|FAILED).* web \(').Count -eq 1 -and -not ($script:out -match 'did not finish')) "dry ${dry}: $($script:out -join ' / ')"
+    }
+}
+Run-Lab 'Harden: a dry run promises new days only where the real run gives them' {
+    New-OldWorld $false; $script:world.expired = @('web'); Invoke-Harden @{ ReviewedPasswordAge = $true; DryRun = $true } @($startPart, $policyPart)
+    $would = @($script:out | Where-Object { $_ -match 'would start the .* days of (\w+)' } | ForEach-Object { [regex]::Match($_, 'days of (\w+)').Groups[1].Value })
+    Assert-Lab ($script:out -match 'web \(.*already expired') 'the dry run does not name the expired password'
+    New-OldWorld $false; $script:world.expired = @('web'); Invoke-Harden @{ ReviewedPasswordAge = $true } @($startPart, $policyPart)
+    $did = @($script:out | Where-Object { $_ -match 'days start today' } | ForEach-Object { [regex]::Match($_, '^\s*(\w+)').Groups[1].Value })
+    Assert-Lab (($would -join ',') -eq 'console,kiosk' -and ($did -join ',') -eq 'console,kiosk') "dry run: $($would -join ',')  real run: $($did -join ',')"
+}
+Run-Lab 'Harden: when Windows refuses never expires too, the text does not say it is on' {
+    foreach ($dc in $false, $true) {
+        New-OldWorld $dc; $script:world.neverFails = $true; Invoke-AgeRun $dc @{ ReviewedPasswordAge = $true }
+        $line = @($script:out -match 'FAILED: web '); Assert-Lab ($line.Count -eq 1 -and $line[0] -match "'Password never expires' is off" -and $line[0] -notmatch 'is on now') "DC ${dc}: $($line -join ' / ')"
+        $line = @($script:out -match 'FAILED: kiosk '); Assert-Lab ($line.Count -eq 1 -and $line[0] -match "never expires' is on now") "DC ${dc}, was on before: $($line -join ' / ')"
+    }
+}
+Run-Lab 'Harden: a Defender that needs a restart is held back, and failed only when the restart did not help' {
+    $defPart = @('^Step ''Microsoft Defender''', '^if \(-not \$defReady\)'); $k = 'HKLM:\SOFTWARE\CP-Harden'
+    $run = { param($dry) $script:out.Clear(); . Invoke-Harden @{ DryRun = $dry } @(,$defPart); "$(@($script:held).Count) $($script:failures)" }
+    New-World; $w = $script:world; $w.svc.WinDefend = 'Stopped'; $w.reg['HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Threats\ThreatSeverityDefaultAction'] = @{}
+    Assert-Lab ((& $run $true) -eq '0 0' -and -not $w.reg.ContainsKey($k)) 'the dry run changed or reported something'
+    Assert-Lab ((& $run) -eq '1 0' -and $script:held[0] -match 'Defender' -and ($script:out -match 'HELD BACK.*REBOOT')) "first run: $($script:out -join ' / ')"
+    Assert-Lab ((& $run) -eq '1 0') 'a second run before the restart'
+    $w.boot = (Get-Date).AddMinutes(5)
+    Assert-Lab ((& $run) -eq '0 1' -and ($script:out -match 'FAILED: Defender is still not fully running')) "after a restart: $($script:out -join ' / ')"
+    $w.defender = $true
+    Assert-Lab ((& $run) -eq '0 0' -and -not $w.reg[$k].ContainsKey('DefenderWaits')) 'Defender runs, but the note stays'
 }
 Run-Lab 'Harden: an odd AD account costs only itself' {
     New-OldWorld $true; $script:world.users[4].PasswordNeverExpires = $true; $script:world.users[0].userAccountControl = 'no number'
