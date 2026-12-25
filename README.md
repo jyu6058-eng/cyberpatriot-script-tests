@@ -25,7 +25,6 @@ fix more. On Windows 10/11 use the ones in `scripts/`. Cleanup and Update are th
 | `Update.ps1` | Firefox, Thunderbird and Windows updates | Only with `-Apply`, and asks first |
 
 On Windows 10/11, `Cleanup.ps1` needs `-Force`, because it is made for Server 2022.
-The `Harden.ps1` and `Users.ps1` in `scripts/` need `AccountSafety.ps1` next to them, so copy the whole folder.
 
 **Linux and FreeBSD scripts**
 

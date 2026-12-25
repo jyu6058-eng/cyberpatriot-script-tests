@@ -12,8 +12,7 @@ function Throws([scriptblock]$action) {
     return $false
 }
 $include = @{
-    'AccountSafety' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse'
-    'Harden' = 'Get-SignInState','Protect-SignIns','Restart-PasswordAge','Set-NeverExpires','Clear-NeverExpires','Restore-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
+    'Harden' = 'Test-ReservedAccount','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse','Get-SignInState','Protect-SignIns','Restart-PasswordAge','Set-NeverExpires','Clear-NeverExpires','Restore-SignIns','Set-OrdinaryUserFlags','Run','Remove-RegValue','Save-Old','Repair-AfterPolicy'
     'Users' = 'Read-AccountList','Get-KeepReason','In-List','In-ReadmeText','Get-UncertainNames','Get-AppUse','Show-Caution','Get-Label','Ask',
               'Confirm-RecoveryAcl','Write-RecoveryRecord','Invoke-PasswordChange','Set-NewPassword','Test-InUsers','Ensure-UsersMembership','Try-Change',
               'Invoke-LocalReview','Invoke-DomainReview'
@@ -31,6 +30,14 @@ foreach ($file in $include.Keys) {
     if ($file -eq 'Harden') { $harden = $tree.Extent.Text }
     if ($file -eq 'Users') { $usersCode = $tree.Extent.Text }
 }
+# Each script works as a single file, so both hold the same account functions.
+$same = '(?s)# ---- same in Harden\.ps1 and Users\.ps1.*?# ---- end of the part that is the same in both'
+$copyH = [regex]::Match($harden,$same).Value -replace "`r",''
+$copyU = [regex]::Match($usersCode,$same).Value -replace "`r",''
+$shared = 'Test-ReservedAccount','Get-IisAccounts','Read-IisAccounts','Get-AccountDependencies','Get-AccountUse'
+Check ($copyH -and $copyH -ceq $copyU -and -not ($shared | Where-Object { $copyH -notmatch "(?m)^function $_\b" })) 'the account functions are identical in Harden.ps1 and Users.ps1'
+Check (-not ($shared | Where-Object { $fn=$_; $harden,$usersCode | Where-Object { [regex]::Matches($_,"(?m)^\s*function $fn\b").Count -ne 1 } })) 'neither script has a second version of them'
+Check ($harden -notmatch '(?m)^\s*\. "\$PSScriptRoot' -and $usersCode -notmatch '(?m)^\s*\. "\$PSScriptRoot') 'each script works as a single file'
 
 function Account([string]$Name,[int]$rid) {
     [pscustomobject]@{
