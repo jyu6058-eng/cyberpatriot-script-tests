@@ -81,7 +81,7 @@ Rec 'Windows Update answers although a policy points to another server' ((Has $p
 $offered = @([regex]::Matches(($p -join ' '), '\[!\] ([^\[]*?)\((?:up to \d+ MB|big, usually)') | ForEach-Object { $_.Groups[1].Value })
 if ($offered.Count -and -not @($offered | Where-Object { $_ -notmatch 'KB2267602|KB4052623' }).Count) {
     $w = Update 'update-windows' @{ Apply = $true; SkipApps = $true }
-    Rec 'Windows updates are really installed' ((Has $w 'done: .*KB2267602') -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
+    Rec 'Windows updates are really installed' (@($offered | Where-Object { $_ -match 'KB\d+' -and -not (Has $w "done: .*$($Matches[0])") }).Count -eq 0 -and (Has $w "DONE: $($offered.Count) updated, 0 failed")) "$($offered.Count) offered: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureVersion)"
     $w2 = Update 'update-windows2' @{ SkipApps = $true }
     Rec 'They are not offered a second time' (Has $w2 'Windows is up to date')
 } else { Write-Host "INFO  installing not tested here: $($offered.Count) updates offered" }
@@ -90,26 +90,42 @@ $n = Update 'update-no' @{ Apply = $true; SkipWindows = $true } 'n'
 Rec 'The question names the new version' (Has $n 'Update Firefox to \d+\.\d+[\d.]*(esr)?\? \[y/N\]')
 Rec 'Answering no changes nothing' ((Ver $esr) -eq '115.0' -and (Ver $tb) -eq '102.0.1' -and (Has $n '-> n$') -and (Has $n 'DONE: 0 updated, 0 failed'))
 
-$null = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless'; Start-Sleep 6
+# One person has Thunderbird open, and the German Firefox: that must not hold back the other Firefox copies
+$null = Start-Process "$tb\thunderbird.exe" -ArgumentList '-headless'
+$prof = Join-Path $env:TEMP "cp-$([guid]::NewGuid())"; New-Item -ItemType Directory $prof | Out-Null
+$open = Start-Process "$de\firefox.exe" -ArgumentList "-headless -no-remote -profile `"$prof`"" -PassThru; Start-Sleep 6
 $a = Update 'update-apply' @{ Apply = $true; SkipWindows = $true }
-Rec 'An open program is left alone, with the reason' ((Has $a 'FAILED: Thunderbird is open') -and (Ver $tb) -eq '102.0.1')
-Get-Process thunderbird -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
+Rec 'An open program is left alone, with the reason' ((Has $a 'FAILED: Thunderbird is open in ') -and (Ver $tb) -eq '102.0.1')
+Rec 'An open Firefox is left alone, with the reason and its folder' ((Has ("$($a -join ' ')") 'FAILED: Firefox is open in\s+C:\\Program\s+Files\s+\(x86\)\\Mozilla\s+Firefox\s+DE\.') -and (Ver $de) -eq '118.0')
+Rec 'Only these two are held back, and nobody closed them' ((Has $a 'DONE: \d+ updated, 2 failed') -and @(Get-CimInstance Win32_Process -Filter "Name='firefox.exe'" | Where-Object { $_.ExecutablePath -eq "$de\firefox.exe" }).Count -and @(Get-Process thunderbird -ErrorAction SilentlyContinue).Count)
+Get-Process thunderbird -ErrorAction SilentlyContinue | Stop-Process -Force
+taskkill.exe /PID $open.Id /T /F 2>&1 | Out-Null; Start-Sleep 3      # only the Firefox that this test opened itself
 Rec 'Old ESR updated to a new ESR' ([version](Ver $esr) -gt [version]'140.0' -and (Get-Content "$esr\defaults\pref\channel-prefs.js" -Raw) -match '"esr"') (Ver $esr)
 Rec 'policies.json is still there' ((Get-Content "$esr\distribution\policies.json" -Raw -ErrorAction SilentlyContinue) -match 'DisableTelemetry')
-Rec 'German 32-bit Firefox updated and still 32-bit' ([version](Ver $de) -gt [version]'150.0' -and (Has $a '/win32/de/Firefox')) (Ver $de)
 
 $b = Update 'update-again' @{ Apply = $true; SkipWindows = $true }
 Rec 'Second run updates Thunderbird once it is closed' ([version](Ver $tb) -gt [version]'150.0') (Ver $tb)
-Rec 'Second run leaves the up-to-date Firefox alone' ((Has $b 'Firefox ESR .* is up to date') -and (Has $b 'DONE: 1 updated, 0 failed'))
+Rec 'German 32-bit Firefox updated once it is closed, and still 32-bit' ([version](Ver $de) -gt [version]'150.0' -and (Has $b '/win32/de/Firefox')) (Ver $de)
+Rec 'Second run leaves the up-to-date Firefox alone' ((Has $b 'Firefox ESR .* is up to date') -and (Has $b 'DONE: 2 updated, 0 failed'))
 Rec 'One entry each in the installed programs list' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match '^Mozilla Thunderbird' }).Count -eq 1)
 Rec 'No downloads left behind' (@(Get-Item "$env:SystemRoot\Temp\CP-Update-*" -ErrorAction SilentlyContinue).Count -eq 0) "$(@(Get-ChildItem "$env:SystemRoot\Temp\CP-Update-*" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')"
 
 # A download that Mozilla did not sign must not run: same function, with Notepad in the installer's place
-$src = Get-Content .\scripts\Update.ps1 -Raw; $fn = [regex]::Match($src, '(?s)function Update-MozillaApp.*?\r?\n\}\r?\n').Value
+$src = Get-Content .\scripts\Update.ps1 -Raw; $fn = -join ('Get-MozillaUse', 'Wait-Mozilla', 'Update-MozillaApp' | ForEach-Object { [regex]::Match($src, "(?s)function $_\b.*?\r?\n\}\r?\n").Value })
 $fake = & { function Failed-It([string]$t) { "FAILED: $t" }; function Done-It([string]$t) { "done: $t" }; function Say { }; function Get-MozillaVersion { '1.0' }; function ConvertTo-Ver { [version]'1.0' }
     function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction) Copy-Item "$env:SystemRoot\System32\notepad.exe" $OutFile }
     . ([scriptblock]::Create($fn)); Update-MozillaApp ([pscustomobject]@{ App = 'Firefox'; Dir = 'C:\none'; Exe = 'C:\none\firefox.exe'; Version = '1.0'; Bits = 'win64'; Lang = 'en-US' }) '2.0' }
 Rec 'A download not signed by Mozilla is never run' ("$fake" -match 'not signed by Mozilla.*was not run' -and -not (Get-Process notepad -ErrorAction SilentlyContinue)) "$fake"
+
+# Real processes: a small stand-in named firefox.exe that only sleeps. It stands for a background task, then for an open Firefox.
+$box = 'C:\CP stand-in\Mozilla Firefox'; New-Item -ItemType Directory -Force $box | Out-Null
+Add-Type -OutputAssembly "$box\firefox.exe" -OutputType ConsoleApplication -TypeDefinition 'class P { static void Main(string[] a) { System.Threading.Thread.Sleep(1000 * int.Parse(a[a.Length - 1])); } }'
+$copy = [pscustomobject]@{ App = 'Firefox'; Dir = $box }
+$say = @(& { function Say([string]$t) { "SAY $t" | Out-File out\wait.txt -Append }; . ([scriptblock]::Create($fn))
+    $null = Start-Process "$box\firefox.exe" '--backgroundtask defaultagent do-task 12'; Start-Sleep 2; $t = Get-Date; "task:$(Wait-Mozilla $copy)"; "seconds:$([int]((Get-Date) - $t).TotalSeconds)"
+    $p = Start-Process "$box\firefox.exe" '40' -PassThru; Start-Sleep 2; "open:$(Wait-Mozilla $copy)"; "other:$(Wait-Mozilla ([pscustomobject]@{ App = 'Firefox'; Dir = "$box ESR" }))"; "alive:$(-not $p.HasExited)" })
+Rec 'A real background task is waited for, then the update goes on' ($say[0] -eq 'task:' -and [int]($say[1] -replace '\D') -in 5..30 -and (Has (Get-Content out\wait.txt) 'waiting up to a minute')) "$($say[0..1])"
+Rec 'A real open copy holds back its own folder only, and stays open' ($say[2] -eq "open:Firefox is open in $box. Close it and run Update.ps1 again" -and $say[3] -eq 'other:' -and $say[4] -eq 'alive:True') "$($say[2..4])"
 
 # A new Windows version must never count as an update
 . ([scriptblock]::Create([regex]::Match($src, '(?s)function Test-Upgrade.*?\r?\n\}\r?\n').Value))
