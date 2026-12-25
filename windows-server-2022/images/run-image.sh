@@ -237,7 +237,7 @@ QARGS=(-name cp -machine q35,accel=kvm,vmport=off
        -cpu host,-vmx,-svm,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time
        -smp 4,sockets=1,cores=4 -m "$MEMQ" -rtc base=localtime,clock=host
        -vga std -display none -usb -device usb-tablet
-       -monitor "unix:$W/mon.sock,server,nowait" -serial "file:$OUT/serial.log"
+       -monitor "unix:$W/mon.sock,server,nowait" -chardev "file,id=com1,path=$OUT/serial.log,append=on" -serial chardev:com1
        -netdev "user,id=n0,restrict=on$NETWAY" -device "$NIC,netdev=n0")
 if [ "${FW,,}" = efi ]; then
     cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/vars.fd"
@@ -251,15 +251,45 @@ for j in "${order[@]}"; do
     QARGS+=(-drive "file=$W/disk$j.qcow2,if=none,id=d$j,format=qcow2,cache=unsafe" -device "ide-hd,drive=d$j,bus=ide.$bus")
     bus=$((bus+1))
 done
-MAXRESETS=8; nudged=0; onecpu=0; switch=0   # Windows sometimes hangs very early on these nested VMs; one CPU avoids the race
+MAXRESETS=8; nudged=0; onecpu=0; early=0   # Windows sometimes hangs very early on these nested VMs; one CPU avoids the race
+restart=""; watch=0; dead=0; ser0=0; rd0=0; wr0=0   # restart: plain or onecpu = start QEMU again; watch: a reset is waiting for a sign of life; dead: QEMU starts in a row without one
 log "host CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"
 log "booting (nic=$NIC mem=${MEMQ}M firmware=${FW:-bios}); limit ${VM_MINUTES} min"
 start=$(date +%s); n=0; seen=0; done_at=0
 last_shot_hash=""; same_since=0; resets=0; boots=0; last_wr=-1; wr_since=0
 mon() { echo "$1" | socat - "UNIX-CONNECT:$W/mon.sock" >/dev/null 2>&1; }
-# Sum of write operations on all of the VM's disks; a running Windows writes something every few minutes.
-disk_writes() { echo 'info blockstats' | socat -t 2 - "UNIX-CONNECT:$W/mon.sock" 2>/dev/null | grep -oE 'wr_operations=[0-9]+' | awk -F= '{s+=$2} END {print s+0}'; }
+ask_mon() { echo "$1" | socat -t 2 - "UNIX-CONNECT:$W/mon.sock" 2>/dev/null | tr -d '\r'; }
+# Sum of read or write operations on all of the VM's disks (nothing if QEMU does not answer); a running Windows writes something every few minutes.
+disk_ops() { ask_mon 'info blockstats' | grep -oE "$1_operations=[0-9]+" | awk -F= '{s+=$2} END {if (NR) print s}'; }
+vm_status() { ask_mon 'info status' | sed -n 's/.*VM status: *//p' | head -1; }
+serial_size() { stat -c %s "$OUT/serial.log" 2>/dev/null || echo 0; }
+updating() { [ "$UPDATES" != no ] && { grep -q 'running Update.ps1' "$OUT/serial.log" 2>/dev/null || { [ ! -s "$OUT/serial.log" ] && (( el > 2400 )); }; }; }
+# Where the CPUs are tells a hung Windows (fffff8...) from hung firmware. QEMU also stops the guest without a word when the runner's disk is full.
+log_state() { log "  QEMU says: $(vm_status); CPUs: $(ask_mon 'info registers -a' | grep -oE 'RIP=[0-9a-f]+|HLT=[01]' | tr '\n' ' '); free on the runner: $(df -h --output=avail "$W" | tail -1 | tr -d ' ')"; }
+reset_vm() {
+    log_state
+    ser0=$(serial_size); rd0=$(disk_ops rd); wr0=$(disk_ops wr)
+    mon system_reset; resets=$((resets+1)); watch=1; watch_at=$el; same_since=$el; wr_since=$el; last_shot_hash=""
+}
+# A sign of life since the last reset or restart. A disk write always is one. UEFI firmware that has a serial port writes a line at every
+# start; anywhere else (BIOS, no output on COM1) reading the disk counts too, because every start begins with that.
+came_back() {
+    local rd wr; rd=$(disk_ops rd); wr=$(disk_ops wr)
+    [ "$(serial_size)" -gt "$ser0" ] && return 0
+    [ -n "$wr" ] && [ "$wr" != "$wr0" ] && return 0
+    if [ "${FW,,}" = efi ] && [ -s "$OUT/serial.log" ]; then return 1; fi
+    [ -n "$rd" ] && [ "$rd" != "$rd0" ]
+}
+# quit lets QEMU write everything to the disk files. It is only killed when it does not react at all.
+stop_vm() {
+    mon quit
+    for _ in $(seq 30); do kill -0 "$QPID" 2>/dev/null || return 0; sleep 2; done
+    log "QEMU does not react to quit; ending the process"; kill "$QPID" 2>/dev/null
+    for _ in $(seq 15); do kill -0 "$QPID" 2>/dev/null || return 0; sleep 2; done
+    kill -9 "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
+    for j in $(seq 0 $((NDISK-1))); do qemu-img check -r all "$W/disk$j.qcow2" 2>&1 | tail -2 | tee -a "$OUT/host.log"; done
+}
 # Did the guest finish (run.ps1 logs ALL DONE before powering off)? Read it from the disk, since COM1 is missing on some images.
 guest_finished() {
     local ok=1
@@ -272,7 +302,8 @@ guest_finished() {
     return $ok
 }
 while :; do
-    boots=$((boots+1)); stopped_by_us=0; last_wr=-1; wr_since=$(( $(date +%s) - start ))
+    if [ -n "$restart" ]; then restart=""; else boots=$((boots+1)); fi   # only starts after the guest powered off count as boots
+    stopped_by_us=0; last_wr=-1; wr_since=$(( $(date +%s) - start ))
     rm -f "$W/mon.sock"
     qemu-system-x86_64 "${QARGS[@]}" >> "$OUT/qemu.log" 2>&1 &
     QPID=$!
@@ -293,23 +324,37 @@ while :; do
                 # A mostly empty screen (under 40 KB) that never changes: Windows hung while starting, or the recovery menu waits for Enter
                 idle=$(( el - same_since )); small=0; lim=900; (( sz < 40000 )) && { small=1; lim=480; }
                 # Windows installs updates while it restarts, and a reset then breaks it: wait much longer once updates started
-                if [ "$UPDATES" != no ] && { grep -q 'running Update.ps1' "$OUT/serial.log" 2>/dev/null || { [ ! -s "$OUT/serial.log" ] && (( el > 2400 )); }; }; then lim=2400; small=0; fi
+                if updating; then lim=2400; small=0; fi
                 if (( small && idle >= 240 && nudged == 0 )); then nudged=1; mon 'sendkey ret'; log "same screen for 4 min: pressed Enter (the recovery menu waits for it)"
                 elif (( idle >= lim && resets < MAXRESETS )); then
-                    resets=$((resets+1)); nudged=0; same_since=$el; last_shot_hash=""
-                    if (( small && resets >= 2 && onecpu == 0 )); then log "same screen for $((idle / 60)) min again: restarting the VM with one CPU"; onecpu=1; switch=1; mon quit; break; fi
-                    log "same screen for $((idle / 60)) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"; mon system_reset
+                    nudged=0; early=$((early+small))
+                    if (( small && early >= 2 && onecpu == 0 )); then log "same screen for $((idle / 60)) min again: restarting the VM with one CPU"; resets=$((resets+1)); restart=onecpu; stop_vm; break; fi
+                    log "same screen for $((idle / 60)) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"; reset_vm
                 fi
             fi
         fi
     fi
     # Second freeze watchdog for a blank screen (Cincinnati Zoo showed nothing all run): no disk writes for 20 minutes.
     if (( n % 2 == 0 && done_at == 0 )); then
-        wr=$(disk_writes)
-        if [ "$wr" != "$last_wr" ]; then last_wr=$wr; wr_since=$el
+        wr=$(disk_ops wr)
+        if [ -n "$wr" ] && [ "$wr" != "$last_wr" ]; then last_wr=$wr; wr_since=$el
         elif (( el - wr_since >= 1200 && resets < MAXRESETS )); then
             log "no disk writes for $(( (el - wr_since) / 60 )) min: guest looks frozen; resetting the VM (the guest steps resume after a reboot)"
-            mon system_reset; resets=$((resets+1)); wr_since=$el; same_since=$el; last_shot_hash=""
+            reset_vm
+        fi
+    fi
+    # Did the reset help? Beyond Journey's End once stayed black after five of them, without one line from the firmware: then QEMU itself
+    # hangs, and only a new QEMU process helps. The disks stay the same, and run.ps1 goes on where it stopped.
+    if (( watch && el - watch_at >= 25 )); then
+        st=$(vm_status); lim=150; updating && lim=600
+        if [ -n "$st" ] && [ "$st" != running ]; then why="QEMU is not running but '$st'"
+        elif came_back; then watch=0; dead=0; why=""
+        elif (( el - watch_at >= lim )); then why="no sign of life $((el - watch_at)) s after the last $( ((dead)) && echo restart || echo reset)"
+        else why=""; fi
+        if [ -n "$why" ] && (( resets < MAXRESETS )); then
+            resets=$((resets+1)); dead=$((dead+1)); restart=plain; (( dead >= 2 && onecpu == 0 )) && restart=onecpu
+            log "$why: starting QEMU again with the same disks$([ $restart = onecpu ] && echo ', now with one CPU') (reset or restart $resets of $MAXRESETS)"
+            log_state; stop_vm; break
         fi
     fi
     if [ -f "$OUT/serial.log" ]; then
@@ -317,16 +362,20 @@ while :; do
         if (( total > seen )); then sed -n "$((seen+1)),${total}p" "$OUT/serial.log" | tr -d '\r' | sed 's/^/  guest: /'; seen=$total; fi
         if (( done_at == 0 )) && grep -q 'ALL DONE' "$OUT/serial.log"; then done_at=$el; fi
     fi
-    if (( done_at > 0 && el - done_at > 300 )); then log "guest said ALL DONE but did not power off; stopping VM"; stopped_by_us=1; mon quit; break; fi
-    if (( el > VM_MINUTES * 60 )); then log "time limit reached; stopping VM"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
+    if (( done_at > 0 && el - done_at > 300 )); then log "guest said ALL DONE but did not power off; stopping VM"; stopped_by_us=1; stop_vm; break; fi
+    if (( el > VM_MINUTES * 60 )); then log "time limit reached; stopping VM"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; stop_vm; break; fi
     # The resets did not help: stop instead of idling until the time limit (it costs runner minutes).
-    if (( resets >= MAXRESETS && (el - same_since >= 1200 || el - wr_since >= 1200) )); then log "still frozen 20 min after the last reset; giving up"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi
+    if (( resets >= MAXRESETS && (el - same_since >= 1200 || el - wr_since >= 1200) )); then log "still frozen 20 min after the last reset; giving up"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; stop_vm; break; fi
     done
     wait "$QPID" 2>/dev/null
-    if (( switch )); then
-        switch=0; same_since=$(( $(date +%s) - start )); last_shot_hash=""; n1=()
-        for a in "${QARGS[@]}"; do [ "$a" = 4,sockets=1,cores=4 ] && a=1; n1+=("$a"); done; QARGS=("${n1[@]}")
-        echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"; continue
+    if [ -n "$restart" ]; then
+        el=$(( $(date +%s) - start )); same_since=$el; last_shot_hash=""; nudged=0
+        if [ "$restart" = onecpu ]; then
+            onecpu=1; n1=()
+            for a in "${QARGS[@]}"; do [ "$a" = 4,sockets=1,cores=4 ] && a=1; n1+=("$a"); done; QARGS=("${n1[@]}")
+            echo "qemu-system-x86_64 ${QARGS[*]}" >> "$OUT/host.log"
+        fi
+        watch=1; watch_at=$el; ser0=$(serial_size); rd0=0; wr0=0; continue
     fi
     (( stopped_by_us )) && break
     (( done_at > 0 )) && break
@@ -337,7 +386,7 @@ while :; do
     if (( boots >= 3 || el > VM_MINUTES * 60 )); then log "guest powered off before finishing, and no boots or time are left"; break; fi
     log "guest powered off before finishing (a planted shutdown?); booting it again to resume (boot $((boots+1)))"
 done
-log "VM stopped after $(( ($(date +%s) - start) / 60 )) min ($boots boot(s))"
+log "VM stopped after $(( ($(date +%s) - start) / 60 )) min ($boots boot(s), $resets reset(s) or restart(s))"
 cat "$OUT/qemu.log" >> "$OUT/host.log"
 if [ "$UPDATES" != no ]; then
     sudo cat /var/log/squid/access.log > "$OUT/updates-net.log" 2>/dev/null
