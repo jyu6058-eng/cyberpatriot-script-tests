@@ -208,8 +208,25 @@ foreach ($t in $coreTools) {
     $f = Join-Path $env:SystemRoot $t
     if (-not (Test-Path -LiteralPath $f)) { Flag "$f is MISSING (My Little Pony deleted cmd.exe). Restore it: sfc /scanfile=$f   (Harden.ps1 tries this)$(if ($t -like '*cmd.exe') { '. Meanwhile a 32-bit cmd.exe is in C:\Windows\SysWOW64' })"; $broken++ }
 }
-if ($broken -eq 0) { Good 'No blocked tools, forced script policy, PATH/PATHEXT/ComSpec tampering or .exe association hijack found' }
-Info 'Debugger values on powershell.exe, cmd.exe or regedit.exe (IFEO) are listed under MALWARE + PERSISTENCE.'
+# A "debugger" on a tool makes Windows start another program instead of it. Town of Salem had one on mmc.exe, so no management console opened.
+# The same tools Harden.ps1 repairs ("Sign-in screen backdoors"); the sign-in screen programs (sethc, utilman) stay under MALWARE.
+$ifeoTools = [ordered]@{
+    'mmc.exe' = 'Group Policy, Services, Event Viewer, Computer Management, Task Scheduler and the Active Directory tools do not open'; 'ServerManager.exe' = 'Server Manager does not open'
+    'powershell.exe' = 'PowerShell does not open'; 'powershell_ise.exe' = 'PowerShell ISE does not open'; 'pwsh.exe' = 'PowerShell 7 does not open'; 'cmd.exe' = 'Command Prompt and batch files do not run'
+    'regedit.exe' = 'Registry Editor does not open'; 'taskmgr.exe' = 'Task Manager does not open'; 'msconfig.exe' = 'System Configuration does not open'; 'eventvwr.exe' = 'Event Viewer does not open'
+    'explorer.exe' = 'the desktop and File Explorer do not open'; 'sc.exe' = 'the sc command does not run'; 'net.exe' = 'the net command does not run'; 'net1.exe' = 'the net command does not run'; 'netsh.exe' = 'the netsh command does not run'
+    'MsMpEng.exe' = 'Defender does not start'; 'MpCmdRun.exe' = 'Defender scans and updates do not run'; 'SecurityHealthService.exe' = 'Windows Security does not work'; 'MSASCuiL.exe' = 'the Defender icon does not start'
+}
+$hijacked = @()
+foreach ($t in $ifeoTools.Keys) {
+    $dbg = [string](Get-RegValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$t" 'Debugger')
+    if (-not $dbg -or ($t -eq 'taskmgr.exe' -and $dbg -match '(?i)procexp(64)?\.exe')) { continue }     # Process Explorer may replace Task Manager
+    $hijacked += $t; $broken++
+    Flag "$t is HIJACKED: $($ifeoTools[$t]). Windows starts this instead: $dbg   Fix: run Harden.ps1"
+    $bad = if ($dbg -match '^\s*"([^"]+)"') { $Matches[1] } elseif ($dbg -match '(?i)^\s*(.+?\.(exe|com|bat|cmd|ps1|vbs|js|scr))(\s|$)') { $Matches[1] } else { $dbg.Trim() }
+    if ((Test-Path -LiteralPath $bad) -and $bad -notmatch '(?i)\\Windows\\(System32|SysWOW64)\\[^\\]+\.exe$') { Info "    $bad stays on the disk after the fix: read it (forensics questions), then delete it" }
+}
+if ($broken -eq 0) { Good 'No blocked or hijacked tools, forced script policy, PATH/PATHEXT/ComSpec tampering or .exe association hijack found' }
 
 # ---------------------------------------------------------------- USER AUDITING
 Section 'USER AUDITING  (compare every name below with the README)'
@@ -1129,7 +1146,8 @@ foreach ($b in 'sethc.exe','utilman.exe','osk.exe','Magnify.exe','Narrator.exe',
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
 foreach ($k in Get-ChildItem $ifeo) {
     $dbg = $k.GetValue('Debugger', $null)
-    if ($dbg) { Flag "IFEO debugger: $($k.PSChildName) -> $dbg" }
+    if ($dbg -and $hijacked -contains $k.PSChildName) { Info "IFEO debugger: $($k.PSChildName) -> $dbg   (see BROKEN TOOLS at the top)" }
+    elseif ($dbg) { Flag "IFEO debugger: $($k.PSChildName) -> $dbg" }
     $gf = $k.GetValue('GlobalFlag', $null)
     if ($gf -eq 512) { Flag "IFEO GlobalFlag 0x200 (SilentProcessExit hook) on $($k.PSChildName)" }
 }
