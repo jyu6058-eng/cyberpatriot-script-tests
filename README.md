@@ -49,6 +49,9 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
 4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
    registry value is what it was before.
 
+`tests/account-safety.ps1` checks the rules of `Users.ps1` and `Harden.ps1` about accounts with stand-ins for the Windows
+commands. Apart from a temporary file it changes nothing, so you can also run it on your own PC.
+
 The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
 Not covered: the domain-controller paths (the VM cannot be promoted and rebooted). Harden's DNS

@@ -68,6 +68,11 @@ jobs:
           whoami
           Get-LocalUser | Format-Table Name, Enabled, @{n='RID';e={$_.SID.Value.Split('-')[-1]}} -AutoSize
 
+      - name: Account rules of Users.ps1 and Harden.ps1, with stand-ins (changes nothing)
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\account-safety.ps1
+
       - name: Install IIS, FTP, DNS and Telnet client (so those code paths run)
         run: |
           Install-WindowsFeature Web-Server, Web-Ftp-Server, DNS, Telnet-Client -IncludeManagementTools | Format-Table -AutoSize
