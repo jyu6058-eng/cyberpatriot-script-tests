@@ -301,6 +301,7 @@ else {
         }
         if (@($u.SIDHistory).Count)              { Flag "AD user '$sam' has SID history $(@($u.SIDHistory) -join ', ') (gives it the rights of another account: Set-ADUser $sam -Remove @{sidHistory='...'})" }
         if ($isPriv -and @($u.ServicePrincipalName).Count) { Flag "Admin account '$sam' has an SPN ($(@($u.ServicePrincipalName) -join ', ')): anyone can request a ticket and crack its password offline (Kerberoasting)" }
+        if (-not $isPriv -and $sam -ne 'krbtgt' -and @($u.ServicePrincipalName).Count) { Check "AD user '$sam' has a service name (SPN $(@($u.ServicePrincipalName) -join ', ')): any domain user can request a ticket and guess its password offline (Kerberoasting). If no service runs as $sam, remove it: Set-ADUser $sam -ServicePrincipalNames @{Remove='...'}" }
         if ($u.Enabled -and $u.PasswordNeverExpires) { Check "AD user '$sam' password never expires" }
         if ($u.Enabled -and $u.CannotChangePassword) { Check "AD user '$sam' cannot change their password" }
         if ($rid -eq 501 -and $u.Enabled) { Flag "AD Guest account ('$sam') is enabled" }
@@ -333,6 +334,7 @@ else {
         $gRid = [int]($grp.SID.Value -split '-')[-1]
         $names += @($adUsers | Where-Object { [int]$_.PrimaryGroupID -eq $gRid -and $gRid -ne 513 } | ForEach-Object { "$($_.SamAccountName) (hidden: primary group)" })
         if ($names) { if ($g -eq 'Protected Users') { Info ("{0,-35} {1}" -f $g, ($names -join ', ')) } else { Check ("{0,-35} {1}" -f $g, ($names -join ', ')) } }
+        if ($g -eq 'Remote Desktop Users' -and ($names -contains 'Domain Users' -or $names -contains 'S-1-1-0' -or $names -contains 'S-1-5-11')) { Flag 'EVERY domain user may sign in to this domain controller with Remote Desktop (Domain Users in Remote Desktop Users). Keep only the people the README names' }
         if ($g -eq 'Pre-Windows 2000 Compatible Access' -and ($names -contains 'S-1-1-0' -or $names -contains 'S-1-5-7')) {
             Flag 'Everyone/Anonymous is in Pre-Windows 2000 Compatible Access'
         }
@@ -368,7 +370,8 @@ else {
     $gpScripts = Get-ChildItem "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -ErrorAction SilentlyContinue
     if ($gpScripts) { foreach ($f in $gpScripts) { Check $f.FullName } } else { Info '    none' }
     $pwWords = '(?i)password|passwd|\bpwd\b|/user:|-Credential|ConvertTo-SecureString|net use .*\s/u'
-    foreach ($f in Get-ChildItem "$sysvolRoot\*\scripts", "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -Include *.bat, *.cmd, *.ps1, *.vbs, *.js, *.txt, *.ini, *.kix -ErrorAction SilentlyContinue) {
+    # no -Include here: together with a * in the path it finds nothing in PowerShell 5.1
+    foreach ($f in Get-ChildItem "$sysvolRoot\*\scripts", "$sysvolRoot\*\Policies\*\*\Scripts" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(bat|cmd|ps1|vbs|js|txt|ini|kix)$' }) {
         $hit = Select-String -LiteralPath $f.FullName -Pattern $pwWords -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($hit) { Flag "SYSVOL/NETLOGON script with a password in it (every domain user can read SYSVOL): $($f.FullName) line $($hit.LineNumber): $($hit.Line.Trim())" }
     }
@@ -486,7 +489,7 @@ else {
     if ($dnsSrv.Count -and -not @($dnsSrv | Where-Object { $_ -match '^(127\.|::1$)' -or $myIps -contains $_ }).Count) { Check "This DC's DNS client uses $($dnsSrv -join ', '), not itself (127.0.0.1 or its own address): AD lookups may fail. Unless the README says otherwise, put its own address first." }
     if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType') -eq 2) { Check 'NetBIOS P-node (NetBT NodeType = 2): with no WINS server, a DC that cannot find itself in DNS cannot find itself at all' }
     $dsrm = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'DsrmAdminLogonBehavior'
-    if ($dsrm -in 1, 2) { Flag "DsrmAdminLogonBehavior = ${dsrm}: the DSRM (directory restore) administrator can log on $(if ($dsrm -eq 2) {'over the network at any time'} else {'while AD is stopped'}) - a known DC backdoor. Delete the value (Harden.ps1 does)" }
+    if ($dsrm -in 1, 2) { Flag "DsrmAdminLogonBehavior = ${dsrm}: the DSRM (directory restore) administrator can log on $(if ($dsrm -eq 2) {'over the network at any time'} else {'while AD is stopped'}) - a known DC backdoor. Set it to 0 (Harden.ps1 does)" }
     if ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SubmitControl') -eq 1) { Flag 'Domain controller: Allow server operators to schedule tasks = Enabled (Lsa\SubmitControl = 1; want 0)' }
 
     Out-Line ''
@@ -956,6 +959,7 @@ if ($rdpOff -eq 0) {
     if ((Get-RegValue $tsp 'MinEncryptionLevel') -lt 3) { Check 'RDP: client connection encryption level is not High (Terminal Services\MinEncryptionLevel = 3)' }
 } else { Check 'Remote Desktop is OFF. If the README lists RDP as a critical service, turn it on (System Properties > Remote). Harden.ps1 applies the secure RDP settings either way.' }
 $tsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+foreach ($sk in $tsPol, 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp') { $sh = Get-RegValue $sk 'Shadow'; if ($sh -in 2, 4) { Flag "RDP shadowing without asking: $sk\Shadow = $sh lets an administrator $(if ($sh -eq 2) { 'control' } else { 'watch' }) a session and the user is not asked (Harden.ps1 fixes it)" } }
 if ((Get-RegValue $tsPol 'UserAuthentication') -eq 0) { Flag 'Group Policy turns OFF RDP Network Level Authentication (Terminal Services\UserAuthentication = 0)' }
 if ((Get-RegValue $tsPol 'fDenyTSConnections') -eq 0) { Check 'Group Policy forces Remote Desktop ON (Terminal Services\fDenyTSConnections = 0)' }
 $wrm = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM'
@@ -1042,12 +1046,12 @@ foreach ($s in $svcs | Where-Object { $_.PathName -match '(?i)\\(cmd|powershell|
 Out-Line ''
 Info 'Services that should be running (a stopped one may be the vulnerability, or will break things):'
 $mustRun = 'EventLog','MpsSvc','BFE','WinDefend','RpcSs','Dnscache','SamSs'
-if ($isDC) { $mustRun += 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','LanmanWorkstation','W32Time','DFSR'; if (Get-Service DNS) { $mustRun += 'DNS' } }
+if ($isDC) { $mustRun += 'NTDS','ADWS','Kdc','Netlogon','LanmanServer','LanmanWorkstation','W32Time','DFSR','Dfs'; if (Get-Service DNS) { $mustRun += 'DNS' } }
 foreach ($n in $mustRun) {
     $s = Get-Service $n
     if (-not $s) { if ($n -ne 'WinDefend') { Flag "Service $n is missing" } else { Check 'Defender service (WinDefend) not present' }; continue }
     if ($s.StartType -eq 'Disabled' -or $s.Status -ne 'Running') {
-        Flag ("{0,-18} {1} / {2}  <- should be running{3}" -f $n, $s.Status, $s.StartType, $(if ($isDC -and $n -in 'NTDS','ADWS','Kdc','Netlogon','DNS','DFSR') {' (Active Directory needs it)'} else {''}))
+        Flag ("{0,-18} {1} / {2}  <- should be running{3}" -f $n, $s.Status, $s.StartType, $(if ($isDC -and $n -in 'NTDS','ADWS','Kdc','Netlogon','DNS','DFSR','Dfs') {' (Active Directory needs it)'} else {''}))
         # The Service Control Manager logs why a start failed (7000/7001/7023/7024); show the latest one for this service.
         $why = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000, 7001, 7003, 7023, 7024 } -MaxEvents 300 -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match [regex]::Escape($s.DisplayName) } | Select-Object -First 1
@@ -1259,8 +1263,12 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })
     elseif ($acts -match '(?i)\.(bat|cmd|ps1|vbs|vbe|js|hta)(["\s]|$)' -and $acts -notmatch '(?i)[A-Z]:\\Program Files') { Flag "$line   (runs a script outside Program Files: read that script. Town of Salem had one that ran every 10 minutes)" }
     else { Check $line }
 }
-Info 'Tasks inside \Microsoft\ that run a shell or script (Microsoft''s own tasks almost never do - malware hides here):'
-$msFound = $false
+Info 'Tasks inside \Microsoft\ that run a shell, a script or a program from somebody else (Microsoft''s own tasks almost never do - malware hides here):'
+$msFound = $false; $msSigned = @{}
+function Test-FromMicrosoft([string]$path) {      # many tasks share a program, so each file is checked once
+    if (-not $msSigned.ContainsKey($path)) { $s = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue; $msSigned[$path] = [bool]($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft') }
+    return $msSigned[$path]
+}
 foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
     foreach ($a in @($t.Actions | Where-Object { $_.Execute })) {
         $exe = [Environment]::ExpandEnvironmentVariables($a.Execute).Trim('"')
@@ -1270,6 +1278,10 @@ foreach ($t in $allTasks | Where-Object { $_.TaskPath -like '\Microsoft\*' }) {
         if ($exe -match '(?i)(^|\\)(powershell|pwsh|cmd|mshta|wscript|bitsadmin|certutil)(\.exe)?$' -or $exe -match $coreRx -or
             $a.Arguments -match '(?i)\.ps1\b|-enc(odedcommand)?\b|\s-e\s|frombase64string|downloadstring|downloadfile|\biex\b|invoke-expression|invoke-webrequest') {
             Flag ("{0}{1}  [{2}]  -> {3} {4}" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
+        } elseif ($exe -match '(?i)\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd)$' -and -not (Test-FromMicrosoft $exe)) {      # Windows has one of its own: gatherNetworkInfo.vbs, which is signed
+            Flag ("{0}{1}  [{2}]  -> {3} {4}   (starts a script directly: read that script. System Hardening 9 had two)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true
+        } elseif ($exe -match '^[A-Za-z]:\\' -and $exe -notmatch '(?i)\\Windows Defender\\' -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            if (-not (Test-FromMicrosoft $exe)) { Flag ("{0}{1}  [{2}]  -> {3} {4}   (this program is not signed by Microsoft. Chocolate Factory hid netcat this way)" -f $t.TaskPath, $t.TaskName, $t.State, $a.Execute, $a.Arguments); $msFound = $true }
         }
     }
 }
@@ -1345,6 +1357,7 @@ foreach ($p in $procs) {
     if ($mine.ContainsKey([int]$p.ProcessId)) { continue }
     $parent = $byId[[int]$p.ParentProcessId]
     $pn = if ($parent) { $parent.Name } else { '(exited)' }
+    if ($parent -and "$($parent.Name) $($parent.ExecutablePath)" -match '(?i)phocus|CCSClient|CSSClient|magistrate|\\aeacus\\|\\CyberPatriot\\|\\Scor(e|ing)') { continue }     # the scoring engine's own checks are not findings, and reading them would be cheating
     if ($p.Name -match '^(?i)(cmd|powershell|pwsh|nc|nc64|ncat|cryptcat|python|pythonw|wscript|cscript|mshta)\.exe$') {
         Check ("Shell/script process {0} (pid {1}, parent {2}): {3}" -f $p.Name, $p.ProcessId, $pn, $p.CommandLine)
     }
@@ -1435,6 +1448,33 @@ if (-not $Quick) {
     }
     Info ("    checked {0:N0} files in {1:N0} seconds" -f $scanned, $clock.Elapsed.TotalSeconds)
 } else { Info 'Skipped the tool-name and media file searches (-Quick)' }
+
+# Text files in people's own folders that hold credit card numbers or a written-down password (System Hardening 9 had both, with harmless names).
+# Card numbers are checked with the sum that every real card number passes, so phone or order numbers do not count.
+$noteRx = [regex]'(?i)^[A-Z]:\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Music|Pictures|Videos)\\.*\.(txt|csv|log|md|rtf)$'
+function Test-Card([string]$digits) {
+    $sum = 0; $twice = $false
+    for ($i = $digits.Length - 1; $i -ge 0; $i--) { $d = [int]$digits[$i] - 48; if ($twice) { $d *= 2; if ($d -gt 9) { $d -= 9 } }; $sum += $d; $twice = -not $twice }
+    return ($sum % 10 -eq 0)
+}
+function Get-NoteProblem([string]$path) {
+    if ($path -match '(?i)forensic|read ?me|\\CP-|scoring') { return '' }
+    try { $len = (New-Object IO.FileInfo $path).Length; if ($len -lt 6 -or $len -gt 2MB) { return '' }; $txt = [IO.File]::ReadAllText($path) } catch { return '' }
+    $cards = @([regex]::Matches($txt, '(?<![\d.-])[3-6]\d{3}(?:[ -]?\d){9,12}(?![\d.-])') | Select-Object -First 200 | ForEach-Object { $_.Value -replace '\D' } | Select-Object -Unique | Where-Object { Test-Card $_ })
+    if ($cards.Count -ge 3) { return "$($cards.Count) credit card numbers" }
+    if ($txt -match '(?im)\b(pass(word|wd)?|pwd)\b\s*(is|=|:)\s*\S{4,}') { return 'a password in plain text' }
+    return ''
+}
+Info 'Text files with card numbers or passwords in people''s own folders:'
+$noteHits = 0
+# (a * in the path together with -Include finds nothing in PowerShell 5.1, so the folders are listed first)
+$noteDirs = @(Get-ChildItem 'C:\Users' -Directory -Force | ForEach-Object { foreach ($n in 'Desktop', 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos') { Join-Path $_.FullName $n } } | Where-Object { Test-Path -LiteralPath $_ })
+foreach ($f in $noteDirs | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Force } | Where-Object { $noteRx.IsMatch($_.FullName) } | Select-Object -First 1500) {
+    if ($noteHits -ge 40) { break }
+    $np = Get-NoteProblem $f.FullName; if (-not $np) { continue }
+    $noteHits++; if ($np -like '*card*') { Flag "$($f.FullName)   ($np)" } else { Check "$($f.FullName)   ($np)" }
+}
+if (-not $noteHits) { Info '    none' }
 
 $webRoots = 'C:\inetpub','C:\xampp\htdocs','C:\wamp64\www','C:\nginx\html','C:\Apache24\htdocs'
 foreach ($w in $webRoots | Where-Object { Test-Path $_ }) {
@@ -1527,6 +1567,13 @@ if (Test-Path $sshd) {
     foreach ($l in $cfg) { Info "    $l" }
     if ($cfg -match '^\s*PermitEmptyPasswords\s+yes') { Flag 'sshd: PermitEmptyPasswords yes' }
     if ($cfg -match '^\s*StrictModes\s+no') { Flag 'sshd: StrictModes no' }
+    if ($cfg -match '^\s*PermitUserEnvironment\s+(?!no\s*$)\S') { Flag 'sshd: PermitUserEnvironment is not no (a user can change how the server runs programs)' }
+    $bl = @($cfg | Where-Object { $_ -match '^\s*Banner\s+\S' } | Select-Object -First 1)
+    if ($bl.Count) {
+        $bf = ($bl[0] -replace '^\s*Banner\s+', '').Trim().Trim('"') -replace '__PROGRAMDATA__', $env:ProgramData -replace '/', '\'
+        if ($bf -ne 'none' -and (Test-Path -LiteralPath $bf)) { $bt = "$(Get-Content -LiteralPath $bf -Raw)"; if ($bt -match '(?i)\b(pass(word|wd|phrase)?|pwd)\b|\b(login|user(name)?|credentials?)\s*[:=]') { Flag "sshd: the welcome text $bf shows sign-in data to everybody: $(($bt -replace '\s+', ' ').Trim())" } else { Info "    welcome text ${bf}: $(($bt -replace '\s+', ' ').Trim())" } }
+    }
+    Show-WriteAces $sshd ''
     if (-not ($cfg -match '^\s*(AllowUsers|AllowGroups)\s')) { Check 'sshd: no AllowUsers/AllowGroups line, so every account can try to log in' }
     if ($cfg -match '^\s*PasswordAuthentication\s+yes') { Check 'sshd: password logins allowed (fine unless the README wants keys only)' }
     if ($cfg -match '^\s*(AllowTcpForwarding|GatewayPorts|PermitTunnel)\s+yes') { Check 'sshd: forwarding/tunnelling allowed' }
@@ -1537,6 +1584,16 @@ foreach ($kf in $keyFiles) {
     if (-not (Test-Path -LiteralPath $kf)) { continue }
     $keys = @(Get-Content -LiteralPath $kf | Where-Object { $_ -match '^\s*(ssh-|ecdsa-|sk-)' })
     Check ("SSH keys that can log in: {0} ({1} key(s): {2})" -f $kf, $keys.Count, (($keys | ForEach-Object { ($_ -split '\s+')[-1] }) -join ', '))
+}
+
+foreach ($x in 'users.xml', 'groups.xml') {
+    foreach ($fd in "$env:ProgramData\filezilla-server", "$env:windir\System32\config\systemprofile\AppData\Local\filezilla-server") {
+        if (-not (Test-Path -LiteralPath "$fd\$x")) { continue }
+        foreach ($m in [regex]::Matches([IO.File]::ReadAllText("$fd\$x"), '<mount_point\b[^>]*>')) {
+            $mp = [regex]::Match($m.Value, 'native_path="([^"]+)"').Groups[1].Value; $ml = "FileZilla Server shares $mp as $([regex]::Match($m.Value, 'tvfs_path="([^"]*)"').Groups[1].Value)"
+            if ($mp -match '^[A-Za-z]:[\\/]?$') { Flag "$ml   (a whole drive! Chocolate Factory had this)" } else { Check "$ml   (does the README want this folder?)" }
+        }
+    }
 }
 
 if (Get-Service W3SVC) {
@@ -1623,7 +1680,7 @@ if ($cpol) {
 if ((Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe') -or (Test-Path 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')) {
     if (-not $cpol -or $cpol.GetValue('AdsSettingForIntrusiveAdsSites', $null) -ne 2) { Check 'Chrome does not block intrusive ads by policy (AdsSettingForIntrusiveAdsSites=2 was scored)' }
 }
-foreach ($pj in 'C:\Program Files\Mozilla Firefox\distribution\policies.json','C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') { if (Test-Path $pj) { Check "Firefox policies.json present - read it: $pj" } }
+foreach ($pj in 'C:\Program Files\Mozilla Firefox\distribution\policies.json','C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') { if (Test-Path $pj) { Check "Firefox policies.json present - read it: $pj"; if ((Get-Content -LiteralPath $pj -Raw) -match '"DisableAppUpdate"\s*:\s*true') { Flag "Firefox updates are switched off by $pj (Harden.ps1 fixes it)" } } }
 foreach ($ffDir in 'C:\Program Files\Mozilla Firefox','C:\Program Files (x86)\Mozilla Firefox') {
     if (-not (Test-Path "$ffDir\firefox.exe")) { continue }
     # AutoConfig can lock bad prefs or crash Firefox on start (mozilla.cfg + a defaults\pref\*.js that points at it)
@@ -1664,6 +1721,8 @@ if ($isDC -or (Get-Service DNS)) {
     foreach ($z in Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' }) {
         if ($z.SecureSecondaries -eq 'TransferAnyServer') { Flag "Zone $($z.ZoneName) allows zone transfers to ANY server" }
         if ($z.DynamicUpdate -eq 'NonsecureAndSecure') { Flag "Zone $($z.ZoneName) allows NON-secure dynamic updates" }
+        # A name in the domain's own zone that points outside (Town of Salem: salem-updates -> 45.13.66.66)
+        foreach ($rr in Get-DnsServerResourceRecord -ZoneName $z.ZoneName -RRType A -ErrorAction SilentlyContinue) { $ip = "$($rr.RecordData.IPv4Address)"; if ($ip -and $ip -notmatch '^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)') { Check "DNS name '$($rr.HostName)' in $($z.ZoneName) points outside your network: $ip. If the README does not explain it: Remove-DnsServerResourceRecord -ZoneName $($z.ZoneName) -Name $($rr.HostName) -RRType A" } }
         Info ("{0,-30} type {1,-10} AD {2,-5} updates {3,-18} transfers {4}" -f $z.ZoneName, $z.ZoneType, $z.IsDsIntegrated, $z.DynamicUpdate, $z.SecureSecondaries)
     }
     $cache = Get-DnsServerCache

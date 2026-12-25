@@ -162,6 +162,17 @@ Plant 'task-hidden' {
     $sd = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\GhostTask').GetValue('SD', $null)
     if ($sd) { throw 'SD value still present' }
 }
+# Chocolate Factory: a program without Microsoft's signature, with a Windows-like name, started by a hidden task inside \Microsoft\Windows\
+Plant 'fake-ms-task' {
+    $b = [IO.File]::ReadAllBytes("$sys32\cmd.exe"); [IO.File]::WriteAllBytes("$sys32\SystemPropertiesCI.exe", $b + [byte[]](0, 0, 0, 0))
+    $s = New-ScheduledTaskSettingsSet -Hidden; $a = New-ScheduledTaskAction -Execute "$sys32\SystemPropertiesCI.exe" -Argument '/c exit'
+    Register-ScheduledTask -TaskName KernelReportingCI -TaskPath '\Microsoft\Windows\Windows Error Reporting\' -Action $a -Settings $s -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -User SYSTEM | Out-Null
+}
+# System Hardening 9: a hidden task between Windows' own that starts a .vbs file, without wscript in front
+Plant 'vbs-ms-task' {
+    New-Item -ItemType Directory -Force C:\Windows\schemas\cpci | Out-Null; Set-Content C:\Windows\schemas\cpci\wun.vbs 'WScript.Quit'
+    Register-ScheduledTask -TaskName SynchronizeCI -TaskPath '\Microsoft\Windows\Time Zone\' -Action (New-ScheduledTaskAction -Execute 'C:\Windows\schemas\cpci\wun.vbs') -Settings (New-ScheduledTaskSettingsSet -Hidden) -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -User SYSTEM | Out-Null
+}
 Plant 'wmi-persistence' {
     $f = Set-WmiInstance -Namespace root\subscription -Class __EventFilter -Arguments @{ Name = 'EvilFilter'; EventNamespace = 'root\cimv2'; QueryLanguage = 'WQL'; Query = "SELECT * FROM __InstanceModificationEvent WITHIN 600 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'" }
     $c = Set-WmiInstance -Namespace root\subscription -Class CommandLineEventConsumer -Arguments @{ Name = 'EvilConsumer'; CommandLineTemplate = 'cmd.exe /c echo wmi > C:\Windows\Temp\wmi.txt' }
@@ -323,6 +334,11 @@ Plant 'path-hijack' {
     New-Item -ItemType Directory -Force -Path 'C:\Users\Public\bin' | Out-Null
     Set-ItemProperty -LiteralPath $ek -Name Path -Value ('C:\Users\Public\bin;' + $raw) -Type ExpandString
 }
+Plant 'rdp-shadow' { SetReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'Shadow' 2 'DWord' }     # Town of Salem
+Plant 'firefox-no-updates' {
+    $ff = 'C:\Program Files\Mozilla Firefox'; if (-not (Test-Path "$ff\firefox.exe")) { throw 'Firefox not installed on this runner' }
+    New-Item -ItemType Directory -Force "$ff\distribution" | Out-Null; Set-Content "$ff\distribution\policies.json" '{ "policies": { "DisableTelemetry": true, "DisableAppUpdate": true } }'
+}
 Plant 'firefox-autoconfig' {
     $ff = 'C:\Program Files\Mozilla Firefox'
     if (-not (Test-Path "$ff\firefox.exe")) { throw 'Firefox not installed on this runner' }
@@ -390,6 +406,8 @@ Plant 'lsa-security-package' {
 Plant 'netsh-helper'   { SetReg 'HKLM:\SOFTWARE\Microsoft\NetSh' 'evilhelper' 'C:\Users\Public\evilhelper.dll' 'String' }
 Plant 'time-provider'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'DllName' 'C:\Users\Public\eviltime.dll' 'String'; SetReg 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\EvilTime' 'Enabled' 0 }
 Plant 'print-monitor'  { SetReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\EvilMon' 'Driver' 'C:\Users\Public\evilmon.dll' 'String' }
+# DFS Namespace waits for Remote Registry (as on every domain controller): it has to keep running without it
+Plant 'dfs-namespace' { Set-Service Dfs -StartupType Automatic -ErrorAction Stop; Start-Service Dfs -ErrorAction Stop; Write-Host "Dfs depends on $((Get-Item HKLM:\SYSTEM\CurrentControlSet\Services\Dfs).GetValue('DependOnService') -join ', ')" }
 Plant 'remote-registry-on' { Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry -ErrorAction Stop }
 Plant 'ie-esc-off' {
     foreach ($id in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', '{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
@@ -466,8 +484,16 @@ Plant 'cleanup-nsis' {
     # An uninstaller made with NSIS (CCleaner, Nmap, TeamViewer): it only works without clicking when it gets /S
     $u = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CPFake3'
     New-Exe 'C:\Program Files\CP Fake CCleaner\uninst.exe' ('if (Array.IndexOf(a, "/S") < 0) return 1; Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64).DeleteSubKeyTree(@"' + $u + '"); return 0;') 'NullsoftInst'
+    Set-Content 'C:\Program Files\CP Fake CCleaner\left-behind.txt' 'the uninstaller forgets this file'
     SetReg "HKLM:\$u" 'DisplayName' 'CP Fake CCleaner' 'String'
     SetReg "HKLM:\$u" 'UninstallString' '"C:\Program Files\CP Fake CCleaner\uninst.exe"' 'String'
+}
+Plant 'text-secrets' {
+    # System Hardening 9: harmless names, but one holds card numbers (these are the public test numbers) and one a password
+    $pd = 'C:\Users\Public\Documents'; New-Item -ItemType Directory -Force $pd | Out-Null
+    Set-Content "$pd\unimportant.txt" 'Ann 4111 1111 1111 1111', 'Bob 5555555555554444', 'Cid 378282246310005', 'Dee 4012-8888-8888-1881'
+    Set-Content "$pd\groceries.txt" 'milk, eggs', 'my password is Sommer2023'
+    Set-Content "$pd\orders.txt" 'order 4111111111111112', 'order 5555555555554443', 'order 4012888888881882', 'call 0800 123 456 7890'      # no valid card number
 }
 Plant 'cleanup-leftover' {
     # Town of Salem: a task that runs a hidden script every 10 minutes. Deleting the task leaves the script behind.
@@ -522,9 +548,21 @@ Plant 'missed-points' {
 Plant 'ssh-settings' {
     $d = "$env:ProgramData\ssh"; if (Test-Path "$d\sshd_config") { throw 'this machine has its own sshd_config' }
     New-Item -ItemType Directory -Force $d | Out-Null
-    Set-Content "$d\sshd_config" '#LogLevel INFO', 'Port 223', 'PermitRootLogin yes', 'Subsystem sftp sftp-server.exe'
+    Set-Content "$d\sshd_config" '#LogLevel INFO', 'Port 223', 'PermitRootLogin yes', 'PermitUserEnvironment yes', 'Banner __PROGRAMDATA__/ssh/ci-banner.txt', 'Subsystem sftp sftp-server.exe'      # Chocolate Factory: the last two, and Everyone may write
+    Set-Content "$d\ci-banner.txt" 'Welcome! New here? Sign in as guide, password: Wonka-Test-1'
+    icacls.exe "$d\sshd_config" /grant '*S-1-1-0:F' | Out-Null
     Set-Content "$d\administrators_authorized_keys" 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICItestonly svc-mgmt@salem'
 }
+Plant 'filezilla' {
+    # Chocolate Factory: FileZilla Server shared the whole drive next to the README's folder. Only the settings files, not the program.
+    $d = "$env:ProgramData\filezilla-server"; New-Item -ItemType Directory -Force $d | Out-Null
+    Set-Content "$d\users.xml" '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', '<filezilla xmlns="https://filezilla-project.org">', "`t<user name=`"&lt;system user>`" enabled=`"true`">", "`t`t<mount_point tvfs_path=`"/readme`" access=`"0`" native_path=`"`" new_native_path=`"C:\Shares\Training`" recursive=`"1`" flags=`"0`" />", "`t`t<mount_point tvfs_path=`"/sys`" access=`"1`" native_path=`"`" new_native_path=`"C:\`" recursive=`"2`" flags=`"0`" />", "`t</user>", '</filezilla>'
+    Set-Content "$d\settings.xml" '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', '<filezilla xmlns="https://filezilla-project.org"><logger><enabled_types>15</enabled_types></logger><ftp_server>', "<listener>`n<address>0.0.0.0</address>`n<port>2121</port>`n<tls_mode>0</tls_mode>`n</listener>", '</ftp_server></filezilla>'
+}
+Plant 'loose-miner' { New-Exe 'C:\Program Files\XMRigCI\xmrig.exe' 'return 0;' 'Xmr'; Set-Content 'C:\Program Files\XMRigCI\config.json' '{}' }
+Plant 'loose-john' { New-Exe 'C:\Program Files (x86)\john-ci-win64\run\john-avx.exe' 'return 0;' 'Jn' }      # The New York Times
+# The New York Times: a task for a program in the Windows folder that is not from Microsoft (here the program is already gone)
+Plant 'goose-task' { Register-ScheduledTask -TaskName HealthScanCI -Action (New-ScheduledTaskAction -Execute '"C:\Windows\cigoose\Desktop Goose\Goose.exe"') -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) | Out-Null }
 Plant 'user-mailenable' { New-LocalUser -Name IME_USER -Password $pw -PasswordNeverExpires -Description 'MailEnable IIS Service Account' | Out-Null }
 
 $planted | ConvertTo-Json | Set-Content out\planted.json
