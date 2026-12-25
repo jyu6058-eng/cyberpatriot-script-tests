@@ -1,5 +1,4 @@
-# Runs Users.ps1 non-interactively. Answers "y" only for the accounts this test planted (and "magistrate", to prove
-# Users.ps1 never even asks about a scoring engine account),
+# Runs Users.ps1 non-interactively. Answers "y" only for the accounts this test planted,
 # and "n" for anything else, so stock accounts on the CI image are reported but left alone.
 param([switch]$Apply, [switch]$Roles)
 if ($Roles) {
@@ -11,7 +10,7 @@ if ($Roles) {
 }
 function global:Read-Host {
     param([string]$Prompt)
-    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol|magistrate|IME_USER|webuser)'") -or ($Prompt -like 'Give every authorized*')
+    $yes = ($Prompt -match "'(?:[^'\\]*\\)?(hacker|svc\$|akim|mlee|bwong|carol|webuser|zadmin|a-name-that-is-much-too-long|Auditors|S-1-5-21-1111111111-[\d-]+)'") -or ($Prompt -like 'Give every authorized*')
     Write-Host ("{0} -> {1}" -f $Prompt, $(if ($yes) { 'y' } else { 'n  (not a planted account, left alone)' })) -ForegroundColor DarkGray
     if ($yes) { 'y' } else { 'n' }
 }

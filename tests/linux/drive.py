@@ -9,7 +9,7 @@ proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, start_new_
 os.close(slave)
 tail, start = "", time.time()
 while True:
-    if time.time() - start > 90:
+    if time.time() - start > int(os.environ.get("DRIVE_LIMIT", 90)):
         proc.kill()
         sys.exit("drive.py: timed out")
     if select.select([master], [], [], 0.5)[0]:
@@ -24,6 +24,9 @@ while True:
         last = tail.splitlines()[-1] if tail.splitlines() else ""
         if re.search(r"\[(y/N|Y/n)\]\s*:?\s*$", last, re.I):
             os.write(master, b"y\n" if yes.search(last) or "match your README" in last else b"n\n")
+            tail = ""
+        elif re.search(r"blank = skip\):\s*$", last):   # "New strong password": put it into the config file instead
+            os.write(master, b"\n")
             tail = ""
     elif proc.poll() is not None:
         break

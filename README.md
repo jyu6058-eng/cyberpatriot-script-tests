@@ -1,39 +1,121 @@
 # CyberPatriot script tests
 
-Tests the **Windows Server 2022** versions of `scripts/Audit.ps1`, `scripts/Harden.ps1`,
-`scripts/Users.ps1`, `scripts/Cleanup.ps1` and `scripts/Update.ps1`. The first four stop on Windows 10/11 unless run with `-Force`; the earlier
-general Windows versions are in this repo's history at commit `68899c8`.
+Practice scripts for Windows, Linux and FreeBSD, and the tests that check them. **Practice only:** they were written
+with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow such scripts in competition rounds.
 
-## Windows script test (every push to `scripts/` or `tests/`)
+## Windows: which scripts?
 
-Runs on a throwaway GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1) with IIS,
-FTP, DNS and the Telnet client installed so those code paths run.
+| Computer | Use | What is in it |
+|---|---|---|
+| Windows Server 2022 | [`windows-server-2022/scripts/`](windows-server-2022/scripts) | Audit, Cleanup, Harden, Users, Update. Finds and fixes the most. |
+| Windows 10 or 11, or another Windows Server | [`scripts/`](scripts) | Audit, Harden, Users, Update. More general, no Cleanup. |
 
-1. `tests/plant.ps1` plants CyberPatriot-style vulnerabilities (the count is printed at the end
-   of the step). It blocks inbound test ports first, so nothing planted is reachable from the internet.
+The order, how to run them and the practice-image scores are in
+[`windows-server-2022/README.md`](windows-server-2022/README.md).
+
+## Windows: the general scripts
+
+Runs `scripts/Audit.ps1`, `scripts/Harden.ps1` and `scripts/Users.ps1` on a throwaway
+GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
+
+1. `tests/plant.ps1` plants about 60 CyberPatriot-style vulnerabilities. It blocks inbound
+   test ports first, so nothing planted is reachable from the internet.
 2. Audit runs before; Harden `-DryRun` and the Users.ps1 dry run are checked to change nothing;
    then Users `-Apply` and Harden run; then Harden runs again with `-ExploitProtection`.
-   Then `tests/run-cleanup.ps1` runs Cleanup as a preview (must change nothing), runs it with `-Apply`
-   picking only planted items, and runs every command in its `UNDO.txt` (must put everything back).
-3. `tests/verify.ps1` checks what Audit detected, that it raised no false positives on stock
-   Windows items, and the real Windows state afterwards. It writes a pass/fail table to the job
-   summary. Reports are uploaded as the `test-reports` artifact.
+3. `tests/verify.ps1` checks what Audit detected and the real Windows state afterwards,
+   and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
+4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
+   registry value is what it was before.
 
-A second job runs `tests/run-update.ps1`: it installs old Firefox and Thunderbird versions and checks what
-`Update.ps1` finds, installs, keeps and refuses. It installs no Windows updates there; the practice images do.
+The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
-Not covered here: the domain-controller paths, because the VM cannot be promoted and rebooted.
-Those run on real practice-image domain controllers instead (below).
+Not covered: the domain-controller paths (the VM cannot be promoted and rebooted). Harden's DNS
+block is extracted and run on a standalone DNS server instead. Its Defender block is also run against a
+pretend Defender whose service is stopped (`tests/defender-block.ps1`).
 
-## Practice image test (`images/`)
+`scripts/Update.ps1` updates old Firefox and Thunderbird copies and installs Windows updates (never a new Windows
+version). It shows what is old and changes nothing without `-Apply`:
 
-Boots community practice images (VMware) under QEMU/KVM on a Linux runner, runs
-Audit, Users (dry run), Harden, a reboot, Audit again, Cleanup (picking only its `[!]` items, with the
-README's critical services in `-Keep`), Harden once more, Users `-Apply` and Update `-Apply` inside each one,
-and saves the image's own scoring report at every stage. `images/only.txt` (or the `only` input) picks the images.
-If Windows freezes while starting, the VM is reset, and then restarted with one CPU.
+    .\Update.ps1                       # preview, start here
+    .\Update.ps1 -Apply -SkipWindows   # only the apps, asks before each one
+    .\Update.ps1 -Apply                # Windows updates too: slow, take a snapshot first
 
-**Internet:** the VM has none of its own, because the images carry planted malware. Only for the update step it gets
-one way out: a proxy on the runner that passes requests to Microsoft and Mozilla and refuses everything else
-(`images/update-proxy.conf`). The step checks this first and installs nothing if any other site answers.
-The `updates` input turns the step off (`no`) or runs nothing else (`only`). It can add two hours.
+`tests/run-update.ps1` tests it on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
+Windows updates it installs only Defender's own, because the others need a restart.
+
+## Linux: `scripts/ccp-script.sh`
+
+A bug-fixed copy of [property-of-the-ccp](https://github.com/AtiqAhmedAhmedAhmedAhmedAhmed/property-of-the-ccp)
+(commit 30c06dc, MIT, see `scripts/ccp-script.LICENSE`) for Linux Mint 21, Debian 12 and Ubuntu 22.04/24.04.
+
+**Practice only.** The fixes were written with AI assistance and the original is by someone else.
+The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in competition rounds.
+
+    sudo bash scripts/ccp-script.sh --audit     # changes nothing, start here
+    sudo bash scripts/ccp-script.sh --apply     # asks before each change
+    sudo bash scripts/ccp-script.sh --undo RUN_ID
+
+It reads the README on the Desktop. Check the lists it prints before you answer the first question: they decide which
+accounts, services and programs are protected. If it misreads something, write the lists yourself and add `--config FILE`:
+
+    AUTHORIZED_ADMINS="alice dave"
+    AUTHORIZED_USERS="bob carol"
+    CRITICAL_SERVICES="ssh apache2 samba"
+    REQUIRED_SOFTWARE="nmap"          # must stay, although it looks forbidden
+    EXTRA_PORTS="8080/tcp"            # must stay open in the firewall
+
+An empty list means "not known": then no account is offered for deletion and no service for stopping. Write `none` if the
+README really names none. Next to a question you see what the README says about it. "Kept, the README says ...": the sentence is
+clear, nothing is asked. "The README mentions it: ...": you decide, the script does not understand every sentence. Before
+the firewall question it lists the programs that could not be reached any more: compare these ports with the README. Sign in from a second terminal before you close the first one.
+
+`tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
+Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with
+systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered: a real
+desktop session and `dist-upgrade`.
+
+## Linux: `scripts/ccp-evidence.py`
+
+Collects evidence for forensics questions and "secure this system" challenges, such as Boeing-themed practice
+images. It fixes nothing and does not claim to know the answers: it prints what it finds, and you decide.
+Needs only Python 3.8 or newer. **Practice only**, for the same reason as above.
+
+    sudo python3 scripts/ccp-evidence.py                          # everything
+    sudo python3 scripts/ccp-evidence.py --only questions,files   # sections: questions files programs system hashes
+    sudo python3 scripts/ccp-evidence.py --wordlist rockyou.txt   # words to try on the hashes it finds
+    sudo python3 scripts/ccp-evidence.py --out report.txt         # also save the report
+
+Run it **before** `ccp-script.sh --apply`, which can remove evidence. It opens files for reading only, starts no
+other program (so it never runs anything it finds) and skips the folders of scoring software. The report can contain
+passwords and typed commands from the image, so treat it as private.
+
+It cannot tell you what a program *does*: a predictable code, a missing permission check or a MITRE ATT&CK number
+still needs a person to try the program and think. Settings that are merely weak are the job of `ccp-script.sh --audit`.
+
+`python3 tests/linux/evidence.py` plants a fake disk in a temporary folder and checks the report. It needs no root
+rights or Docker. Not covered: a complete desktop installation, where more harmless files will be listed.
+
+## FreeBSD 14: `scripts/ccp-freebsd.sh`
+
+The same idea for FreeBSD, written from scratch in plain `sh` for FreeBSD's own tools (pw, pf, sysrc,
+login.conf, pkg). The Linux script does not run there. **Practice only**, for the same reason.
+
+    sh scripts/ccp-freebsd.sh --audit           # as root; changes nothing, start here
+    sh scripts/ccp-freebsd.sh --apply           # asks before each change
+    sh scripts/ccp-freebsd.sh --undo RUN_ID
+
+It does not take the lists from the README by itself: type them when asked, or use `--config FILE` with the same lines
+as above. Here too an empty list means "not known" and `none` means nobody. `CRITICAL_SERVICES` may also name the server's
+own programs (the name of their start script): their files, account and ports are then left alone.
+
+If you add `--readme FILE` (plain text or HTML; without it the script looks in the home folders), the script shows what the README
+says next to the question, for example about a file it wants to delete. It does not understand the sentence, you decide.
+Before the firewall question it lists what listens now and would be closed: compare that with your README.
+
+It has no desktop or browser section. Settings of MySQL, PostgreSQL, Redis and NFS are only reported, not changed.
+`tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `scripts/ccp-script.sh` is based on someone else's MIT-licensed work and
+keeps the original author's copyright notice in [scripts/ccp-script.LICENSE](scripts/ccp-script.LICENSE).

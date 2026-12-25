@@ -2,8 +2,7 @@ name: Windows script test
 
 on:
   push:
-    branches: [main, image-test]
-    paths: ['scripts/**', 'tests/**', '.github/workflows/windows-script-test.yml']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,8 +10,8 @@ permissions:
 
 jobs:
   update:
-    # Update.ps1 with old Mozilla programs, on the open internet of a throwaway VM. It installs no Windows updates here
-    # (they need a restart); the practice images do that.
+    # Update.ps1 with old Mozilla programs, on the open internet of a throwaway VM. Of the Windows
+    # updates it installs only Defender's own here, because the others need a restart.
     strategy:
       fail-fast: false
       matrix:
@@ -30,23 +29,6 @@ jobs:
         if: always()
         with:
           name: update-reports-${{ matrix.os }}
-          path: out/
-
-  ssh:
-    # A real SSH server must still let the right people in after Harden and Cleanup.
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Sign in over SSH before and after the scripts
-        shell: powershell
-        run: |
-          Set-ExecutionPolicy -Scope Process Bypass -Force
-          .\tests\run-ssh.ps1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ssh-reports
           path: out/
 
   test:
@@ -73,8 +55,6 @@ jobs:
       - name: Plant vulnerabilities
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
-          New-Item -ItemType Directory -Force out | Out-Null
-          reg export HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc out\mpssvc-stock.reg /y | Out-Null   # what Harden must restore
           .\tests\plant.ps1
           $global:LASTEXITCODE = 0
 
@@ -96,7 +76,7 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           .\tests\snapshot.ps1 -Out out\snap-pre-dry.txt
-          & .\scripts\Harden.ps1 -DryRun -MinPasswordLength 10 6>&1 | Tee-Object -FilePath out\harden-dryrun.txt | Out-Null
+          & .\scripts\Harden.ps1 -DryRun 6>&1 | Tee-Object -FilePath out\harden-dryrun.txt | Out-Null
           .\tests\snapshot.ps1 -Out out\snap-post-dry.txt
           "dry-run lines: $(@(Get-Content out\harden-dryrun.txt | Where-Object { $_ -match 'would' }).Count)"
           $global:LASTEXITCODE = 0
@@ -105,14 +85,18 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           # README-style headers, pasted as-is (Users.ps1 must understand them)
-          # README-style list with the traps seen on real practice images: a section title, notes inside the list,
-          # a name followed by a comment, a comment split over two lines, and a renamed user (stanley.stevenson / mr.stevenson).
-          "Authorized Administrators and Users`r`n`r`n    (the names listed here are logon names - Ian)`r`n`r`nAuthorized Administrators:`r`n$env:USERNAME (you)`r`n`tpassword: not-a-real-password`r`nmlee`r`n`tpassword: also-not-real`r`n`t(I had to change it again - Ian)`r`nAuthorized Users:`r`nakim`r`nbwong`r`ncarol (Hey, that is not your real name?`r`nAlso, didn't you already get an image? - Ian)`r`nstanley.stevenson" | Set-Content tests\users.txt
+          "Authorized Administrators:`r`n$env:USERNAME (you)`r`n`tpassword: not-a-real-password`r`nmlee`r`n`tpassword: also-not-real`r`nzadmin`r`nAuthorized Users:`r`nakim`r`nbwong`r`n- carol`r`nmlee`r`nsvcacct`r`na-name-that-is-much-too-long`r`nCritical Services:`r`nRDP`r`n[group Finance]`r`nakim`r`n[group Auditors]`r`nmlee" | Set-Content tests\users.txt
           .\tests\snapshot.ps1 -Out out\snap-pre-users.txt
           .\tests\run-users.ps1 6>&1 | Tee-Object -FilePath out\users-dryrun.txt
           .\tests\run-users.ps1 -Roles 6>&1 | Tee-Object -FilePath out\users-roles.txt
           .\tests\snapshot.ps1 -Out out\snap-post-users.txt
           .\tests\run-users.ps1 -Apply 6>&1 | Tee-Object -FilePath out\users-apply.txt
+          .\tests\run-users.ps1 6>&1 | Tee-Object -FilePath out\users-after.txt   # must find nothing more to do
+          $global:LASTEXITCODE = 0
+
+      - name: 32-bit PowerShell must be refused
+        run: |
+          foreach ($s in 'Harden.ps1','Audit.ps1') { & "$env:windir\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File ".\scripts\$s" $(if ($s -eq 'Harden.ps1') { '-DryRun' } else { '-Quick' }) | Select-Object -First 3; "$s exit $LASTEXITCODE" | Add-Content out\x86.txt }
           $global:LASTEXITCODE = 0
 
       - name: Harden.ps1
@@ -124,15 +108,19 @@ jobs:
       - name: Harden.ps1 again with -ExploitProtection (should not redo work)
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
-          # The New York Times image: the firewall service's settings overwritten with nonsense. The second run must rebuild them.
-          $m = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
-          foreach ($v in @('ImagePath','ExpandString','i forgot'), @('Type','DWord',0x6767676), @('ErrorControl','DWord',0x67), @('ObjectName','String','ME'), @('DisplayName','String','????'), @('RequiredPrivileges','MultiString',@('idk')), @('DependOnService','MultiString',@('spooler'))) { New-ItemProperty $m -Name $v[0] -PropertyType $v[1] -Value $v[2] -Force | Out-Null }
-          # ... and the Event Log's registry key closed to everyone but SYSTEM
-          $ev = 'SYSTEM\CurrentControlSet\Services\EventLog'
-          "$((Get-Acl "HKLM:\$ev").Sddl)`r`n$((Get-Acl "HKLM:\$ev\Security").Sddl)`r`n$((Get-Acl "HKLM:\$ev\System").Sddl)" | Set-Content out\evkey-stock.txt
-          $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ev, 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions')
-          $acl = New-Object Security.AccessControl.RegistrySecurity; $acl.SetSecurityDescriptorSddlForm('D:PAI(A;CI;KA;;;SY)', 'Access'); $k.SetAccessControl($acl); $k.Close()
           & .\scripts\Harden.ps1 -ExploitProtection -SkipFeatures 6>&1 | Tee-Object -FilePath out\harden-2.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 domain-controller DNS block, run on this DNS server
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\dns-block.ps1 6>&1 | Tee-Object -FilePath out\dns-block.txt
+          $global:LASTEXITCODE = 0
+
+      - name: Harden.ps1 Defender block, with a pretend Defender that is stopped
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\defender-block.ps1 6>&1 | Tee-Object -FilePath out\defender-block.txt
           $global:LASTEXITCODE = 0
 
       - name: Audit.ps1 after (-Quick)
@@ -141,22 +129,16 @@ jobs:
           & .\scripts\Audit.ps1 -Quick 6>&1 | Tee-Object -FilePath out\audit-after.txt | Select-String '^\[!\]'
           $global:LASTEXITCODE = 0
 
-      - name: Cleanup.ps1 preview, apply, then undo everything
-        run: |
-          Set-ExecutionPolicy -Scope Process Bypass -Force
-          .\tests\run-cleanup.ps1
-          $global:LASTEXITCODE = 0
-
       - name: Verify
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
-          reg export HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc out\mpssvc-after.reg /y | Out-Null
-          $ev = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
-          "$((Get-Acl $ev).Sddl)`r`n$((Get-Acl "$ev\Security").Sddl)`r`n$((Get-Acl "$ev\System").Sddl)" | Set-Content out\evkey-after.txt
-          # What a clean Server 2022 has, to compare a sabotaged firewall with
-          & { function A([string]$k, [int]$d) { $a = Get-Acl "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue; "ACL $k $($a.Sddl)"; if ($d -gt 0) { Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\$k" -ErrorAction SilentlyContinue | ForEach-Object { A "$k\$($_.PSChildName)" ($d - 1) } } }
-              A 'Services\MpsSvc' 2; A 'Services\SharedAccess' 4; A 'Services\BFE' 1; A 'Services\mpsdrv' 1 } | Set-Content out\stock-acl.txt
           .\tests\verify.ps1
+
+      - name: Undo both Harden runs and compare with the values from before
+        if: success() || failure()
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\undo.ps1
 
       - name: Collect Desktop reports and backups
         if: always()

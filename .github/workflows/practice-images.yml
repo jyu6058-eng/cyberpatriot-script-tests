@@ -4,13 +4,10 @@ name: Practice image test
 # Linux runner, then runs Audit -> Harden -> reboot -> Audit -> Cleanup -> Users -> Update
 # inside each one and saves the image's own scoring report at every stage.
 on:
-  push:
-    branches: [image-test]
-    paths: ['images/**', 'scripts/**', '.github/workflows/practice-images.yml']
   workflow_dispatch:
     inputs:
       only:
-        description: 'Comma-separated image keys to run (blank = all)'
+        description: 'Comma-separated image keys to run, such as town-of-salem (blank = none)'
         required: false
         default: ''
       updates:
@@ -154,12 +151,12 @@ jobs:
           UPDATES: ${{ inputs.updates || 'yes' }}
           ONLY: ${{ inputs.only }}
           PULL_PATHS: ${{ inputs.pull }}
-        run: bash images/run-image.sh
+        run: bash windows-server-2022/images/run-image.sh
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: image-${{ matrix.key }}
-          path: out/${{ matrix.key }}
+          path: windows-server-2022/out/${{ matrix.key }}
           if-no-files-found: warn
