@@ -7450,6 +7450,34 @@ web_roots() {
   } | sed 's:/*$::' | grep -vxE '|/home|/srv|/var|/opt|/tmp|/usr|/root|/etc|/usr/share.*' | sort -u | awk 'NR == 1 || index($0, last "/") != 1 {print; last = $0}' | while IFS= read -r f; do [[ -d "$f" ]] && echo "$f"; done
 }
 
+web_shells() {
+  local ws_f
+  [ $# -gt 0 ] || return 0        # without a folder "find" would search the one this script was started from
+  # web_shells FOLDER...: pages that hand the input of a visitor to the system (PHP and JSP), one per line
+  # PHP: such a line, the name of a known web shell, a small page (under 3 kB) that takes input and runs commands,
+  # or a bigger one that knows at least four ways to run a command
+  { find "$@" -type f \( -iname '*.php*' -o -iname '*.phtml' -o -iname '*.phar' -o -iname '*.inc' \) -size -4000k -exec grep -lE '\$_(GET|POST|REQUEST|COOKIE)|base64_decode|gzinflate|str_rot13|p0wny|c99shell|r57shell|b374k|FilesMan|weevely' {} +
+    find "$@" -type f \( -iname '*.jsp' -o -iname '*.jspx' \) -exec grep -lE 'getRuntime|ProcessBuilder' {} +; } 2>/dev/null | sort -u | while IFS= read -r ws_f; do
+    LC_ALL=C awk '
+      { bytes += length($0) + 1; s = $0 }
+      s ~ /p0wny|c99shell|r57shell|b374k|FilesMan|WSO_VERSION|weevely|indoxploit/ { hit = 1 }
+      s ~ /\$_(GET|POST|REQUEST|COOKIE)/ {
+        input = 1
+        if (s ~ /(^|[^A-Za-z0-9_>:$])(eval|assert)[ \t]*\([ \t]*@?\$_/) hit = 1
+        if (s ~ /(^|[^A-Za-z0-9_>:$.\\])(shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)[ \t]*\([^;]*\$_(GET|POST|REQUEST|COOKIE)/) hit = 1
+        if (s ~ /([=(;{]|echo|print|return|<\?php)[ \t]*@?`[^`]*\$_(GET|POST|REQUEST|COOKIE)/) hit = 1
+        if (s ~ /\$_(GET|POST|REQUEST|COOKIE)\[[^]]+\][ \t]*\(/) hit = 1
+        if (s ~ /(^|[^A-Za-z0-9_>:$])\$[A-Za-z_]+[ \t]*\([ \t]*@?\$_(GET|POST|REQUEST|COOKIE)\[[^]]*\][ \t]*\)[ \t]*;/) hit = 1
+      }
+      s ~ /(^|[^A-Za-z0-9_>:$])(eval|assert)[ \t]*\([ \t]*@?(base64_decode|gzinflate|gzuncompress|str_rot13)/ { hit = 1 }
+      { while (match(s, /(^|[^A-Za-z0-9_>:$.\\])(shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)[ \t]*\(/)) {
+          w = substr(s, RSTART, RLENGTH); gsub(/[^a-z_]/, "", w); if (!(w in seen)) { seen[w] = 1; ways++ }; s = substr(s, RSTART + RLENGTH) } }
+      /getRuntime\(\)[ \t]*\.[ \t]*exec|ProcessBuilder/ { java = 1 }
+      /getParameter|getHeader|getInputStream/ { ask = 1 }
+      END { exit !(hit || (input && ways && bytes < 3000) || (input && ways >= 4) || (java && ask)) }' "$ws_f" && printf '%s\n' "$ws_f"
+  done
+}
+
 service_folders() {
   # Folders that web, file and FTP servers offer, and those of services that belong to no package, one per line
   local sf_dir sf_unit
@@ -8522,16 +8550,17 @@ sec_backdoors() {
   done < <((( ${#web_dirs[@]} == 0 )) || find "${web_dirs[@]}" -xdev -type f \( -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -name '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' \) -print 2>/dev/null | head -n 15)
 
   # 10. PHP webshells & exposed credential files in web folders
+  local ws java_dirs=()
+  mapfile -t java_dirs < <(ls -d /var/lib/tomcat*/webapps /opt/*tomcat*/webapps /usr/local/*tomcat*/webapps 2>/dev/null)
+  while IFS= read -r ws; do
+    [[ -n "$ws" ]] || continue
+    finding CRITICAL "Possible webshell (it runs commands of visitors): $ws"
+    if ask_yes_no "Delete possible webshell $ws (backed up first)?" destructive; then
+      backup_file "$ws"
+      rm -f "$ws" && finding FIXED "Removed $ws."
+    fi
+  done < <(web_shells "${web_dirs[@]}" "${java_dirs[@]}" | head -n 20)
   if (( ${#web_dirs[@]} > 0 )); then
-    local ws
-    while IFS= read -r ws; do
-      [[ -n "$ws" ]] || continue
-      finding CRITICAL "Possible PHP webshell: $ws"
-      if ask_yes_no "Delete possible PHP webshell $ws?" destructive; then
-        backup_file "$ws"
-        rm -f "$ws" && finding FIXED "Removed $ws."
-      fi
-    done < <(grep -rlE '(eval|assert)[[:space:]]*\(.*(base64_decode|gzinflate|str_rot13|\$_(GET|POST|REQUEST))|(shell_exec|passthru|system|proc_open)[[:space:]]*\(.*\$_(GET|POST|REQUEST)|(=|\(|;|\{|echo|print|return|<\?php|<\?=)[[:space:]]*@?`[^`]*\$_(GET|POST|REQUEST|COOKIE)|\$_(GET|POST|REQUEST|COOKIE)\[[^]]+\][[:space:]]*\(' "${web_dirs[@]}" --include='*.php*' --include='*.phtml' --include='*.phar' --include='*.inc' 2>/dev/null | head -n 20 || true)
     # A page that only shows phpinfo(): a small file, not a program that contains such a page
     while IFS= read -r ws; do
       [[ -n "$ws" ]] || continue

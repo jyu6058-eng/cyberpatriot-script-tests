@@ -915,7 +915,23 @@ noweb)   # a computer without any web folder, and things that packages create th
   check "no web folder: the folder the script was started from stays as it is" ls /root/desk/essay.bak '/root/desk/notes.txt~' /root/desk/info.php; check "...and is not reported" no out 'essay.bak|download this from the web server'
   check "a second name that cups gives its own program stays" ls /usr/lib/cups/backend/mdns /usr/lib/cups/backend/dnssd; check "...a foreign program beside it does not" no test -e /usr/lib/cups/backend/ipx
   check "Postfix that was never set up: said so" out 'INFO.*Postfix is installed, but was never set up'; check "...and no failed change" no out 'NOT \(fully\) fixed.*Postfix'
+  check "a search for web shells without a folder finds nothing in the start folder" test -z "$(source "$S"; echo '<?php system($_GET["c"]); ?>' > x.php; web_shells)"; rm -f x.php
   check "a foreign unit is listed once" test "$(grep -c 'Custom (non-packaged) systemd unit.*/zz.service' /tmp/out)" = 1
+  ;;
+webshells)   # pages that run commands of visitors, and real programs that only look a little like it
+  conf ssh; W=/var/www/html; mkdir -p $W/a $W/lib /var/lib/tomcat10/webapps/x /srv/orig
+  # the way of p0wny-shell: the input and the command are far apart, and it tries every way to run something
+  { echo '<?php'; for f in exec shell_exec system passthru popen proc_open; do echo "function r_$f(\$cmd) { if (function_exists('$f')) { \$o = $f(\$cmd); return \$o; } }"; done; for i in $(seq 90); do echo "// some text that makes the page as long as a real one, line $i"; done; echo 'if (isset($_GET["feature"])) { $cmd = $_POST["cmd"]; echo json_encode(r_exec($cmd)); } ?>'; } > $W/a/tool.php
+  printf '<?php\n$cmd = $_REQUEST["c"];\n$out = shell_exec($cmd);\necho $out;\n' > $W/small.php; echo '<?php @$f="sys"."tem"; $f($_POST["a"]); ?>' > $W/var.php; echo '<?php assert($_POST[1]);' > $W/as.phtml
+  echo '<%@ page import="java.io.*" %><% String c = request.getParameter("cmd"); Process p = Runtime.getRuntime().exec(c); %>' > /var/lib/tomcat10/webapps/x/up.jsp
+  # normal pages
+  { echo '<?php'; for i in $(seq 90); do echo "// a program that draws graphs with other programs, line $i of its long text"; done; echo '$fp = popen($path . " - ", "w"); $p = proc_open($path, $d, $pipes); fpassthru($fp); $id = $_GET["graph"];'; } > $W/lib/graph.php
+  echo '<?php assert(isset($_REQUEST["id"])); echo htmlspecialchars($_GET["q"]); $db->exec("DELETE FROM t WHERE id=" . (int) $_POST["id"]);' > $W/lib/form.php; echo '<?php echo exec("uptime"); ?>' > $W/lib/uptime.php
+  echo '<% out.print(Runtime.getRuntime().totalMemory()); out.print(request.getParameter("x")); %>' > /var/lib/tomcat10/webapps/x/mem.jsp; cp -r $W/lib /srv/orig/
+  run 'webshell' --apply --only backdoors
+  for f in $W/a/tool.php $W/small.php $W/var.php $W/as.phtml /var/lib/tomcat10/webapps/x/up.jsp; do check "web shell ${f##*/} is gone" no test -e "$f"; done
+  check "normal pages stay" ls $W/lib/graph.php $W/lib/form.php $W/lib/uptime.php /var/lib/tomcat10/webapps/x/mem.jsp; check "...and are not called web shells" no out 'webshell.*(graph|form|uptime|mem)\.'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo brings them back" ls $W/a/tool.php $W/small.php /var/lib/tomcat10/webapps/x/up.jsp
   ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
