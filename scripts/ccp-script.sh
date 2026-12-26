@@ -3412,7 +3412,12 @@ sec_users() {
       if ask_yes_no "Create missing authorized user '$u'? Check the spelling first!" destructive; then
         backup_file /etc/passwd; backup_file /etc/shadow; backup_file /etc/group
         # adduser refuses capitals and dots, useradd accepts them
-        adduser --disabled-password --gecos "" "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u" >/dev/null 2>&1
+        local add_err="" add_opt=()
+        if ! adduser --disabled-password --gecos "" "$u" >/dev/null 2>&1 && ! id "$u" >/dev/null 2>&1; then
+          # A group of that name without its user is left over, or was planted: the user gets it as the own group
+          getent group "$u" >/dev/null && add_opt=(-g "$u")
+          add_err="$(useradd -m -s /bin/bash "${add_opt[@]}" "$u" 2>&1)"
+        fi
         if id "$u" >/dev/null 2>&1; then
           finding FIXED "Created user $u (it has no password yet: 'passwd $u')."
           local first_pw
@@ -3421,7 +3426,7 @@ sec_users() {
             if printf '%s:%s\n' "$u" "$first_pw" | chpasswd 2>/dev/null; then finding FIXED "'$u' can sign in with the first password from the README."; else finding WARN "The system did not accept this password for '$u': set it with 'passwd $u'."; fi
           fi
         else
-          finding WARN "Could not create user $u: try 'useradd -m -s /bin/bash $u' to see the error."
+          finding WARN "Could not create user $u: $(tr '\n' ' ' <<< "${add_err:-no message}" | cut -c1-250)"
         fi
       fi
     fi
@@ -4693,7 +4698,7 @@ sec_permissions() {
     elif [[ ! "$sbin" =~ $known_suid ]]; then
       finding WARN "Unusual SUID/SGID on a packaged program (review): $sbin"
     fi
-  done < <(find "${mnt[@]}" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/snapd \) -prune -o -type f \( -perm -4000 -o -perm -2000 \) -print0 2>/dev/null | sort -zu || true)
+  done < <(find "${mnt[@]}" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/snapd -o -path "$WORK_DIR" \) -prune -o -type f \( -perm -4000 -o -perm -2000 \) -print0 2>/dev/null | sort -zu || true)
 
   # Dangerous Linux file capabilities (with setcap -r remediation)
   if command -v getcap >/dev/null 2>&1; then
@@ -4717,7 +4722,7 @@ sec_permissions() {
 
   # Orphaned files (-nouser / -nogroup) review
   local orph
-  orph="$(find "${mnt[@]}" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap \) -prune -o \( -nouser -o -nogroup \) -print 2>/dev/null | head -n 30 || true)"
+  orph="$(find "${mnt[@]}" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path "$WORK_DIR" \) -prune -o \( -nouser -o -nogroup \) -print 2>/dev/null | head -n 30 || true)"
   if [[ -n "$orph" ]]; then
     finding WARN "Orphaned files/dirs (-nouser or -nogroup) found (first 30):"
     printf '%s\n' "$orph" | sed 's/^/    /' | tee -a "$REPORT_FILE"
@@ -4739,6 +4744,16 @@ container_for() {
   # The running container that does the work of a service: container_for postfix
   command -v docker >/dev/null 2>&1 || return 1
   timeout 10 docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | grep -iE "(^|[^a-z])$1([^a-z]|\$)" | head -n 1
+}
+
+container_ports() {
+  # "caddy 443/tcp" for every port that the container of a critical service offers to the network
+  local s c
+  command -v docker >/dev/null 2>&1 || return 0
+  for s in $CRIT_NAMED; do
+    c="$(container_for "$s" | awk '{print $1}')"; [[ -n "$c" ]] || continue
+    timeout 10 docker port "$c" 2>/dev/null | sed -nE "s#^[0-9]+/(tcp|udp) -> (0\\.0\\.0\\.0|\\[?::\\]?):([0-9]+)\$#${s//[^A-Za-z0-9._-]/} \\3/\\1#p"
+  done | sort -u
 }
 
 sshd_ports() {
@@ -5045,7 +5060,7 @@ sec_firewall() {
   allow_ports+=" $EXTRA_PORTS"
   # Services on other ports than usual would be cut off
   local sp_name sp_port no_port="" sp_all
-  sp_all="$(service_ports)"
+  sp_all="$(service_ports; container_ports)"
   while read -r sp_name sp_port; do
     [[ -n "$sp_port" && " $allow_ports " != *" $sp_port "* ]] || continue
     allow_ports+=" $sp_port"
@@ -5053,6 +5068,8 @@ sec_firewall() {
   done <<< "$sp_all"
   for p in $CRIT_NAMED; do
     grep -qi "^${p//./\\.} " <<< "$sp_all" && continue
+    # (its container offers no port itself: another one, a proxy, stands in front of it)
+    [[ -n "$(container_for "$p")" ]] && continue
     for entry in "${SERVICE_CATALOG[@]}"; do
       IFS='|' read -r kw pkgs units ports tier <<< "$entry"
       in_list "${p,,}" "$kw $pkgs" && continue 2
@@ -5675,15 +5692,34 @@ container_weak_lines() {
 }
 
 compose_edit() {
-  # compose_edit FILE list|edit: settings of a compose file that give a container the whole computer
-  python3 - "$1" "$2" <<'PYEOF'
+  # compose_edit FILE list|services|edit [SERVICE]: settings of a compose file that give a container the whole computer
+  python3 - "$@" <<'PYEOF'
 import re, sys
 path, mode = sys.argv[1:3]
+only = sys.argv[3] if len(sys.argv) > 3 else None
 lines = open(path, encoding='utf-8', errors='surrogateescape').read().split('\n')
 out, hits, key, keyline = [], [], '', -1
 items = {}
+inside, depth, service, image, found = False, None, '', {}, []
+# These manage other containers or the network of the computer and do not work without such rights
+need = re.compile(r'(portainer|traefik|watchtower|ofelia|dockerapi|docker-?gen|nginx-proxy|cadvisor|dozzle|diun|autoheal|socket-?proxy|gitlab-runner|act_runner|netfilter|fail2ban|crowdsec|wireguard|openvpn|tailscale|netdata|yacht|dockge)', re.I)
+for l in lines:
+    m = re.match(r'^(\s*)([A-Za-z0-9._-]+):\s*(\S*)', l)
+    if re.match(r'^\S', l) and not l.startswith('#'): inside, depth = l.startswith('services:'), None
+    elif inside and m:
+        if depth is None: depth = len(m.group(1))
+        if len(m.group(1)) == depth: service = m.group(2)
+        elif m.group(2) == 'image' and service not in image: image[service] = m.group(3).strip('"\'')
+inside, depth, service = False, None, ''
 for i, l in enumerate(lines):
     s = l.split(' #')[0].rstrip()
+    m = re.match(r'^(\s*)([A-Za-z0-9._-]+):', l)
+    if re.match(r'^\S', l) and not l.startswith('#'): inside, depth, service = l.startswith('services:'), None, ''
+    elif inside and m:
+        if depth is None: depth = len(m.group(1))
+        if len(m.group(1)) == depth: service = m.group(2)
+    if not service or (only is not None and service != only) or need.search(service) or need.search(image.get(service, '')):
+        out.append(l); key = ''; continue
     m = re.match(r'^\s*([A-Za-z_-]+):\s*$', s)
     if m:
         key, keyline = m.group(1), i
@@ -5703,19 +5739,22 @@ for i, l in enumerate(lines):
             new = re.sub(r'^(\s*)', r'\1# DISABLED-BY-CCP: ', l, count=1); items[keyline][1] += 1
     if new != l:
         hits.append((i + 1, l.strip()))
+        if service not in found: found.append(service)
     out.append(new)
 for k, (n, gone) in items.items():      # a list without entries is an error
     if n == gone and gone:
         out[k] = re.sub(r'^(\s*)', r'\1# DISABLED-BY-CCP: ', out[k], count=1)
 if mode == 'list':
     print('\n'.join('%d: %s' % h for h in hits))
+elif mode == 'services':
+    print('\n'.join(found))
 elif hits:
     open(path, 'w', encoding='utf-8', errors='surrogateescape').write('\n'.join(out))
 PYEOF
 }
 
 check_compose_files() {
-  local f hits running c names=()
+  local f hits running c svc good bad names=()
   while IFS= read -r f; do
     [[ -f "$f" && ! "$f" =~ $SCORING_REGEX ]] || continue
     hits="$(compose_edit "$f" list 2>/dev/null)"
@@ -5724,25 +5763,29 @@ check_compose_files() {
     readme_about "$f" "$(basename "$(dirname "$f")")"; [[ -n "$README_SAYS" ]] && finding WARN "The README says: $README_SAYS"
     if ask_yes_no "Take these lines out of $f (backed up first; n if the README or the program needs them, for example Portainer or Traefik)?" destructive; then
       backup_file "$f"
-      names=(); running=""
-      if command -v docker >/dev/null 2>&1; then
-        running="$(cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" ps -q 2>/dev/null)"
+      # One service after the other: one that does not start without its rights must not keep the others from being repaired
+      good=""; bad=""
+      while IFS= read -r svc; do
+        [[ -n "$svc" ]] || continue
+        cat "$f" > "$WORK_DIR/.compose"
+        compose_edit "$f" edit "$svc" || EDIT_ERR=1
+        command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 || { good+=" $svc"; continue; }
+        names=(); running="$(cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" ps -q "$svc" 2>/dev/null)"
         while IFS= read -r c; do [[ -n "$c" ]] && names+=("$(docker inspect -f '{{.Name}}' "$c" 2>/dev/null | tr -d /)"); done <<< "$running"
-      fi
-      compose_edit "$f" edit || EDIT_ERR=1
-      if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && ! (cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" config -q) >/dev/null 2>&1; then
-        restore_backup "$f"; finding WARN "Docker does not accept $f without these lines, so it is as it was before. Edit it by hand."; continue
-      fi
-      if (( ${#names[@]} > 0 )); then
-        if (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --pull never) >/dev/null 2>&1 </dev/null && container_ok "${names[@]}"; then
-          finding FIXED "The containers of $f run without these rights."
+        if ! (cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" config -q) >/dev/null 2>&1; then
+          cat "$WORK_DIR/.compose" > "$f"; bad+=" $svc"
+        elif (( ${#names[@]} == 0 )); then good+=" $svc"
+        elif (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$svc") >/dev/null 2>&1 </dev/null && container_ok "${names[@]}"; then good+=" $svc"
         else
-          restore_backup "$f"; (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --pull never) >/dev/null 2>&1 </dev/null
-          finding WARN "The containers did not start without these rights, so $f is as it was before."
+          cat "$WORK_DIR/.compose" > "$f"; bad+=" $svc"
+          (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$svc") >/dev/null 2>&1 </dev/null
         fi
-      else finding FIXED "Took these rights out of $f (its containers do not run now)."; fi
+      done <<< "$(compose_edit "$f" services 2>/dev/null)"
+      rm -f "$WORK_DIR/.compose"
+      [[ -n "$good" ]] && finding FIXED "These services of $f have no such rights any more:$good"
+      [[ -n "$bad" ]] && finding WARN "These services of $f did not start without their rights and keep them:$bad"
     fi
-  done < <(find /opt /srv /home /root /var/www /etc -xdev -maxdepth 6 \( -name node_modules -o -name .cache -o -name containerd \) -prune -o -type f \( -iname 'docker-compose*.y*ml' -o -iname 'compose*.y*ml' \) -size -200k -print 2>/dev/null | head -n 20)
+  done < <(find /opt /srv /home /root /var/www /etc -xdev -maxdepth 6 \( -name node_modules -o -name .cache -o -name containerd -o -path "$WORK_DIR" \) -prune -o -type f \( -iname 'docker-compose*.y*ml' -o -iname 'compose*.y*ml' \) -size -200k -print 2>/dev/null | head -n 20)
 }
 
 check_env_files() {
@@ -7387,7 +7430,7 @@ sec_software() {
       rm -f -- "$loose" && finding FIXED "Removed loose file $loose."
     fi
   done < <(find "${loose_roots[@]}" -xdev -maxdepth 4 \
-    \( -path '/srv/ftp' -o -path '/var/ftp' -o -ipath '*cyberpatriot*' -o -name '.cache' -o -name '.mozilla' \) -prune -o \
+    \( -path "$WORK_DIR" -o -path '/srv/ftp' -o -path '/var/ftp' -o -ipath '*cyberpatriot*' -o -name '.cache' -o -name '.mozilla' \) -prune -o \
     -type f \( \
       -iname 'nc' -o -iname 'ncat' -o -iname 'netcat' -o -iname 'nmap' -o -iname 'john' \
       -o -iname 'hydra' -o -iname 'hashcat*' -o -iname 'msfconsole' -o -iname 'msfvenom' \
@@ -9885,6 +9928,47 @@ sys.exit(bad)
 PYEOF
 }
 
+locked_files() {
+  # Every file and folder with an immutable or append-only flag in the usual places, one per line (chattr +i, chattr +a).
+  # Without lsattr: a practice image can replace that program too
+  command -v python3 >/dev/null 2>&1 || return 0
+  timeout 60 python3 -I - 2>/dev/null <<'PYEOF'
+import array, fcntl, os, stat, struct
+get = 0x80086601 if struct.calcsize('l') == 8 else 0x80046601
+skip = {'/var/lib/docker', '/var/lib/containerd', '/var/lib/snapd', '/usr/share', '/usr/include', '/usr/src', '/usr/lib/modules', '/usr/lib/firmware', '/var/log/journal', '/var/lib/dpkg', '/var/cache', '/root/cp-super'}
+names = {'node_modules', '.git', '.cache', '__pycache__', 'site-packages', 'dist-packages'}
+def look(p):
+    try:
+        m = os.lstat(p).st_mode
+        if not (stat.S_ISREG(m) or stat.S_ISDIR(m)): return
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            b = array.array('l', [0]); fcntl.ioctl(fd, get, b, True)
+        finally: os.close(fd)
+        if b[0] & 0x30: print(p, flush=True)
+    except (OSError, UnicodeError): pass
+for top in ('/etc', '/opt', '/srv', '/home', '/root', '/boot', '/var', '/usr'):
+    if not os.path.isdir(top) or os.path.islink(top): continue
+    for d, ds, fs in os.walk(top):
+        ds[:] = [x for x in ds if os.path.join(d, x) not in skip and x not in names and not os.path.ismount(os.path.join(d, x))]
+        look(d)
+        for f in fs: look(os.path.join(d, f))
+PYEOF
+}
+
+check_locked_files() {
+  # What is protected like this cannot be repaired, not even by root: so this comes before everything else
+  local f files=()
+  while IFS= read -r f; do [[ -n "$f" && ! "$f" =~ $SCORING_REGEX && "$f" != "$WORK_DIR"* ]] && files+=("$f"); done < <(locked_files)
+  (( ${#files[@]} > 0 )) || return 0
+  finding CRITICAL "${#files[@]} file(s) or folder(s) are protected against every change, also against root (chattr +i or +a):"
+  printf '    %s\n' "${files[@]:0:40}" | tee -a "$REPORT_FILE"
+  if ask_yes_no "Take this protection away from all of them (their content stays as it is; n if you or the README set it)?" destructive; then
+    own_flags -ia "${files[@]}" || EDIT_ERR=1
+    finding FIXED "These files and folders can be repaired now."
+  fi
+}
+
 check_account_hooks() {
   # Programs that Linux starts by itself when an account is made or deleted
   local line f
@@ -9968,6 +10052,7 @@ run_sections() {
   [[ "$MODE" == apply && -z "$RAN_BEFORE" ]] && RAN_BEFORE="$(running_services)"
   [[ "$MODE" == apply && -z "$BOXES_BEFORE" ]] && BOXES_BEFORE="$(running_containers)"
   check_own_tools
+  check_locked_files
   for entry in "${SECTIONS[@]}"; do
     IFS='|' read -r id title fn <<< "$entry"
     in_list "$id" "$DONE_SECTIONS" && continue

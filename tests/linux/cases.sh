@@ -935,6 +935,41 @@ webshells)   # pages that run commands of visitors, and real programs that only 
   check "normal pages stay" ls $W/lib/graph.php $W/lib/form.php $W/lib/uptime.php $W/lib/tool.phar /var/lib/tomcat10/webapps/x/mem.jsp; check "...and are not called web shells" no out 'webshell.*(graph|form|uptime|mem|lib/tool)\.'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo brings them back" ls $W/a/tool.php $W/small.php /var/lib/tomcat10/webapps/x/up.jsp
   ;;
+boxes)   # what Gemstones and Potato Kingdom showed: files that nobody can change, a user whose group is left over, containers
+  conf "ssh"; sed -i 's/^AUTHORIZED_USERS=.*/AUTHORIZED_USERS="bob carl"/' /root/t.conf; groupadd -g 1500 carl
+  mkdir -p "/opt/vault/my data"; printf 'services:\n  web:\n    image: x\n    privileged: true\n' > /opt/vault/docker-compose.yml; echo 'x = 1' > "/opt/vault/my data/php.ini"; echo log > /opt/vault/log; chmod 666 /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini"
+  chattr +i /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini"; chattr +a /opt/vault/log
+  check "(plant) even root cannot change them" no sh -c 'echo y >> /opt/vault/docker-compose.yml'
+  bash "$S" --no-color --config /root/t.conf --audit --only permissions > /tmp/out 2>&1; check "protected files are listed" out '^ +/opt/vault/my data/php.ini'; check "...an audit does not change them" sh -c 'lsattr -d /opt/vault/docker-compose.yml | grep -q "i.* "'
+  run '.' --apply --only users,permissions,apps
+  check "the protection is gone" sh -c '! lsattr -d /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini" /opt/vault/log | cut -d" " -f1 | grep -q "[ia]"'; check "...and what it protected is repaired" test "$(stat -c %a /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini" | tr '\n' ' ')" = "644 644 "
+  check "...also inside of the file" grep -q 'privileged: false' /opt/vault/docker-compose.yml; check "no change failed" no out 'NOT \(fully\)'
+  check "the copies in the backup are left alone" sh -c "grep -rq 'privileged: true' /root/cp-super/backups/$(last_run)/opt/vault/docker-compose.yml"; check "...and not reported" no out '(HIGH|CRITICAL|WARN).*cp-super/backups'
+  check "a user is made although the group is there" test "$(id -gn carl)" = carl
+  # Docker as a stand-in: "net" does not start without its rights
+  load; MODE=apply; CRIT_NAMED="Caddy vault mysql"; ask_yes_no() { echo "? $1" >> /tmp/asked; return 0; }; sleep() { :; }
+  mkdir -p /opt/mail; printf 'services:\n    db:\n      image: mariadb\n      privileged: true\n    net:\n      image: some/net\n      privileged: true\n    netfilter-mail:\n      image: some/filter\n      privileged: true\n    agent:\n      image: portainer/agent\n      volumes:\n        - /var/run/docker.sock:/var/run/docker.sock\n    app:\n      image: app\n      cap_add:\n        - SYS_ADMIN\n        - NET_ADMIN\nx-other:\n  privileged: true\n' > /opt/mail/docker-compose.yml; cp /opt/mail/docker-compose.yml /root/mail.yml
+  cat > /usr/local/bin/docker <<'D'
+#!/bin/bash
+f=/opt/mail/docker-compose.yml
+case "$*" in
+  "ps --format {{.Names}} {{.Image}}") printf 'proxy-caddy-1 caddy:2\nvault-1 some/vault\nmysql-1 mysql:8\n' ;;
+  "port proxy-caddy-1") printf '80/tcp -> 0.0.0.0:80\n443/tcp -> 0.0.0.0:443\n443/tcp -> [::]:443\n443/udp -> [::]:8443\n' ;;
+  "port mysql-1") echo '3306/tcp -> 127.0.0.1:3306' ;;
+  "compose version"|compose*" config "*|compose*" up "*) ;;
+  compose*" ps -q "*) echo "id-${!#}" ;;
+  "inspect -f {{.Name}} "*) echo "/${!#}" ;;
+  inspect*State*) if [[ "${!#}" == id-net ]] && ! sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'; then echo 'run=false,loop=true,health=none'; else echo 'run=true,loop=false,health=none'; fi ;;
+esac
+D
+  chmod 755 /usr/local/bin/docker; hash -r
+  check "ports of a critical container" test "$(container_ports | tr '\n' ' ')" = "Caddy 443/tcp Caddy 80/tcp Caddy 8443/udp "
+  rm -rf /opt/vault; check_compose_files > /tmp/out 2>&1; f=/opt/mail/docker-compose.yml
+  check "the database loses its rights" sh -c "sed -n '/db:/,/net:/p' $f | grep -q 'privileged: false'"; check "...the application too, but keeps the harmless one" sh -c "grep -q '# DISABLED-BY-CCP: - SYS_ADMIN' $f && grep -q '^        - NET_ADMIN' $f"
+  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*did not start without their rights.*: net$'
+  check "a packet filter and an agent for Docker are left alone" sh -c "sed -n '/netfilter-mail:/,/agent:/p' $f | grep -q 'privileged: true' && grep -q '^        - /var/run/docker.sock' $f"; check "FIXED names the others" out 'FIXED.*: db app$'
+  bash "$S" --undo "$RUN_ID" --no-color </dev/null >/dev/null 2>&1; check "--undo: the file is back" cmp -s $f /root/mail.yml
+  ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
   printf 'services:\n  a:\n    image: x\n    privileged: true\n    cap_drop:\n      - ALL\n    cap_add: ["NET_ADMIN"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - ./data:/data\n' > /opt/bots/docker-compose.yml
