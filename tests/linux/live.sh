@@ -248,10 +248,10 @@ loop)     # Filebeat -> Logstash -> system log -> Filebeat, played by two small 
   # like the real pair: for each new line of the log, one error that repeats the line
   printf '#!/bin/bash\ntail -n 0 -F /var/log/syslog 2>/dev/null | while IFS= read -r l; do echo "WARN could not index: ${l:0:300}"; done\n' > /opt/ls.sh; chmod 755 /opt/ls.sh
   printf '[Service]\nExecStart=/opt/ls.sh\nSyslogIdentifier=logstash\n' > /etc/systemd/system/logstash.service; systemctl daemon-reload; systemctl enable --now rsyslog; systemctl start logstash; sleep 2
-  size() { stat -c %s /var/log/syslog; }; for i in $(seq 40); do logger -t test "first message $i, long enough to look like a real one: $(printf 'x%.0s' $(seq 150))"; done; sleep 4; a=$(size); sleep 4; b=$(size); check "(plant) the log grows without end ($(( (b - a) / 4 )) bytes a second)" test $((b - a)) -gt 20000
-  run 'Leave the messages' --apply --only logging; check "the circle is named" out 'around in a circle'; sleep 2; a=$(size); logger -t test "second message"; sleep 5; b=$(size); check "the log does not grow any more ($((b - a)) bytes)" test $((b - a)) -lt 5000
+  size() { stat -c %s /var/log/syslog; }; for i in $(seq 40); do logger -t test "first message $i, long enough to look like a real one: $(printf 'x%.0s' $(seq 150))"; done; sleep 4; a=$(size); sleep 4; b=$(size); check "(plant) the log grows without end ($(( (b - a) / 4 )) bytes a second)" test $((b - a)) -gt 1500
+  run 'Leave the messages' --apply --only logging; check "the circle is named" out 'around in a circle'; sleep 2; a=$(size); logger -t test "second message"; sleep 5; b=$(size); check "the log does not grow any more ($((b - a)) bytes)" test $((b - a)) -lt 500
   check "...other messages still arrive" grep -q 'second message' /var/log/syslog; check "...Logstash still runs, its messages are in the journal" sh -c 'systemctl is-active -q logstash && journalctl -u logstash -n 5 | grep -q "could not index.*second message"'
-  systemctl restart rsyslog; logger -t test "third message"; sleep 4; a=$(size); sleep 4; check "...also after a restart of the log service" test $(( $(size) - a )) -lt 5000; systemctl stop logstash
+  systemctl restart rsyslog; logger -t test "third message"; sleep 4; a=$(size); sleep 4; check "...also after a restart of the log service" test $(( $(size) - a )) -lt 500; systemctl stop logstash
   ;;
 *) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
 esac
