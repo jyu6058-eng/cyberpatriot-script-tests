@@ -970,6 +970,42 @@ D
   check "a packet filter and an agent for Docker are left alone" sh -c "sed -n '/netfilter-mail:/,/agent:/p' $f | grep -q 'privileged: true' && grep -q '^        - /var/run/docker.sock' $f"; check "FIXED names the others" out 'FIXED.*: db app$'
   bash "$S" --undo "$RUN_ID" --no-color </dev/null >/dev/null 2>&1; check "--undo: the file is back" cmp -s $f /root/mail.yml
   ;;
+gaps)   # more of Gemstones and Potato Kingdom: each problem next to something normal that looks like it
+  conf "ssh docker"
+  # root's jobs that open the password files again every minute; a packaged job (as Google Chrome has it) that decodes its own key
+  printf '* * * * * chmod 777 /etc/shadow\n*/5 * * * * chmod -R a+rw /etc/sudoers.d\n0 3 * * * chmod 640 /var/log/app.log\n0 4 * * * chmod 755 /usr/local/bin/x\n' > /var/spool/cron/crontabs/root
+  mkdir -p /opt/chrome/cron; printf '#!/bin/sh\necho "$PGP_KEY_DATA" | base64 -d > "$GPG_FILE.tmp"\n' > /opt/chrome/cron/chrome; ln -s /opt/chrome/cron/chrome /etc/cron.daily/chrome; for f in /opt/chrome/cron/chrome /etc/cron.daily/chrome; do echo $f >> /var/lib/dpkg/info/sudo.list; done; echo "$(md5sum /opt/chrome/cron/chrome | cut -d' ' -f1)  opt/chrome/cron/chrome" >> /var/lib/dpkg/info/sudo.md5sums
+  mkdir -p /etc/NetworkManager/dispatcher.d; printf '#!/bin/bash\n[ "$2" = up ] || exit 0\nnohup hspa -lnp 1293 & /bin/sh\nssh -fNL 8080:localhost:80 backup\n' > /etc/NetworkManager/dispatcher.d/50-security; chmod 755 /etc/NetworkManager/dispatcher.d/50-security
+  # search paths, terminals, modules
+  sed -i '/^ENV_SUPATH/d;/^ENV_PATH/d;/^TTYPERM/d;/^SYSLOG_SU_ENAB/d' /etc/login.defs; printf 'ENV_SUPATH\tPATH=/usr/local/sbin:/usr/local/bin:/tmp:/usr/sbin:/usr/bin:/sbin:/bin\nENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin\nTTYPERM\t\t0666\nSYSLOG_SU_ENAB\tno\n' >> /etc/login.defs
+  echo 'PATH="/usr/local/sbin:/usr/local/bin:.:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' > /etc/environment; printf 'lp\ncramfs\n' > /etc/modules-load.d/x.conf
+  run '.' --apply --only passwords,backdoors
+  check "root's jobs do not open the password files any more" no grep -qE '^[^#]*chmod (777|-R a\+rw)' /var/spool/cron/crontabs/root; check "...normal jobs stay" test "$(grep -cE '^0 [34] .*chmod (640|755)' /var/spool/cron/crontabs/root)" = 2
+  check "a packaged job stays as it is" grep -q '^echo "$PGP_KEY_DATA" | base64 -d' /opt/chrome/cron/chrome; check "...and is not reported" no out 'cron.daily/chrome'
+  check "netcat under another name does not start any more" no grep -qE '^nohup hspa' /etc/NetworkManager/dispatcher.d/50-security; check "...an SSH tunnel does" grep -q '^ssh -fNL' /etc/NetworkManager/dispatcher.d/50-security
+  check "root's search path is clean" grep -qE '^ENV_SUPATH[[:space:]]+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$' /etc/login.defs; check "...the good one is untouched" grep -qP '^ENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin$' /etc/login.defs
+  check "/etc/environment keeps its path, only without the dot" grep -qx 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' /etc/environment
+  check "terminals are private and su is recorded" test "$(awk '$1 == "TTYPERM" || $1 == "SYSLOG_SU_ENAB" {printf "%s ", $2}' /etc/login.defs)" = "0600 yes "
+  check "a rare module is not loaded" no grep -q '^cramfs' /etc/modules-load.d/x.conf; check "...and blocked" grep -q '^install cramfs /bin/false' /etc/modprobe.d/ccp-modules.conf; check "...the printer module is" grep -q '^lp$' /etc/modules-load.d/x.conf
+  check "no change failed" no out 'NOT \(fully\)'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "^\* \* \* \* \* chmod 777" /var/spool/cron/crontabs/root && grep -q "/bin:/tmp:" /etc/login.defs && grep -q "^cramfs" /etc/modules-load.d/x.conf && ! test -e /etc/modprobe.d/ccp-modules.conf'
+  # package sources without "main"
+  load; MODE=apply; ask_yes_no() { return 0; }
+  printf 'Types: deb\nURIs: http://us.archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: multiverse\nSigned-By: /x.gpg\n\n# off\nTypes: deb\nEnabled: no\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble-backports\nComponents: universe\n\nTypes: deb\nURIs: https://dl.example.com/chrome/deb/\nSuites: stable\nComponents: beta\n' > /tmp/a.sources
+  printf 'deb [arch=amd64] http://deb.debian.org/debian bookworm contrib # x\ndeb http://deb.debian.org/debian bookworm-updates main contrib\ndeb https://download.docker.com/linux/ubuntu noble stable\n#deb http://deb.debian.org/debian x contrib\n' > /tmp/a.list
+  check "an Ubuntu source without main" test "$(source_parts /tmp/a.sources)" = "$(printf '4\tComponents: main restricted universe multiverse')"; check "a Debian one" test "$(source_parts /tmp/a.list)" = "$(printf '1\tdeb [arch=amd64] http://deb.debian.org/debian bookworm main contrib')"
+  # settings of containers
+  mkdir -p /tmp/w; cd /tmp/w || exit 1; printf '[mysqld]\ngeneral_log\t\t= 1\ngeneral_log_file = /var/lib/x\nslow_query_log = 1\n' > my.cnf; printf 'smtpd_banner = Welcome to X SMTP Postfix 3.7.1.1\nmyhostname = a.b\n' > main.cf; printf 'smtpd_banner = $myhostname ESMTP\n' > extra.cf
+  printf 'auth_mechanisms = plain\nservice auth {\n  unix_listener auth-master {\n    mode = 0666\n    user = root\n  }\n  unix_listener /var/spool/postfix/private/auth {\n    mode = 0666\n  }\n}\n' > dovecot.conf; printf '  ImapDebugEnabled = YES;\n  //LDAPDebugEnabled = YES;\n  SOGoEASSearchInBody = YES;\n' > sogo.conf
+  check "a database does not write down every command" test "$(container_weak_lines my.cnf)" = "$(printf '2\tgeneral_log\t\t= 0')"; check "a greeting without version" test "$(container_weak_lines main.cf)$(container_weak_lines extra.cf)" = "$(printf '1\tsmtpd_banner = $myhostname ESMTP')"
+  check "Dovecot's master socket is private, the one for Postfix stays" test "$(container_weak_lines dovecot.conf)" = "$(printf '4\t    mode = 0600')"; check "passwords stay out of SOGo's log" test "$(container_weak_lines sogo.conf)" = "$(printf '1\t  //ImapDebugEnabled = YES;')"
+  # images of attack tools, folders under git
+  printf '#!/bin/bash\ncase "$*" in\n  images*) printf "p0wny:latest 111\\nmariadb:10 222\\nmy/shop:1 333\\n" ;;\n  "ps -a"*) printf "nice_raman p0wny\\ndb-1 mariadb:10\\n" ;;\n  *) echo "$*" >> /tmp/dk ;;\nesac\n' > /usr/local/bin/docker; chmod 755 /usr/local/bin/docker; hash -r
+  check_bad_images > /tmp/out 2>&1; check "an image of an attack tool goes, with its container" test "$(xargs < /tmp/dk)" = "rm -f nice_raman rmi -f 111"; check "...normal ones are not named" no out 'mariadb|shop'
+  for d in /opt/mail /srv/evil; do git init -q $d; cd $d || exit 1; git config user.email a@b; git config user.name a; printf 'privileged: no\nport: 1\n' > a.conf; echo x > same.conf; git add .; git commit -qm a; printf 'privileged: yes\nport: 1\n' > a.conf; done
+  git config core.fsmonitor 'touch /tmp/ran; false'; cd /; check_git_folders > /tmp/out 2>&1
+  check "changes since git are shown" sh -c 'grep -q "WARN.*1 file(s) of /opt/mail" /tmp/out && grep -q "^ *+privileged: yes" /tmp/out && ! grep -q same.conf /tmp/out'; check "a git folder that starts a program is reported" out 'HIGH.*git settings of /srv/evil'; check "...and nothing of it runs" no test -e /tmp/ran
+  ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
   printf 'services:\n  a:\n    image: x\n    privileged: true\n    cap_drop:\n      - ALL\n    cap_add: ["NET_ADMIN"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - ./data:/data\n' > /opt/bots/docker-compose.yml

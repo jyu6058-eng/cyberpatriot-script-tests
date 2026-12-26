@@ -965,6 +965,33 @@ is_stock_conffile() {
   [[ -n "$want" && "$(md5sum "$file" 2>/dev/null | cut -d' ' -f1)" == "$want" ]]
 }
 
+check_search_paths() {
+  # A folder like /tmp in the search path: whoever puts a program "ls" there has it run by others, also by root
+  local f hits n new
+  for f in "$@"; do
+    [[ -f "$f" ]] || continue
+    hits="$(awk '
+      !/^[ \t]*#/ && match($0, /(^|[ \t"])PATH=/) {
+        head = substr($0, 1, RSTART + RLENGTH - 1); v = substr($0, RSTART + RLENGTH); q = ""; tail = ""
+        if (v ~ /^["\047]/) { q = substr(v, 1, 1); v = substr(v, 2); i = index(v, q); if (i) { tail = substr(v, i); v = substr(v, 1, i - 1) } }
+        else if (match(v, /[ \t#].*/)) { tail = substr(v, RSTART); v = substr(v, 1, RSTART - 1) }
+        m = split(v, a, ":"); out = ""; bad = 0
+        for (i = 1; i <= m; i++) {
+          if (a[i] !~ /^[\/$~]/ || a[i] ~ /^\/(tmp|var\/tmp|dev\/shm|home)(\/|$)/) { bad = 1; continue }
+          out = out (out == "" ? "" : ":") a[i]
+        }
+        if (bad && out != "") print NR "\t" head q out tail
+      }' "$f")"
+    [[ -n "$hits" ]] || continue
+    finding CRITICAL "The search path in $f has a folder that others can fill: $(while IFS=$'\t' read -r n new; do sed -n "${n}p" "$f"; done <<< "$hits" | xargs -d'\n' | cut -c1-300)"
+    if ask_yes_no "Take it out (new: $(cut -f2 <<< "$hits" | head -n 1 | cut -c1-200))?"; then
+      backup_file "$f"
+      while IFS=$'\t' read -r n new; do N="$n" L="$new" awk 'NR == ENVIRON["N"] {print ENVIRON["L"]; next} {print}' "$f" > "$WORK_DIR/.sp" && cat "$WORK_DIR/.sp" > "$f" || EDIT_ERR=1; done <<< "$hits"
+      rm -f "$WORK_DIR/.sp"; finding FIXED "The search path in $f is clean (after the next login)."
+    fi
+  done
+}
+
 is_stock_file() {
   # The same for every packaged file
   is_stock_conffile "$1" && return 0
@@ -4053,6 +4080,20 @@ sec_passwords() {
     fi
   fi
 
+  local ld_key ld_re ld_good ld_now ld_bad="" ld_set=()
+  while read -r ld_key ld_re ld_good; do
+    ld_now="$(awk -v k="$ld_key" '$1 == k {v = $2} END {print v}' /etc/login.defs 2>/dev/null)"
+    [[ -n "$ld_now" && "${ld_now,,}" =~ ^($ld_re)$ ]] && { ld_bad+=" $ld_key=$ld_now"; ld_set+=("$ld_key $ld_good"); }
+  done <<< $'TTYPERM 0?[0-7][0-7]*[1-7] 0600\nSYSLOG_SU_ENAB no no_yes\nSYSLOG_SG_ENAB no no_yes\nFAILLOG_ENAB no no_yes\nLOG_UNKFAIL_ENAB yes no\nHOME_MODE 0?[0-7][0-7][1-7] 0750'
+  if [[ -n "$ld_bad" ]]; then
+    finding HIGH "Unusual values in /etc/login.defs:$ld_bad (terminals that others can write to, logins that are not recorded, or passwords in the log)."
+    if ask_yes_no "Set the safe values ($(printf '%s; ' "${ld_set[@]}" | sed 's/no_yes/yes/g; s/; $//'))?"; then
+      for ld_key in "${ld_set[@]}"; do set_kv_file /etc/login.defs "${ld_key% *}" $'\t' "$(sed 's/^no_yes$/yes/' <<< "${ld_key#* }")"; done
+      finding FIXED "Set safe values in /etc/login.defs."
+    fi
+  fi
+  check_search_paths /etc/login.defs /etc/environment
+
   # 3. Audit & apply chage 90/7/14 only for users that need it (works in audit & apply modes!)
   local su smin smax swarn suid uid_min
   uid_min="$(awk '/^[[:space:]]*UID_MIN[[:space:]]+/ {print $2; exit}' /etc/login.defs 2>/dev/null || echo 1000)"
@@ -5664,11 +5705,11 @@ container_ok() {
 
 container_weak_lines() {
   # container_weak_lines FILE: settings that nobody ships like this, as "N<TAB>new line". By the name of the file and what is in it
-  local f="$1" n l new kind=""
+  local f="$1" n l new kind="" block=""
   case "${f##*/}" in
     main.cf|extra.cf) kind=postfix ;; dovecot.conf|10-*.conf|extra.conf) grep -qE '^[[:space:]]*(protocols|ssl_cert|disable_plaintext_auth|mail_location|auth_mechanisms|ssl_min_protocol)' "$f" && kind=dovecot ;;
     *.ini|pools.conf|www.conf) grep -qiE '^[[:space:]]*(php_admin_(value|flag)|expose_php|display_errors|allow_url|memory_limit|upload_max|disable_functions|\[PHP\])' "$f" && kind=php ;;
-    my.cnf|mysqld.cnf|50-server.cnf) kind=mysql ;; redis.conf) kind=redis ;; sshd_config) kind=ssh ;;
+    my.cnf|mysqld.cnf|50-server.cnf) kind=mysql ;; redis.conf) kind=redis ;; sshd_config) kind=ssh ;; sogo.conf) kind=sogo ;;
   esac
   [[ -z "$kind" && "$f" == *.cnf ]] && grep -qE '^\[(mysqld|mariadb|server)' "$f" && kind=mysql
   [[ -z "$kind" ]] && grep -qE '^[[:space:]]*(server|http|location|listen|server_name|server_tokens|ssl_protocols|autoindex)\b[^=]*[;{]' "$f" && kind=nginx
@@ -5677,12 +5718,21 @@ container_weak_lines() {
   while IFS= read -r l || [[ -n "$l" ]]; do
     n=$((n + 1)); new=""
     [[ "$l" =~ ^[[:space:]]*([#\;]|$) ]] && continue
+    # Dovecot: whoever may write to these sockets can log in as everybody
+    if [[ "$kind" == dovecot ]]; then
+      if [[ "$l" =~ unix_listener[[:space:]]+[^{]*auth-(master|userdb|worker)[[:space:]]*\{ ]]; then block=1
+      elif [[ "$l" == *"}"* ]]; then block=""
+      elif [[ -n "$block" && "$l" =~ ^([[:space:]]*mode[[:space:]]*=[[:space:]]*)0?[0-7]?[0-7][2367][[:space:]]*$ ]]; then printf '%s\t%s\n' "$n" "${BASH_REMATCH[1]}0600"; continue; fi
+    fi
     case "$kind" in
       php) new="$(sed -nE 's/^([[:space:]]*(php_admin_(flag|value)\[)?(expose_php|display_errors|display_startup_errors|allow_url_include)\]?[[:space:]]*=[[:space:]]*)"?(on|1|true|yes|stdout)"?[[:space:]]*$/\1Off/Ip' <<< "$l")" ;;
       postfix) new="$(sed -nE 's/^([[:space:]]*disable_vrfy_command[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*smtpd_helo_required[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*(smtpd?|lmtp)_tls_(mandatory_)?protocols[[:space:]]*=[[:space:]]*).*(\bSSLv[23]|\bTLSv1(\.1)?)\b.*/&/p' <<< "$l")"
+               # A greeting that tells everybody the program and its version
+               [[ -z "$new" && "$l" =~ ^[[:space:]]*smtpd_banner[[:space:]]*=.*([0-9]\.[0-9]|mail_version|mail_name|Postfix) ]] && new="smtpd_banner = \$myhostname ESMTP"
                if [[ "$new" == "$l" ]]; then grep -qE '(^|[^!A-Za-z])(SSLv[23]|TLSv1(\.1)?)([^.0-9]|$)' <<< "${l#*=}" && new="${l%%=*}= !SSLv2, !SSLv3, !TLSv1, !TLSv1.1" || new=""; fi ;;
       dovecot) new="$(sed -nE 's/^([[:space:]]*disable_plaintext_auth[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*ssl_min_protocol[[:space:]]*=[[:space:]]*)(SSLv[23]|TLSv1|TLSv1\.1|ANY)[[:space:]]*$/\1TLSv1.2/p; s/^([[:space:]]*auth_(debug|verbose)_passwords[[:space:]]*=[[:space:]]*)(yes|plain)\b.*/\1no/p; s/^([[:space:]]*auth_mechanisms[[:space:]]*=.*)[[:space:]]anonymous\b(.*)/\1\2/p' <<< "$l")" ;;
-      mysql) new="$(sed -nE 's/^([[:space:]]*(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*)(1|on|true)[[:space:]]*$/\10/Ip; t; s/^([[:space:]]*(skip[-_]grant[-_]tables|(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*(1|on|true)|allow[-_]suspicious[-_]udfs|old[-_]passwords[[:space:]]*=[[:space:]]*1|secure[-_]auth[[:space:]]*=[[:space:]]*(0|off)).*)$/# DISABLED-BY-CCP: \1/Ip' <<< "$l")" ;;
+      sogo) new="$(sed -nE 's#^([[:space:]]*)((ImapDebugEnabled|LDAPDebugEnabled|MySQL4DebugEnabled|PGDebugEnabled|SOGoDebugRequests|SoDebugBaseURL|SOGoEASDebugEnabled|SOGoUIxDebugEnabled)[[:space:]]*=[[:space:]]*YES;.*)#\1//\2#p' <<< "$l")" ;;
+      mysql) new="$(sed -nE 's/^([[:space:]]*general[-_]log[[:space:]]*=[[:space:]]*)(1|on|true)[[:space:]]*$/\10/Ip; t; s/^([[:space:]]*(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*)(1|on|true)[[:space:]]*$/\10/Ip; t; s/^([[:space:]]*(skip[-_]grant[-_]tables|(loose[-_])?local[-_]infile[[:space:]]*=[[:space:]]*(1|on|true)|allow[-_]suspicious[-_]udfs|old[-_]passwords[[:space:]]*=[[:space:]]*1|secure[-_]auth[[:space:]]*=[[:space:]]*(0|off)).*)$/# DISABLED-BY-CCP: \1/Ip' <<< "$l")" ;;
       nginx) new="$(sed -nE 's/^([^#]*\bserver_tokens[[:space:]]+)on[[:space:]]*;/\1off;/p; s/^([^#]*\bssl_protocols[[:space:]]+)[^;]*(SSLv|TLSv1[[:space:];]|TLSv1\.1)[^;]*;/\1TLSv1.2 TLSv1.3;/p' <<< "$l")"
              if [[ -z "$new" && "$l" =~ autoindex[[:space:]]+on[[:space:]]*\; ]] && ! readme_wants_list /; then new="${l/autoindex*on*;/autoindex off;}"; fi ;;
       ssh) new="$(sed -nE 's/^([[:space:]]*(PermitRootLogin|PermitEmptyPasswords)[[:space:]]+)yes\b.*/\1no/Ip' <<< "$l")" ;;
@@ -5819,9 +5869,51 @@ in_web_folder() {
   return 1
 }
 
+check_bad_images() {
+  # Containers and images whose only purpose is attack, practice of attacks, or mining
+  local re='(p0wny|b374k|webshell|web-shell|reverse-?shell|metasploit|kali-?linux|kali-rolling|parrotsec|vulnerables/|dvwa|webgoat|juice-shop|mutillidae|xmrig|minerd|monero|crypto-?miner|nicehash)' img id boxes
+  command -v docker >/dev/null 2>&1 || return 0
+  while read -r img id; do
+    [[ -n "$id" ]] || continue
+    boxes="$(timeout 15 docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | awk -v i="$img" -v d="$id" '$2 == i || $2 == d || $2 ":latest" == i {print $1}' | xargs)"
+    finding CRITICAL "The Docker image $img is a tool for attacks or mining${boxes:+ (containers: $boxes)}."
+    keep_by_readme "$img" "${img%%:*}" && continue
+    if ask_yes_no "Delete this image${boxes:+ and its container(s) $boxes} (cannot be undone; answer the forensics questions first)?" destructive; then
+      # shellcheck disable=SC2086
+      [[ -n "$boxes" ]] && { timeout 60 docker rm -f $boxes >/dev/null 2>&1 || EDIT_ERR=1; }
+      timeout 60 docker rmi -f "$id" >/dev/null 2>&1 || EDIT_ERR=1
+      finding FIXED "Deleted $img."
+    fi
+  done < <(timeout 15 docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null | grep -iE "$re")
+}
+
+check_git_folders() {
+  # A program that was fetched with git shows what was changed since: compare it by hand. Nothing is changed here
+  local g d files f
+  command -v git >/dev/null 2>&1 || return 0
+  while IFS= read -r g; do
+    d="${g%/.git}"
+    [[ "$d" =~ $SCORING_REGEX ]] && continue
+    # git can run commands that stand in the settings of the folder
+    if grep -qiE '^[[:space:]]*(fsmonitor|external|textconv|clean|smudge|process|pager|sshcommand|hookspath|editor)[[:space:]]*=' "$g/config" 2>/dev/null; then
+      finding HIGH "The git settings of $d start a program, so git is not used there: $(grep -iE '^[[:space:]]*(fsmonitor|external|textconv|clean|smudge|process|pager|sshcommand|hookspath|editor)[[:space:]]*=' "$g/config" | xargs -d'\n' | cut -c1-200)"
+      continue
+    fi
+    files="$(timeout 30 git -c safe.directory='*' -c core.fsmonitor=false -C "$d" diff --no-ext-diff --no-textconv --name-status 2>/dev/null | head -n 25)"
+    [[ -n "$files" ]] || continue
+    finding WARN "$(grep -c . <<< "$files") file(s) of $d are not as its makers wrote them (git). Compare each change with your README; put one back with: git -C $d checkout -- FILE"
+    while IFS=$'\t' read -r _ f; do
+      printf '    %s\n' "$f"
+      [[ "$f" =~ \.(pem|key|crt|png|jpg|gif|ico|lock)$ ]] || timeout 20 git -c safe.directory='*' -c core.fsmonitor=false -C "$d" diff --no-ext-diff --no-textconv -U0 -- "$f" 2>/dev/null | grep -aE '^[-+][^-+]' | grep -vE '^[-+][[:space:]]*(#|$)' | head -n 8 | cut -c1-140 | sed 's/^/        /'
+    done <<< "$files" | tee -a "$REPORT_FILE"
+  done < <(find /opt /srv /var/www /usr/local /home /root -xdev -maxdepth 4 \( -name node_modules -o -name .cache -o -path "$WORK_DIR" \) -prune -o -type d -name .git -print 2>/dev/null | head -n 10)
+}
+
 sec_containers() {
+  check_bad_images
   check_compose_files
   check_env_files
+  check_git_folders
   # Services that live in containers: their settings lie in folders of this computer that are mounted into the container
   command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1 || return 0
   local names=() c f src line n new hits files="" compose proj port what before
@@ -6968,6 +7060,7 @@ sec_kernel() {
     "fs.protected_symlinks=1"
     "fs.protected_fifos=2"
     "fs.protected_regular=2"
+    "dev.tty.ldisc_autoload=0"
   )
 
   # Gate IP forwarding off unless router/vpn/docker is critical
@@ -7739,7 +7832,7 @@ sec_backdoors() {
   check_files_immutable "System" /etc/crontab /etc/hosts
   build_owned_db
 
-  local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|\b(ba|da|z|k)?sh -i\b|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
+  local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|\b(ba|da|z|k)?sh -i\b|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|chmod[[:space:]]+(-[a-z]+[[:space:]]+)*([0-7]*[0-7][2367]|[ugoa]*[oa][ugoa]*\+[rxst]*w[rwxst]*)[[:space:]]+/(etc|boot|usr|bin|sbin|lib|root)(/|[[:space:]]|$)|>>?[[:space:]]*/etc/(passwd|g?shadow|group|sudoers)|[[:space:]]-(l[nvpkeu]+|[nvpkeu]+l[nvpkeu]*)[[:space:]]+(-p[[:space:]]*)?[0-9]{2,5}([^0-9:.]|$)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
 
   # 1. /etc/ld.so.preload
   if [[ -s /etc/ld.so.preload ]]; then
@@ -7961,7 +8054,7 @@ sec_backdoors() {
     [[ -f "$cronf" ]] || continue
     if [[ "$cronf" != "/etc/crontab" ]] && ! not_owned "$cronf"; then
       # A packaged file can be edited too
-      is_stock_conffile "$cronf" && continue
+      is_stock_file "$cronf" || is_stock_file "$(readlink -f "$cronf")" && continue
       finding WARN "Packaged cron file was modified: $cronf"
       disable_suspicious_lines "$cronf"
     elif [[ "$cronf" == "/etc/cron.d/popularity-contest" ]] && pkg_installed popularity-contest; then
@@ -8016,6 +8109,26 @@ sec_backdoors() {
   done
 
   check_install_hooks
+
+  # 3a. Rare file systems and network protocols that are loaded at every start: old code with known holes, used by nearly nobody
+  local mod mods=""
+  for hookf in /etc/modules /etc/modules-load.d/*.conf; do
+    [[ -f "$hookf" ]] || continue
+    hits="$(grep -nE '^[[:space:]]*(cramfs|freevxfs|jffs2|hfs|hfsplus|dccp(_ipv[46])?|sctp|rds|tipc|n[-_]hdlc|ax25|netrom|x25|rose|decnet|econet|ipx|appletalk|psnap|p802[23]|af_802154)([[:space:]]|$)' "$hookf")"
+    [[ -n "$hits" ]] || continue
+    mods="$(cut -d: -f2- <<< "$hits" | awk '{print $1}' | xargs)"
+    finding HIGH "$hookf loads kernel modules that hardly anybody needs: $mods"
+    keep_by_readme $mods && continue
+    if ask_yes_no "Load them no more, and block them (/etc/modprobe.d/ccp-modules.conf)?" destructive; then
+      comment_hits "$hookf" "$hits" || EDIT_ERR=1
+      record_created_file /etc/modprobe.d/ccp-modules.conf
+      for mod in $mods; do
+        printf 'install %s /bin/false\nblacklist %s\n' "$mod" "$mod" >> /etc/modprobe.d/ccp-modules.conf || EDIT_ERR=1
+        modprobe -r "$mod" >/dev/null 2>&1
+      done
+      finding FIXED "These modules are not loaded any more: $mods"
+    fi
+  done
 
   # 3b. Other places that run commands: unit overrides, login messages, device rules, APT hooks
   local hookf
@@ -8665,6 +8778,51 @@ has_suite() {
   grep -qE "^[[:space:]]*(deb[[:space:]](.*[[:space:]])?[a-z+]+:[^[:space:]]*[[:space:]]+${1}/?[[:space:]]+([^[:space:]]+[[:space:]]+)*main|Suites:(.*[[:space:]])?${1}/?)([[:space:]]|\$)" <<< "$2"
 }
 
+source_parts() {
+  # source_parts FILE: official Debian or Ubuntu sources without the part "main", as "N<TAB>new line". Nearly every package,
+  # and most security updates, are in "main"
+  awk '
+    function whole(u, c) { if (u ~ /ubuntu\.com/) return "main restricted universe multiverse"; return "main " c }
+    function flush() {
+      if (cn && on && uri ~ /(ubuntu\.com\/ubuntu|debian\.org\/debian)/ && uri !~ /ports\.ubuntu|esm\.ubuntu/ && types ~ /(^| )deb( |$)/ && (" " comps " ") !~ / main /) print cn "\t" "Components: " whole(uri, comps)
+      cn = 0; on = 1; uri = types = comps = ""
+    }
+    BEGIN { on = 1; two = ARGV[1] ~ /\.sources$/ }
+    two && /^[ \t]*$/ { flush(); next }
+    two && /^#/ { next }
+    two { k = tolower($1); v = $0; sub(/^[^:]*:[ \t]*/, "", v)
+      if (k == "types:") types = v; else if (k == "uris:") uri = v; else if (k == "enabled:" && tolower(v) ~ /^(no|false|0)/) on = 0
+      else if (k == "components:") { comps = v; cn = NR }
+      next }
+    /^[ \t]*deb[ \t]/ {
+      for (i = 2; i <= NF; i++) if ($i ~ /^[a-z+]+:\//) break
+      if ($i !~ /(ubuntu\.com\/ubuntu|debian\.org\/debian)/ || i + 2 > NF) next
+      head = $1; for (j = 2; j <= i + 1; j++) head = head " " $j
+      c = ""; for (j = i + 2; j <= NF && $j !~ /^#/; j++) c = c (c == "" ? "" : " ") $j
+      if ((" " c " ") !~ / main /) print NR "\t" head " " whole($i, c)
+    }
+    END { if (two) flush() }' "$1"
+}
+
+SOURCES_CHECKED=0
+check_source_parts() {
+  local f hits n new
+  [[ "$SOURCES_CHECKED" -eq 0 ]] || return 0
+  SOURCES_CHECKED=1
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$f" ]] || continue
+    hits="$(source_parts "$f")"
+    [[ -n "$hits" ]] || continue
+    finding HIGH "The official package source in $f does not offer 'main', so most packages and updates are missing: $(while IFS=$'\t' read -r n new; do sed -n "${n}p" "$f"; done <<< "$hits" | sort -u | xargs -d'\n' | cut -c1-200)"
+    if ask_yes_no "Offer all parts again ($(cut -f2 <<< "$hits" | head -n 1 | grep -oE 'main.*'))?"; then
+      backup_file "$f"
+      while IFS=$'\t' read -r n new; do N="$n" L="$new" awk 'NR == ENVIRON["N"] {print ENVIRON["L"]; next} {print}' "$f" > "$WORK_DIR/.src" && cat "$WORK_DIR/.src" > "$f" || EDIT_ERR=1; done <<< "$hits"
+      rm -f "$WORK_DIR/.src"; APT_UPDATED=0
+      finding FIXED "$f offers all parts again."
+    fi
+  done
+}
+
 timer_block() {
   # Drop-ins that move a daily timer to a day that is far away or never comes ("*-02-30"), or empty it
   local d next
@@ -8728,6 +8886,7 @@ blocking_pins() {
 sec_updates() {
   banner "13. APT Sources, Daily Updates & Upgrades"
 
+  check_source_parts
   # 1. Audit & repair official APT repositories (Debian/Ubuntu/Mint), pentest repos, and insecure flags
   local sf active_sources="" pentest_hit=""
   for sf in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
@@ -10007,6 +10166,7 @@ check_own_tools() {
     case "$f" in */chattr) chattr() { own_flags "$@"; } ;; */lsattr) lsattr() { :; } ;; esac
     [[ "$MODE" == apply ]] || continue
     keep_by_readme "$f" "${f##*/}" && continue
+    check_source_parts   # with half of the sources nothing can be reinstalled
     if ask_yes_no "Put the original $f back before anything else (reinstalls $pkg, needs the internet; the other file is backed up)?"; then
       [[ -f "$f" ]] && { backup_file "$f"; own_flags -ia "$f"; }
       p="$WORK_DIR/.reinstall"
