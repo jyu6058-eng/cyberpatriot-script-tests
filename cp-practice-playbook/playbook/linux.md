@@ -1,16 +1,83 @@
-# Linux: what the scripts leave open (Mint, Ubuntu, Debian)
+# Linux · Debian, Ubuntu and Linux Mint
+
+For a different Linux family, follow the [manual Unix guide](unix.md). The automated route is intended for Debian 12, Ubuntu 22.04 or 24.04 and Mint 21 practice guests. Review other releases manually until their compatibility is established.
+
+## Quick start
+
+**1. Identify the guest.** Follow [setup](../START.md), confirm a restorable snapshot and check the console in your VM manager. Run these as an ordinary user.
+
+```sh
+grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release
+systemd-detect-virt
+cd "$HOME/cp" && pwd
+```
+
+Stop if you see the wrong folder, distribution or release. A [virtualization hint](https://manpages.ubuntu.com/manpages/noble/man1/systemd-detect-virt.1.html) alone cannot prove this is the disposable VM. Do not run hardening on a host, WSL or a shared container. If the utility is missing or returns `none`, confirm the lab in the VM manager before continuing.
+
+**2. Write the requirements.** Save the lab's README as plain UTF-8 text named `README.txt` in the reviewed folder. Check its contents, especially tables, headings and wrapped names. Renaming an HTML or PDF file does not convert it. Copy the [blank template](../examples/practice.conf.example) once. The copy command below refuses to overwrite an existing file.
+
+```sh
+umask 077
+( set -C; cat practice.conf.example > practice.conf )
+```
+
+Edit `practice.conf` in a text editor. Use actual logon names. Include accounts to create and the services, required software and extra ports the README names. Keep `NEW_PASSWORD=""`. Blank user and service lists mean **unknown**. Use `none` alone only when the README explicitly authorizes no standard users or no critical services. On Linux, `none` in the admin list would be a literal login.
+
+```sh
+bash ccp-script.sh --list
+bash ccp-script.sh --check-config practice.conf
+```
+
+Both commands run without root. Check for exit status zero and compare every printed list with the README. The checker validates the file format and common list fields. It cannot decide whether a name or a port belongs in your scenario.
+
+Audit and apply repeat the check when reading `--config`. A duplicate setting, unknown key, incomplete quote or invalid port stops the run. When adapting an old file, **replace** each existing setting once. Never append a second definition. Use `8080/tcp` for a single custom port or `6000:6010/udp` for a range. Fix every error and check the file again.
+
+**3. Audit.** Confirm the files came from the matching branch, are controlled by the operator and have not changed since review. Record working console access and a real test for every required service on the [run sheet](../RUN-SHEET.md). Complete [evidence collection](forensics.md) before changes.
+
+```sh
+sudo bash ccp-script.sh --no-color --config practice.conf --readme README.txt --audit
+```
+
+The audit writes a report under `/root/cp-super/`. Check the administrator, user and critical-service lists again, including your own account. Review unresolved README sentences. A missing dependency or unknown service is a reason to pause.
+
+**4. Choose one section.** Here `logging` is an example. Use the exact name from `--list`. Preview just that scope first.
+
+```sh
+sudo bash ccp-script.sh --no-color --config practice.conf --readme README.txt --audit --only logging
+```
+
+Only after reviewing the proposed changes and confirming a recovery path, run the matching apply command. Stay at the console and answer each prompt yourself.
+
+```sh
+sudo bash ccp-script.sh --no-color --config practice.conf --readme README.txt --apply --only logging
+```
+
+Repeat the scoped audit and check fresh records with `journalctl -b -n 10 --no-pager` if the system uses the journal. Retest the required services. Before any account, SSH, sudoers, PAM or firewall work, establish an independent administrator session at the VM console. Verify a fresh authorized sign-in before closing it.
+
+**Recovery.** Record the apply run ID. If a change breaks a requirement, stop. Use `sudo bash ccp-script.sh --undo RUN_ID` with the actual ID to attempt recovery of that **whole run**. Review the output and exit status, then repeat the same checks. A missing copy or partial restoration needs manual review. Undo does not cover all package, account or application changes. Restore the snapshot when needed.
+
+## How to read the script's questions
+
+**What the script says next to a question.** It looks every program, file, name and port up in the README:
+
+- "Kept, the README says: ..." The sentence is clear, nothing is asked. Read it anyway: if the script understood it wrongly, remove the thing by hand.
+- "The README mentions it: ..." **You decide.** Answer `n` if the sentence means that somebody or something needs it, even if it also forbids other things ("all other hacking tools must be removed").
+- "The README says that it has to go: ..." Answer `y` if the sentence really means this thing and no forensics question still needs it.
+- No sentence at all: the README does not know the name. That proves nothing: look what runs, who uses it and which job starts it before you answer `y`.
+
+"These programs listen now and could not be reached any more: ..." stands before the firewall question. Compare every port with the README first.
 
 `ccp-script.sh` does the standard settings. Below: what needs a person's judgement, in order of points.
 
 **Start with this list. It finds more than any other single step:** which settings files are not as their package delivered them?
 
     dpkg -V 2>/dev/null | grep ' c /'          # changed settings files: read every one, compare with the README
-    find /etc /usr/local /opt -xdev -type f -newer /etc/hostname     # recently changed, also without a package
+    find /etc /usr/local /opt -xdev -type f -cnewer /etc/hostname     # changed after the installation; -cnewer also finds files with a false date
 
 For files that a package generates instead of delivering, compare with its template, for example `/etc/ufw/*.rules` with
 `/usr/share/ufw/iptables/`. A drop-in folder (`*.d`) can hold the one line that switches everything off: read all files in it, not only the known names.
 
-Commands that only look are safe to run as they are. "Check" is how you prove that a fix works.
+The following commands are investigation examples. Read the manual and separate checks from repairs before running them.
 
 ## Prove it by its effect
 
@@ -18,11 +85,11 @@ Commands that only look are safe to run as they are. "Check" is how you prove th
 
 | Claim | Proof |
 |---|---|
-| Accounts lock after N wrong passwords | Try it with an account that is not yours: N wrong ones, then the right one must fail (`su - bob` from another normal user, or `pamtester login bob authenticate`), then `faillock --user bob --reset`. If it does not lock, look at the **order** of the lines in `common-auth`: nothing that ends the check may stand before `authfail`. |
-| Short passwords are refused | As that user: `passwd` with a short one. `minlen=` on the PAM line beats `pwquality.conf`. |
+| Accounts lock after N wrong passwords | Read it, do not guess passwords. `grep -n '^auth' /etc/pam.d/common-auth` shows the **order** of the lines: nothing that ends the check may stand before `authfail`. `grep -v '^#' /etc/security/faillock.conf` shows the numbers. Then check that a normal sign-in still works, and note in the report that the lock itself was not tried. |
+| Password quality policy is active | Inspect the active PAM stack and module arguments, then compare `pwquality.conf` and its drop-ins. Record this as a policy review unless you verified enforcement in a dedicated test environment. |
 | No routing after a restart | `grep -rn ip_forward /etc/sysctl.conf /etc/sysctl.d /usr/lib/sysctl.d /usr/local/lib/sysctl.d /etc/ufw/sysctl.conf`: the firewall sets its own file at every start. |
-| Security updates arrive | `apt-cache policy` lists every source with its priority: the security archive must be there, and not below 500. `unattended-upgrade --dry-run -v` shows the allowed sources. |
-| Only these people can sign in | Sign in as one allowed and one refused person. |
+| Security updates arrive | `apt-cache policy` lists every source with its priority (not one whose lists were never loaded: read the source files too): the security archive must be there, and not below 500. `unattended-upgrade --dry-run -v` shows the allowed sources. |
+| Access matches the README | Verify authorized access with a fresh session. Review restrictions on other accounts without trying their passwords. |
 
 ## User auditing (most points)
 
@@ -47,8 +114,7 @@ Compare each line of the README table with the machine:
 - `/etc/pam.d/common-password`: length, history (`remember=`), a strong hash, no `nullok`. `common-auth`: lockout.
   Check with a second session before you log out: `su - NAME`.
 - `/etc/security/`: `limits.conf`, `access.conf`, `faillock.conf`, `pwquality.conf` **and** `pwquality.conf.d`.
-- Kernel: `sysctl --system` reads `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/lib/sysctl.d` and `/etc/sysctl.conf`; the last file wins.
-  Look for insecure lines anywhere: `grep -rn '^[^#]' /etc/sysctl.conf /etc/sysctl.d/`.
+- Check a live kernel setting with `sysctl net.ipv4.ip_forward`. Compare the effective value with `/etc/sysctl.conf` and the files in the system and local `sysctl.d` directories. `sysctl --system` applies settings, so leave it out of a preview.
 - Audit: `auditd` installed, enabled, with rules, if it is available.
 - `/etc/securetty`, `/etc/hosts.allow`, `/etc/hosts.deny`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`: any line
   that does not belong there?
@@ -102,7 +168,8 @@ Ask of each place: does a package own it (`dpkg -S FILE`), and does somebody nee
   (`apt-mark showhold`; a `Pin-Priority` below 1 in any file of `/etc/apt/preferences.d`, also in one that belongs to a package; `apt-cache policy NAME` for the
   critical services shows the result), nothing excluded (`apt-config dump | grep -i blacklist`), automatic checks on (`apt-config dump | grep Periodic`) and their timers
   not blocked (`systemctl cat apt-daily.timer apt-daily-upgrade.service` shows drop-ins and conditions),
-  `/etc/update-manager/release-upgrades`, Mint's Update Manager (`/etc/mintupdate.blacklist`, its automation), `snap refresh --hold`.
+  `/etc/update-manager/release-upgrades`, Mint's Update Manager (`/etc/mintupdate.blacklist`, its automation), [held snaps](https://snapcraft.io/docs/how-to-guides/manage-snaps/manage-updates/) (`snap refresh --time` and the notes in `snap list` only look).
+  `snap refresh --hold` is not a status command. It **stops** updates.
 - Applications: update settings inside the program (Firefox and Thunderbird `policies.json`, `prefs.js`, `user.js`), and an
   outdated copy in `/opt` or a home folder.
 

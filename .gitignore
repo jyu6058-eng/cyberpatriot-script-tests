@@ -1,2 +1,14 @@
 out/
 __pycache__/
+
+# Private working copies and artifacts from a practice machine
+practice.conf
+users.txt
+RUN-SHEET.local.md
+SCORECARD.local.md
+CP-account-recovery-*.jsonl
+CP-Cleanup-*/
+CP-Audit-*
+CP-Backup-*/
+findings-*.txt
+evidence.txt

@@ -1,30 +1,53 @@
-# Windows Server 2022 scripts
+# Windows Server 2022 · Codex version
 
-Made for Windows Server 2022, also as a domain controller. Audit, Cleanup, Harden and Users stop on Windows 10/11
-unless run with `-Force`; use the general versions in [`../scripts`](../scripts) there.
+Use this guide with **only** the five scripts in [this folder](scripts). The [separate server playbook](https://github.com/jyu6058-eng/more-scripts/blob/codex-version/START-SERVER-2022.md) also describes a `cp-windows` kit. Its `-Readme auto` and `-CriticalService` options belong to that kit. On Windows 10 or 11, follow the [workstation instructions](../cp-practice-playbook/playbook/windows.md).
 
-**Practice only:** written with AI assistance. The CyberPatriot 19 Rules Book (3010.4.D) does not allow such scripts in
-competition rounds.
+Use a disposable, authorized training VM. AI-assisted scripts are excluded from competition rounds. Check the [CyberPatriot 19 Rules Book](https://www.uscyberpatriot.org/app/uploads/2026/09/CP19_RulesBook_Final-_-2-Sep-2026.pdf#page=31) for the training and distribution restrictions.
 
-## How to use them
+## Before making changes
 
-Read the README on the image, answer the forensics questions and take a snapshot first. Then, in PowerShell opened with
-"Run as administrator", in the folder with the scripts:
+1. Transfer the reviewed scripts to a new `C:\cp` directory in the guest. Include a private working copy of [users.example.txt](../cp-practice-playbook/examples/users.example.txt) named `users.txt`. Put actual logon names under `[admins]` and `[users]` and leave out passwords.
+2. Confirm the lab's recovery plan, a working second console login and the starting state of required services on a [run sheet](../cp-practice-playbook/RUN-SHEET.md). Preserve evidence and complete the practice forensics questions first.
+3. Open 64-bit Windows PowerShell as administrator with `powershell.exe -NoProfile`. Keep the lab's approved execution policy. If a file is blocked, check its source and consult the lab administrator.
 
-    Set-ExecutionPolicy -Scope Process Bypass -Force
+```powershell
+Get-CimInstance Win32_OperatingSystem | Format-List Caption,BuildNumber
+Get-CimInstance Win32_ComputerSystem | Format-List Model,DomainRole
+Set-Location -LiteralPath C:\cp -ErrorAction Stop
+Get-ChildItem -File | Select-Object Name
+```
 
-| Step | Command | What it does |
+Check for Server 2022, build 20348. DomainRole 2 or 3 uses local accounts. Roles 4 and 5 use Active Directory. Stop before modifying a domain controller unless the entire lab domain is isolated, backed up and in scope.
+
+## Preview first
+
+Run these individually. Reports may contain sensitive data. Keep them inside the lab.
+
+```powershell
+.\Audit.ps1
+.\Users.ps1 -ListFile .\users.txt
+.\Harden.ps1 -DryRun
+.\Cleanup.ps1 -Only files,startup -Keep rdp,ssh
+```
+
+Replace `rdp,ssh` with the services the image actually requires. Check each parsed name and dependency. A blank standard-user list or role-based authorization suppresses deletion proposals. An administrator list with no enabled local or domain account match leaves the review in report-only mode. Keep optional resets off unless specifically required.
+
+| Task | After reviewing and approving the preview | Confirm the result |
 |---|---|---|
-| 1 | `.\Audit.ps1` | Lists problems, changes nothing. `[!]` is probably bad, `[?]` means check the README. |
-| 2 | `.\Harden.ps1 -DryRun`, then `.\Harden.ps1` | Security settings. The first one only shows the changes. If the README names a password length, add for example `-MinPasswordLength 10`. |
-| 3 | restart | Harden asks for it. |
-| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, WMI triggers, services, shares, hosts file, firewall, web sites, SSH, FTP, FileZilla. Asks before each change. Put the README's critical services after `-Keep`. |
-| 5 | `.\Update.ps1 -Apply -SkipWindows` | Newest Firefox and Thunderbird. |
-| 6 | `.\Harden.ps1 -SkipFeatures` | Again, because something Cleanup removed may have switched settings back. |
-| 7 | `.\Users.ps1 -ListFile users.txt`, then add `-Apply -ResetPasswords` | Users and administrators. Paste the README's lists into `users.txt` first. The first run only reports; `-ResetPasswords` gives everybody else a new password. |
-| 8 | `.\Update.ps1 -Apply` | Windows updates. Slow, and it earned no points on the two images tried, so do it last. |
+| Accounts | `.\Users.ps1 -ListFile .\users.txt -Apply` asks for individual decisions. | Rerun the preview, verify group membership and a fresh authorized sign-in. |
+| Security policy | `.\Harden.ps1` applies a batch. If a required service could be affected, review `-KeepServices` in a new dry run first. | Check effective policy, service access and warnings. |
+| File or startup cleanup | `.\Cleanup.ps1 -Only files,startup -Keep rdp,ssh -Apply` with the same reviewed options. | Inspect each selection. A matching filename alone proves nothing. Recheck dependent jobs and services. |
+| Updates | If the lab permits network access, preview `.\Update.ps1`. Use `-Apply -SkipWindows` for app updates or `-Apply` for all updates. | Check installed versions, approve any restart and repeat service tests. |
 
-Look at the scoring report after each step. The top of each script explains all its options, and how to undo changes.
+Test the actual [required client workflows](https://github.com/jyu6058-eng/more-scripts/blob/codex-version/playbook/server-2022.md#4-critical-services-test-before-after-every-step-after-the-restart) after **each** change. If any fail, stop and recover. Repeat the audit after an approved restart.
+
+## Recovery and failure handling
+
+- **Users.** For account creation or an optional `-ResetPasswords` operation, the script writes an encrypted pending record before the change, then a result with the same ID. It uses [Windows DPAPI](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1) and an operator-only file under `%LOCALAPPDATA%\CP-account-recovery-*.jsonl`. Use the exact file and the same Windows profile on this machine. See `Get-Help .\Users.ps1 -Full` for protected recovery. A missing or unverified outcome needs manual review. The file cannot restore previous passwords or deleted accounts.
+- **Cleanup.** The script prints a new `%LOCALAPPDATA%\CP-Cleanup-...` folder for each apply. Review `UNDO.txt` and restore one action at a time, newest first. A `.removed.origin` file records the original path of its matching `.removed` file. A failed move leaves the original alone. Undo refuses to overwrite a replacement. Keep backups private.
+- **Harden and updates.** Use the printed backup location for supported changes. Uninstalls, updates, deleted accounts and domain-wide effects may require recovery from the approved lab baseline.
+
+The scores below are historical. They predate these changes.
 
 ## Scores on practice images
 

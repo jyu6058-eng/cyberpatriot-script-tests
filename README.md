@@ -1,7 +1,25 @@
-# CyberPatriot script tests
+# CyberPatriot script tests · Codex version
 
-Practice scripts for Windows, Linux and FreeBSD, and the tests that check them. **Practice only:** they were written
-with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow such scripts in competition rounds.
+Use an authorized, disposable training VM. **Practice only.** These scripts include AI-assisted work. Review the [CyberPatriot 19 Rules Book, sections 3009–3010.4](https://www.uscyberpatriot.org/app/uploads/2026/09/CP19_RulesBook_Final-_-2-Sep-2026.pdf#page=31) with your coach before using or sharing materials. Keep competition systems, credentials and private practice reports out of this repository.
+
+## Start with the guest operating system
+
+| Guest | Instructions | First safe step |
+|---|---|---|
+| Windows 10 or 11 | [Workstation](cp-practice-playbook/playbook/windows.md) | Run `.\Audit.ps1` from the reviewed `scripts` folder. |
+| Windows Server 2022 | [Bundled server kit](windows-server-2022/README.md) | Check the role and preview `.\Users.ps1 -ListFile .\users.txt` in the server kit. |
+| Ubuntu, Mint or Debian | [Linux](cp-practice-playbook/playbook/linux.md) | Use `bash scripts/ccp-script.sh --check-config practice.conf` as an ordinary user. |
+| FreeBSD 14 or 15 | [FreeBSD](cp-practice-playbook/playbook/freebsd.md) | Use `sh scripts/ccp-freebsd.sh --check-config practice.conf` as an ordinary user. |
+| Other Unix or Linux families | [Manual review](cp-practice-playbook/playbook/unix.md) | Identify the guest with `uname -s`. Leave both shell scripts off these systems. |
+
+Start from a clean snapshot and a second console login. Copy the [blank user list](cp-practice-playbook/examples/users.example.txt) or [configuration template](cp-practice-playbook/examples/practice.conf.example) to a private working file. Record required accounts, services, evidence and recovery steps on the [run sheet](cp-practice-playbook/RUN-SHEET.md). Use the [full playbook](https://github.com/jyu6058-eng/more-scripts/tree/codex-version) for the detailed checklists.
+
+**What changed in this version**
+
+- Windows Server 2022 protects generated passwords before attempting a change. Each deletion and reset needs an individual decision.
+- Cleanup preserves the original on failed moves, keeps separate recovery folders, and treats matching filenames in Windows system folders as manual review items.
+- Linux and FreeBSD check configuration without root, reject conflicting options, and signal incomplete file recovery with a nonzero exit. Undo applies to the entire run.
+- [Offline regression checks](tests/OFFLINE.md) exercise the safeguards without applying system settings. Historical image scores measure earlier revisions.
 
 ## What is in here
 
@@ -9,30 +27,30 @@ with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow
 |---|---|
 | [`scripts/`](scripts) | The scripts for Windows 10/11, Linux and FreeBSD |
 | [`windows-server-2022/`](windows-server-2022) | The Windows scripts for Server 2022, and [how to use them step by step](windows-server-2022/README.md) |
-| [`cp-practice-playbook/`](cp-practice-playbook) | A guide for an AI agent that finishes a practice image after the scripts |
+| [`cp-practice-playbook/`](cp-practice-playbook) | Offline setup, operator checklists and sample inputs |
 | [`answer-key/`](answer-key) | **Spoilers:** answers and scored items of six Windows Server practice images |
 | [`checklist/`](checklist) | One page to print: what to check by hand on a Windows image |
-| `tests/`, `.github/` | Only for GitHub: they check the scripts after every change |
+| `tests/`, `.github/` | Offline checks and separate disposable-VM test suites |
 
 **Windows scripts.** On Server 2022 use the ones in `windows-server-2022/scripts/`: there Audit, Harden and Users find and
 fix more. On Windows 10/11 use the ones in `scripts/`. Cleanup and Update are the same in both.
 
 | Script | What it does | Changes something? |
 |---|---|---|
-| `Audit.ps1` | Lists problems | Never |
+| `Audit.ps1` | Lists problems | Writes a report |
 | `Harden.ps1` | Security settings: passwords, firewall, Defender and more | Yes. `-DryRun` only shows the changes |
 | `Cleanup.ps1` | Bad programs, files, startup items, services, shares, firewall rules | Only with `-Apply`, and asks first |
 | `Users.ps1` | Compares users and administrators with the README's list | Only with `-Apply`, and asks first |
 | `Update.ps1` | Firefox, Thunderbird and Windows updates | Only with `-Apply`, and asks first |
 
-On Windows 10/11, `Cleanup.ps1` needs `-Force`, because it is made for Server 2022.
+`Cleanup.ps1` is designed for Server 2022. Keep its workstation guard enabled and use the manual checklist on Windows 10 or 11.
 
 **Linux and FreeBSD scripts**
 
 | Script | What it does | Changes something? |
 |---|---|---|
 | `ccp-script.sh` | Checks and fixes Mint, Ubuntu and Debian | Only with `--apply`, and asks about risky changes |
-| `ccp-evidence.py` | Finds clues for forensics questions on Linux | Never |
+| `ccp-evidence.py` | Optional Linux evidence collection | Can write a private report |
 | `ccp-freebsd.sh` | Checks and fixes FreeBSD 14 and 15 | Only with `--apply`, and asks first |
 
 ## How the general Windows scripts are tested
@@ -65,14 +83,11 @@ version). It shows what is old and changes nothing without `-Apply`:
     .\Update.ps1 -Apply -SkipWindows   # only the apps, asks before each one
     .\Update.ps1 -Apply                # Windows updates too: slow, take a snapshot first
 
-`scripts/Cleanup.ps1` handles programs, files, startup items, tasks, services, shares, the hosts file, firewall rules, web
-sites, SSH and FTP. It shows a preview without `-Apply`, asks before each change, and writes an `UNDO.txt`. Put the
-README's critical services after `-Keep`:
+`scripts/Cleanup.ps1` and its server copy are identical. On Server 2022, preview the same section and protected paths you plan to apply. Replace the names with the services your README actually requires.
 
-    .\Cleanup.ps1                      # preview, start here
-    .\Cleanup.ps1 -Apply -Keep rdp,ssh
+    .\Cleanup.ps1 -Only files -Keep rdp,ssh
 
-It is the same file as in `windows-server-2022/`. `tests/run-cleanup-basic.ps1` tests it here on Server 2022 and Windows 11.
+Only after checking the evidence and selection, add `-Apply`. The script puts backups in a separate `%LOCALAPPDATA%\CP-Cleanup-...` folder. Read `UNDO.txt` before restoring individual changes in reverse order. Keep each numbered file and its `.origin` record together. Uninstalled software may require the VM snapshot.
 
 `tests/run-update.ps1` tests `Update.ps1` on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
 Windows updates it installs only Defender's own, because the others need a restart. `tests/update-open.ps1` checks offline
@@ -86,9 +101,17 @@ A bug-fixed copy of [property-of-the-ccp](https://github.com/AtiqAhmedAhmedAhmed
 **Practice only.** The fixes were written with AI assistance and the original is by someone else.
 The CyberPatriot 19 Rules Book (3010.4.D, 3011.4) does not allow such scripts in competition rounds.
 
-    sudo bash scripts/ccp-script.sh --audit     # changes nothing, start here
-    sudo bash scripts/ccp-script.sh --apply     # asks before each change
-    sudo bash scripts/ccp-script.sh --undo RUN_ID
+Prepare `practice.conf` and `README.txt` using the [Linux quick start](cp-practice-playbook/playbook/linux.md). Run the first two commands without elevation.
+
+    bash scripts/ccp-script.sh --list
+    bash scripts/ccp-script.sh --check-config practice.conf
+    sudo bash scripts/ccp-script.sh --config practice.conf --readme README.txt --audit --only logging
+
+Review the output. Replace `--audit` with `--apply` only after approving this section. Run the same audit again and repeat the service tests. Record the apply ID. `sudo bash scripts/ccp-script.sh --undo RUN_ID` attempts to reverse the whole run.
+
+Linux and FreeBSD accept one mode at a time. A missing option value, unknown section or empty entry inside `--only` stops the run. Repeated `--only` lists are combined without duplicates. A single trailing comma is allowed. Use `--undo` and `--check-config` on their own. These checks verify syntax and common fields, while the operator verifies each requirement.
+
+**Upgrading a configuration file** — Both `--audit` and `--apply` now use the same checks as `--check-config`. Replace repeated definitions with one setting per key. Correct unknown keys, broken quotes and invalid port lists before running. A report may be created before a run stops. Always check its exit status.
 
 It reads the README on the Desktop. Check the lists it prints before you answer the first question: they decide which
 accounts, services and programs are protected. If it misreads something, write the lists yourself and add `--config FILE`:
@@ -99,12 +122,9 @@ accounts, services and programs are protected. If it misreads something, write t
     REQUIRED_SOFTWARE="nmap"          # must stay, although it looks forbidden
     EXTRA_PORTS="8080/tcp"            # must stay open in the firewall
 
-An empty list means "not known": then no account is offered for deletion and no service for stopping. Write `none` if the
-README really names none. Next to a question you see what the README says about it. "Kept, the README says ...": the sentence is
-clear, nothing is asked. "The README mentions it: ...": you decide, the script does not understand every sentence. Before
-the firewall question it lists the programs that could not be reached any more: compare these ports with the README. Sign in from a second terminal before you close the first one.
+Treat blank lists as unknown. Write `none` alone only if the README explicitly confirms no standard users or no critical services. Linux would interpret `none` in the administrator list as a login, so the checker rejects it. Review every service and port with the README before proceeding. Verify a fresh authorized sign-in before closing the initial session.
 
-What protects you while it runs:
+### Safeguards and limits
 
 - **Fake programs.** A practice image can replace a command like `chattr` with a program that never ends, or start one whenever
   an account is deleted. The script checks the programs it uses before the first step and offers to put the originals back.
@@ -132,35 +152,26 @@ or work by hand. "After a restart" is what counts:
 
 The rest needs a person: forensics questions, files to judge, and settings that differ on each image.
 
-## Linux: `scripts/ccp-evidence.py`
+## Linux evidence collection
 
-Collects evidence for forensics questions and "secure this system" challenges, such as Boeing-themed practice
-images. It fixes nothing and does not claim to know the answers: it prints what it finds, and you decide.
-Needs only Python 3.8 or newer. **Practice only**, for the same reason as above.
+For authorized practice questions, preserve relevant evidence before cleanup. If the reviewed optional tool is available, limit it to the specific files and questions you need.
 
-    sudo python3 scripts/ccp-evidence.py                          # everything
-    sudo python3 scripts/ccp-evidence.py --only questions,files   # sections: questions files programs system hashes
-    sudo python3 scripts/ccp-evidence.py --wordlist rockyou.txt   # words to try on the hashes it finds
-    sudo python3 scripts/ccp-evidence.py --out report.txt         # also save the report
+    sudo python3 scripts/ccp-evidence.py --only questions,files
 
-Run it **before** `ccp-script.sh --apply`, which can remove evidence. It opens files for reading only, starts no
-other program (so it never runs anything it finds) and skips the folders of scoring software. The report can contain
-passwords and typed commands from the image, so treat it as private.
+Review results locally. Keep sensitive data and answers out of logs, chats and commits. Do not execute unfamiliar files.
 
-It cannot tell you what a program *does*: a predictable code, a missing permission check or a MITRE ATT&CK number
-still needs a person to try the program and think. Settings that are merely weak are the job of `ccp-script.sh --audit`.
+## FreeBSD 14 and 15
 
-`python3 tests/linux/evidence.py` plants a fake disk in a temporary folder and checks the report. It needs no root
-rights or Docker. Not covered: a complete desktop installation, where more harmless files will be listed.
+Use the [FreeBSD quick start](cp-practice-playbook/playbook/freebsd.md) to stage the files. The first two commands need no root access.
 
-## FreeBSD 14 and 15: `scripts/ccp-freebsd.sh`
+    sh scripts/ccp-freebsd.sh --list
+    sh scripts/ccp-freebsd.sh --check-config practice.conf
 
-The same idea for FreeBSD, written from scratch in plain `sh` for FreeBSD's own tools (pw, pf, sysrc,
-login.conf, pkg). The Linux script does not run there. **Practice only**, for the same reason.
+From the protected kit folder as the lab administrator, preview one section.
 
-    sh scripts/ccp-freebsd.sh --audit           # as root; changes nothing, start here
-    sh scripts/ccp-freebsd.sh --apply           # asks before each change
-    sh scripts/ccp-freebsd.sh --undo RUN_ID
+    sh ccp-freebsd.sh --config practice.conf --readme README.txt --audit --only logging
+
+For an approved change, repeat that exact command with `--apply` in place of `--audit`. Check the report and service workflows. `sh ccp-freebsd.sh --undo RUN_ID` attempts to recover the entire run. Verify access again after recovery.
 
 It does not take the lists from the README by itself: type them when asked, or use `--config FILE` with the same lines
 as above. Here too an empty list means "not known" and `none` means nobody. `CRITICAL_SERVICES` may also name the server's

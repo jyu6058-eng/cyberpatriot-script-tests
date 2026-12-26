@@ -1,0 +1,12 @@
+# Copy to practice.conf. Keep each line quoted. Use UTF-8 text.
+# Separate entries with spaces. Use actual login names from the lab README.
+# Empty means unknown for admins, users and services. Verify them before apply.
+# Only use "none" alone for USERS or SERVICES when the lab explicitly says so.
+AUTHORIZED_ADMINS=""
+AUTHORIZED_USERS=""
+CRITICAL_SERVICES=""
+REQUIRED_SOFTWARE=""
+# Use a port and protocol for each required nonstandard listener, e.g. 8080/tcp.
+EXTRA_PORTS=""
+# Leave blank. Do not store any password in this file.
+NEW_PASSWORD=""

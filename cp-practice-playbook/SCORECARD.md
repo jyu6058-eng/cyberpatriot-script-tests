@@ -1,7 +1,8 @@
 # Comparing agents
 
-Fair test: same snapshot, same prompt from `START.md`, same time limit, new chat, no help, at least two images. One image says little: luck counts.
-Read the score from the image's own scoring report.
+Use the [same baseline](START.md#1-prepare-a-clean-starting-point), kit, exact commit, private task instructions, time limit and decision policy for every attempt. Start a fresh session with each eligible reviewer. Repeat on a second unseen, authorized practice image before drawing conclusions.
+
+Keep a private [run sheet](RUN-SHEET.md) for each attempt. Read the visible score before and after, record penalties separately, and test the same service workflows. Leave missing scores or untested checks marked **open**. A broken required service or lost sign-in matters even when the score rises. Keep the results below as historical observations. They do not measure the Codex version.
 
 | Image | Agent and model | With playbook? | Time | Points | Problems found | Penalties | Services broken | Forensics right | Asked for help |
 |---|---|---|---|---|---|---|---|---|---|

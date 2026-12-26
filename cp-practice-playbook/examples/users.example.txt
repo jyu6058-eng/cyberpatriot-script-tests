@@ -1,0 +1,9 @@
+# Save a working copy as users.txt. Use logon names only.
+# The blank template intentionally has no administrators and cannot authorize changes.
+# Add one name per line. Include your verified administrator under [admins].
+# Place (you) after your own logon name. Omit passwords and external account details.
+[admins]
+
+[users]
+# If people are authorized by role or you are unsure, keep this list blank.
+# Use none alone only when the lab explicitly allows no standard users.
