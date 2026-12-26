@@ -380,8 +380,8 @@ is_stock() {
 }
 
 owned_files() {
-  # Every file that a package installed, sorted (made once per run)
-  [ -f "$TMP/owned" ] || pkg query -a '%Fp' 2>/dev/null | sort > "$TMP/owned"
+  # Every file that a package installed, sorted (made once per run). Not the ones of FreeBSD itself: /etc/crontab is the machine's own list of jobs
+  [ -f "$TMP/owned" ] || pkg query -a '%n %Fp' 2>/dev/null | sed -e '/^FreeBSD-/d' -e 's/^[^ ]* //' | sort > "$TMP/owned"
 }
 
 homes() {
@@ -393,7 +393,61 @@ homes() {
 }
 
 pkg_ready() { pkg -N > /dev/null 2>&1; }
-pkg_owner() { pkg_ready && pkg which -q "$1" 2>/dev/null; }
+base_is_pkg() { pkg_ready && [ -n "$(pkg query -e '%n = FreeBSD-runtime' %n 2>/dev/null)" ]; }   # FreeBSD itself consists of packages
+pkg_owner() {
+  # The package that brought a file. Since FreeBSD 15 the system itself can consist of packages (FreeBSD-ssh ...): those do not count,
+  # or every changed file of the system would look like a program that somebody installed on purpose
+  local o
+  pkg_ready && o=$(pkg which -q "$1" 2>/dev/null) && [ -n "$o" ] || return 1
+  case $o in FreeBSD-*) return 1 ;; esac
+  printf '%s\n' "$o"
+}
+
+pkg_unchanged() {
+  # pkg_unchanged FILE: it belongs to a package and is still as the package brought it (pkg knows its checksums, of several kinds)
+  local own c
+  own=$(pkg_owner "$1"); [ -n "$own" ] || return 1
+  c="$TMP/sum.$own"
+  [ -f "$c" ] || { pkg check -sq "$own" > "$c" 2>&1 || [ -s "$c" ] || echo "failed" > "$c"; }
+  [ -f "$1" ] && ! grep -qxF failed "$c" && ! grep -qF -- "$1" "$c"
+}
+
+jail_roots() {
+  # The folders of jails, and of the base system that they share. In there lies another complete FreeBSD
+  local d
+  [ -f "$TMP/jroots" ] || {
+    jls path 2>/dev/null
+    sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*"\{0,1\}\([^";$]*\)"\{0,1\};.*/\1/p' /etc/jail.conf /etc/jail.conf.d/*.conf 2>/dev/null
+    ls -d /usr/jails/* /usr/jail/* /jails/* /jail/* /usr/local/jails/* /usr/local/jails/containers/* /usr/local/bastille/jails/*/root /usr/local/bastille/releases/* /var/jail/* /var/jails/* 2>/dev/null
+  } | while IFS= read -r d; do
+    [ -d "$d" ] && { [ -d "$d/usr/bin" ] || [ -L "$d/usr/bin" ]; } && d=$(realpath "$d") && [ "$d" != / ] && printf '%s\n' "$d"
+  done | sort -u > "$TMP/jroots.new"
+  [ -f "$TMP/jroots" ] || mv "$TMP/jroots.new" "$TMP/jroots"
+  cat "$TMP/jroots"
+}
+
+jail_of() {
+  # jail_of FILE: the folder of the jail that holds it
+  jail_roots | awk -v f="$1" 'index(f, $0 "/") == 1 && length($0) > length(b) {b = $0} END {if (b != "") print b; exit b == ""}'
+}
+
+jail_suid() {
+  # jail_suid JAIL FILE: is this SUID program a normal one? 0 = yes, 1 = no, 2 = cannot be compared, 3 = from a package of the jail
+  local rel=${2#"$1"} own s
+  for s in /bin/sh /bin/csh /usr/local/bin/bash /usr/local/bin/zsh "$1/bin/sh" "$1/bin/csh" "$1/usr/local/bin/bash"; do [ -f "$s" ] && cmp -s "$s" "$2" && return 1; done
+  case $BASE_SUID in
+    *" $rel "*)
+      cmp -s "$2" "$rel" && return 0
+      # The jail can have another version of FreeBSD
+      [ -f "$1/bin/freebsd-version" ] && [ "$(sed -n 's/^USERLAND_VERSION=//p' "$1/bin/freebsd-version")" != "$(sed -n 's/^USERLAND_VERSION=//p' /bin/freebsd-version)" ] && return 2
+      return 1 ;;
+  esac
+  [ -f "$1/var/db/pkg/local.sqlite" ] || return 1
+  own=$(pkg -r "$1" which -q "$rel" 2>/dev/null)
+  [ -n "$own" ] || return 1
+  printf '%s' "$rel" | grep -qE "$PKG_SUID" && return 0
+  return 3
+}
 
 is_human() {
   # is_human UID SHELL: a person's account (service accounts of ports are below 1000)
@@ -1023,6 +1077,10 @@ pam_backdoors() {
       fi
       continue
     fi
+    # Exactly what a package brings along (gdm-autologin lets the chosen user in without a password, that is its purpose)
+    case $f in *.sample) pkg_unchanged "$f" && continue ;; esac
+    [ -f "$f.sample" ] && cmp -s "$f" "$f.sample" && pkg_unchanged "$f.sample" && continue
+    pkg_unchanged "$f" && continue
     if [ -n "$(pkg_owner "$f")" ]; then
       finding WARN "Unusual PAM line(s) in $f (it belongs to a package, so check first):"
       printf '%s\n' "$hits" | show
@@ -1365,8 +1423,44 @@ close_to_others() {
   fi
 }
 
+group_open_files() {
+  # When a whole folder is open to everybody, one question is enough. $TMP/walk keeps the rest for single questions
+  local d f kind n nd nf used top
+  grep "^[WD]$TAB" "$TMP/walk" | grep -vE "$SCORING" | tr '/' '\001' | sort -u -t "$TAB" -k2 | tr '\001' '/' > "$TMP/open"
+  # "TOP<tab>KIND<tab>PATH": TOP is the highest open folder, or a folder with five or more open files
+  awk -F '\t' '
+    { line[NR] = $0; kind[NR] = $1; path[NR] = $2; dir = $2; sub(/\/[^\/]*$/, "", dir); parent[NR] = dir; if ($1 == "W") count[dir]++ }
+    END { for (i = 1; i <= NR; i++) {
+      if (top != "" && index(path[i], top "/") == 1) t = top
+      else if (kind[i] == "D") { top = path[i]; t = top }
+      else t = (count[parent[i]] >= 5 && parent[i] != "") ? parent[i] : ""
+      if (t != "") print t "\t" line[i] } }' "$TMP/open" > "$TMP/groups"
+  job_files > /dev/null
+  while IFS= read -r f <&4; do grep -vE '^[[:space:]]*#' "$f" 2>/dev/null; done 4< "$TMP/jobs" > "$TMP/jobtext"
+  cut -f1 "$TMP/groups" | uniq -c | awk '$1 >= 3 {sub(/^ *[0-9]+ /, ""); print}' > "$TMP/tops"
+  while IFS= read -r top <&3; do
+    awk -F '\t' -v t="$top" '$1 == t {print $2 "\t" $3}' "$TMP/groups" > "$TMP/members"
+    # A file that a job or a service names gets its own question
+    used=0; : > "$TMP/members2"
+    while IFS="$TAB" read -r kind f <&4; do
+      if [ "$f" != "$top" ] && grep -qF -- "$f" "$TMP/jobtext"; then used=$((used + 1)); else printf '%s\t%s\n' "$kind" "$f" >> "$TMP/members2"; fi
+    done 4< "$TMP/members"
+    nf=$(grep -c '^W' "$TMP/members2"); nd=$(grep -c '^D' "$TMP/members2")
+    [ $((nf + nd)) -ge 3 ] || continue
+    finding HIGH "Everyone can change $nf file(s) and write in $nd folder(s) in $top, for example:"
+    cut -f2 "$TMP/members2" | grep -vxF -- "$top" | head -n 6 | show
+    cut -f2 "$TMP/members2" | sort > "$TMP/m3"
+    # these are done, whatever the answer is
+    awk -F '\t' 'NR == FNR {done[$0] = 1; next} !($1 != "S" && ($2 in done))' "$TMP/m3" "$TMP/walk" > "$TMP/walk2" && mv "$TMP/walk2" "$TMP/walk"
+    if ask_path "Remove write access for others from all of them (no if a program without root rights writes there)?" risky "$top"; then
+      while IFS= read -r f <&4; do [ -e "$f" ] && close_to_others "$f"; done 4< "$TMP/m3"
+      finding FIXED "$((nf + nd)) files and folders in $top are no longer world-writable."
+    fi
+  done 3< "$TMP/tops"
+}
+
 sec_permissions() {
-  local d f home kind own rootrun sh sev u uid
+  local d f home jskip kind own rootrun sh sev u uid
   banner "File permissions"
   perm /etc/master.passwd 600
   perm /etc/spwd.db 600
@@ -1425,7 +1519,8 @@ sec_permissions() {
 
   # One walk over every local disk or ZFS dataset for all file checks
   : > "$TMP/walk"
-  mount -p | awk '$3 ~ /^(ufs|zfs|tmpfs|ext2fs|nullfs|unionfs)$/ {print $2}' > "$TMP/mnt"
+  # (nullfs shows the files of another folder of this machine a second time: the base system of jails)
+  mount -p | awk '$3 ~ /^(ufs|zfs|tmpfs|ext2fs|unionfs)$/ {print $2}' > "$TMP/mnt"
   while read -r d <&3; do
   find -x "$d" \( -path /proc -o -path /dev -o -path /tmp -o -path /var/tmp -o -path "$WORK" -o -name "*[$NL$TAB]*" \) -prune -o \
     \( -type f \( -perm -4000 -o -perm -2000 \) -exec printf 'S\t%s\n' {} \; \) -o \
@@ -1434,11 +1529,22 @@ sec_permissions() {
   done 3< "$TMP/mnt"
   # SUID files are not wanted in temporary directories either
   find -x /tmp /var/tmp -type f \( -perm -4000 -o -perm -2000 \) -exec printf 'S\t%s\n' {} \; 2>/dev/null >> "$TMP/walk"
+  group_open_files
+  jskip=""
   while IFS="$TAB" read -r kind f <&3; do
     case $kind in
       S)
         case $BASE_SUID in *" $f "*) continue ;; esac
         printf '%s' "$f" | grep -qE "$SCORING" && continue
+        d=$(jail_of "$f")
+        if [ -n "$d" ]; then
+          jail_suid "$d" "$f"
+          case $? in
+            0) continue ;;
+            2) case " $jskip " in *" $d "*) ;; *) jskip="$jskip $d"; finding INFO "The jail $d has another version of FreeBSD, so its SUID programs were not compared with the ones of this machine." ;; esac; continue ;;
+            3) finding WARN "Unusual SUID/SGID program from a package of the jail $d (review): $f"; continue ;;
+          esac
+        fi
         own=$(pkg_owner "$f")
         if [ -n "$own" ] && printf '%s' "$f" | grep -qE "$PKG_SUID"; then continue; fi
         if [ -n "$own" ] && printf '%s' "$f" | grep -qE "$SHELLS"; then
@@ -2487,19 +2593,20 @@ sec_files() {
     [ -n "$d" ] && dirs="$dirs $d"
   done 3< /etc/passwd
   # shellcheck disable=SC2086
-  find $dirs \( -name .cache -o -name .mozilla -o -path "$WORK" -o -name "*[$NL$TAB]*" \) -prune -o -type f \( \
+  find $dirs \( -name .cache -o -name .mozilla -o -path "$WORK" -o -path '*/.config/*/Extensions' -o -path '*/go/pkg/mod' -o -name node_modules -o -name "*[$NL$TAB]*" \) -prune -o -type f \( \
     -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.m4a' -o -iname '*.m4v' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.ogg' -o \
     -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' -o -iname '*.wma' -o -iname '*.flv' -o -iname '*.mpg' -o \
     -iname '*.mpeg' -o -iname '*.webm' -o -iname '*.torrent' \) -print 2>/dev/null | sort > "$TMP/media0"
   # shellcheck disable=SC2086
-  find $dirs \( -name .cache -o -name .mozilla -o -path "$WORK" -o -name "*[$NL$TAB]*" \) -prune -o -type f \( \
+  find $dirs \( -name .cache -o -name .mozilla -o -path "$WORK" -o -path '*/.config/*/Extensions' -o -path '*/.config/*/ZxcvbnData' -o -path '*/go/pkg/mod' -o -name node_modules -o -name "*[$NL$TAB]*" \) -prune -o -type f \( \
     -iname '*password*' -o -iname '*passwd*' -o -iname '*credit*card*' -o -iname '*.pcap' -o -iname '*.pcapng' -o -iname '*.kdbx' -o \
     -iname 'rockyou*' -o -iname '*wordlist*' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' \) -print 2>/dev/null | sort > "$TMP/sens0"
   # Leave out what a package brought along (the icons of a web server)
   : > "$TMP/owned0"
   if grep -q '^/usr/local/' "$TMP/media0" "$TMP/sens0" && pkg_ready; then owned_files; cp "$TMP/owned" "$TMP/owned0"; fi
-  comm -23 "$TMP/media0" "$TMP/owned0" > "$TMP/media"
-  comm -23 "$TMP/sens0" "$TMP/owned0" > "$TMP/sens"
+  # The sounds and pictures of the scoring program must stay
+  comm -23 "$TMP/media0" "$TMP/owned0" | grep -vE "/[^/]*($SCORING)[^/]*/" > "$TMP/media"
+  comm -23 "$TMP/sens0" "$TMP/owned0" | grep -vE "/[^/]*($SCORING)[^/]*/" > "$TMP/sens"
   while IFS= read -r f <&3; do
     finding HIGH "Media file: $f"
     quarantine "$f" "media"
@@ -2688,6 +2795,8 @@ sec_backdoors() {
     only_new > "$TMP/onew"
     while IFS= read -r f <&3; do
       printf '%s' "$f" | grep -qE "$SCORING" && continue
+      # ezjail makes one for each jail: it shows the shared base system in there, read-only
+      case $f in /etc/fstab.*) [ -n "$(jail_roots)" ] && [ -z "$(active_hits '[^[:space:]]' "$f" | sed 's/^[0-9]*://' | grep -vE '^/[^[:space:]]*/basejail[[:space:]]+/[^[:space:]]*/basejail[[:space:]]+nullfs[[:space:]]+ro([[:space:]]|$)')" ] && continue ;; esac
       finding WARN "FreeBSD does not ship this file (check it): $f"
       grep -Iq . "$f" && active_hits '[^[:space:]]' "$f" | head -n 5 | show
       suspicious_lines "$f"
@@ -2726,11 +2835,18 @@ sec_backdoors() {
   # Shell settings of root and of every new account
   for f in /root/.cshrc /root/.profile /root/.shrc /root/.login; do
     [ -f "$f" ] && [ -f "/var/db/etcupdate/current$f" ] && ! is_stock "$f" || continue
-    hits=$(diff "/var/db/etcupdate/current$f" "$f" | sed -n 's/^> //p' | grep -E '^[[:space:]]*(alias|setenv|set path|export|PATH=|ENV=|source|\.|eval|/)' | head -n 8)
+    hits=$(diff "/var/db/etcupdate/current$f" "$f" | sed -n 's/^> //p' | grep -E '^[[:space:]]*(alias|setenv|set path|export|PATH=|ENV=|source|\.|eval|/)' \
+      | grep -vE '^[[:space:]]*(setenv[[:space:]]+(CLICOLOR|LSCOLORS)([[:space:]]+[A-Za-z0-9]+)?|export[[:space:]]+(ENV=\$HOME/\.shrc|(CLICOLOR|LSCOLORS)=[A-Za-z0-9]*))[[:space:]]*$' | head -n 8)
     [ -n "$hits" ] && { finding WARN "Lines that FreeBSD does not have in $f (an alias can replace su or passwd):"; printf '%s\n' "$hits" | show; }
   done
   # Protected files: nobody can repair them until the flag is gone
-  hits=$(find -x / \( -flags +schg -o -flags +uchg -o -flags +sappnd -o -flags +uappnd \) 2>/dev/null | grep -vE "^(/lib/lib(c|crypt|rt|thr)\.so\.[0-9]+|/usr/lib32/lib(c|crypt|rt|thr)\.so\.[0-9]+|/libexec/ld-elf(32)?\.so\.1|/sbin/init|/usr/bin/(chpass|crontab|login|passwd|su|chfn|chsh|yp.*|opie.*)|/var/empty|/boot/kernel/.*|$WORK/.*)\$" | head -n 20)
+  hits=$(find -x / \( -flags +schg -o -flags +uchg -o -flags +sappnd -o -flags +uappnd \) 2>/dev/null | grep -vE "^(/lib/lib(c|crypt|rt|sys|thr)\.so\.[0-9]+|/usr/lib32/lib(c|crypt|rt|sys|thr)\.so\.[0-9]+|/libexec/ld-elf(32)?\.so\.1|/sbin/init|/usr/bin/(chpass|crontab|login|passwd|su|chfn|chsh|yp.*|opie.*)|/var/empty|/boot/kernel/.*|$WORK/.*)\$" | head -n 20)
+  # (/var/empty and some libraries have this flag in every FreeBSD, also in the ones of jails)
+  hits=$(printf '%s\n' "$hits" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    d=$(jail_of "$f") && { [ "${f#"$d"}" = /var/empty ] || { [ -n "$(find "${f#"$d"}" -maxdepth 0 -flags +schg 2>/dev/null)" ] && cmp -s "$f" "${f#"$d"}"; }; } && continue
+    printf '%s\n' "$f"
+  done)
   [ -n "$hits" ] && { finding HIGH "Files with an immutable or append-only flag (clear it with 'chflags noschg,nouchg,nosappnd,nouappnd FILE'):"; printf '%s\n' "$hits" | show; }
   hits=$(find -x /etc /root /usr/local/etc /var/cron /home -acl 2>/dev/null | head -n 20)
   [ -n "$hits" ] && { finding WARN "Files with an access list, which 'ls -l' only shows as a plus sign (look: getfacl FILE, remove: setfacl -b FILE):"; printf '%s\n' "$hits" | show; }
@@ -2764,7 +2880,8 @@ sec_backdoors() {
     # some modules live in a file with another name (if_tap in if_tuntap.ko)
     case $f in */*) ;; *) grep -aqF "$base" /boot/kernel/linker.hints 2>/dev/null && continue ;; esac
     [ -e "/boot/modules/$base.ko" ] && [ -n "$(pkg_owner "/boot/modules/$base.ko")" ] && continue
-    finding HIGH "rc.conf loads a kernel module that FreeBSD does not ship (kld_list): $f"
+    if [ -e "$f" ] || [ -e "/boot/modules/$base.ko" ]; then finding HIGH "rc.conf loads a kernel module that FreeBSD does not ship (kld_list): $f"
+    else finding WARN "rc.conf wants to load the kernel module $f, but there is no such module here (kld_list)."; fi
   done
   for f in /boot/loader.conf /boot/loader.conf.local /boot/loader.conf.d/*.conf; do
     hits=$(active_hits '_load="?YES|init_path|init_script|init_shell|module_path' "$f")
@@ -2808,6 +2925,10 @@ sec_backdoors() {
 
   me=$(hostname); mes=$(hostname -s)
   hits=$(awk -v h="$me" -v s="$mes" '!/^[ \t]*(#|$)/ {for (i = 2; i <= NF; i++) {if ($i ~ /^#/) break; if ($i !~ /^localhost(\..*)?$/ && $i != h && $i != h "." && $i != s) {print NR ":" $0; next}}}' /etc/hosts)
+  # Names of an own network (.local, .lan ...) for this machine itself redirect nothing
+  hits=$(printf '%s\n' "$hits" | awk 'NF { l = $0; sub(/^[0-9]+:/, "", l); sub(/#.*/, "", l); n = split(l, a, /[ \t]+/); ok = (a[1] ~ /^127\./ || a[1] == "::1")
+    for (i = 2; i <= n; i++) if (a[i] != "" && a[i] !~ /\.(local|lan|internal|home|corp|test|localdomain|localhost)$/ && a[i] !~ /^localhost$/) ok = 0
+    if (!ok) print }')
   if [ -n "$hits" ]; then
     finding HIGH "Unusual line(s) in /etc/hosts (they can redirect web sites):"
     printf '%s\n' "$hits" | show
@@ -2862,7 +2983,7 @@ sec_updates() {
     [ -f "$f" ] || continue
     is_stock "$f" && continue
     if grep -vE '^[[:space:]]*#' "$f" | grep -qiE 'signature_type:[[:space:]]*"?none'; then finding HIGH "$f accepts packages without a signature."; fi
-    if grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -qiE 'FreeBSD:[[:space:]]*\{[^}]*enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)'; then
+    if grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -qiE 'FreeBSD(-ports)?(-kmods)?:[[:space:]]*\{[^}]*enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)'; then
       finding HIGH "$f switches FreeBSD's package server off, so packages get no updates."
       if ask "Take the 'enabled: no' out of $f (no if the README wants another server)?" risky "package server" repository mirror; then
         sed -E '/^[[:space:]]*#/! s/enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)"?/enabled: yes/' "$f" > "$TMP/repo" && put "$TMP/repo" "$f"
@@ -2872,14 +2993,16 @@ sec_updates() {
     fi
     if grep -vE '^[[:space:]]*#' "$f" | grep -iE 'url:' | grep -qviE 'freebsd\.org'; then finding WARN "$f uses a package server that is not FreeBSD's: check it."; fi
   done
-  if ! grep -qE "$FBCRON" /etc/crontab; then
+  # (freebsd-update does not work when FreeBSD itself consists of packages)
+  if base_is_pkg; then finding INFO "This FreeBSD consists of packages: 'pkg upgrade' updates the system too."
+  elif ! grep -qE "$FBCRON" /etc/crontab; then
     finding WARN "Security updates are not downloaded automatically."
     if ask "Check for them every day (freebsd-update cron)?"; then
       add_line /etc/crontab "$(printf '# Added by ccp-freebsd.sh\n0\t3\t*\t*\t*\troot\tfreebsd-update cron')"
       finding FIXED "freebsd-update runs every night and mails root when updates are ready."
     fi
   fi
-  if ask "Install FreeBSD security updates now (needs internet, can take long)?" risky; then
+  if ! base_is_pkg && ask "Install FreeBSD security updates now (needs internet, can take long)?" risky; then
     if ( umask 022; env PAGER=cat freebsd-update --not-running-from-cron fetch install ); then
       REBOOT=1
       finding FIXED "Installed the FreeBSD updates."
@@ -2899,7 +3022,7 @@ sec_updates() {
       locked=$(pkg lock -lq 2>/dev/null | tr '\n' ' ')
     fi
   fi
-  if pkg_ready && ask "Update all packages now (pkg upgrade)?" risky; then
+  if pkg_ready && ask "Update all packages now (pkg upgrade)$(base_is_pkg && echo ', which also updates FreeBSD itself (no if the README forbids that)')?" risky upgrade "operating system"; then
     if pkg update -q && pkg upgrade -y; then finding FIXED "Packages are up to date${locked:+, except the locked ones: $locked}."; else finding WARN "pkg upgrade failed: see the messages above."; fi
   fi
 }

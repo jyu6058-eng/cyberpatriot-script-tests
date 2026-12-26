@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests for scripts/ccp-freebsd.sh. Plants problems and changes users, PAM, sshd, pf and rc.conf,
-# so run it only as root in a disposable FreeBSD 14 VM:
+# so run it only as root in a disposable FreeBSD 14 or 15 VM (run.sh in this folder makes one for each group):
 #   CCP_TEST_VM=1 sh tests/freebsd/cases.sh [GROUP...]
 # The group "packages" needs sudo, doas, nmap and gnuchess (pkg install sudo doas nmap gnuchess),
 # the group "apps" needs sudo, bash, vsftpd, apache24 and samba422; "needs", "yesall", "corners" and "walls" need
@@ -8,6 +8,9 @@
 [ "${CCP_TEST_VM:-}" = 1 ] && [ "$(uname -s)" = FreeBSD ] || { echo "Only for a disposable FreeBSD VM (see the top of this file)." >&2; exit 1; }
 S=${SCRIPT:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/ccp-freebsd.sh}
 OUT=/root/t.out; CONF=/root/t.conf; P=0; F=0
+# FreeBSD 15 has no FTP server of its own any more, and its package server has another name
+ftpd() { [ -x /usr/libexec/ftpd ]; }
+repo() { if pkg -vv | grep -q '^  FreeBSD-ports: {'; then echo FreeBSD-ports; else echo FreeBSD; fi; }
 check() { what=$1; shift; if "$@" > /dev/null 2>&1; then P=$((P + 1)); echo "PASS $what"; else F=$((F + 1)); echo "FAIL $what"; fi; }
 no() { ! "$@"; }
 out() { grep -qE -- "$1" "$OUT"; }
@@ -326,7 +329,7 @@ review2() {
   check "a password with a quote and # is read whole" test "$(lib 'load_config /root/q.conf; echo "$NEW_PASSWORD"')" = 'Str0ng!Pa"ss#9x'
   check "a name can start with a digit" test "$(lib 'load_config /root/q.conf; check_names; echo ok')" = ok
   printf '* * * * *\troot\t/usr/bin/updatectl; : freebsd-update cron\n' >> /etc/crontab
-  audit backdoors,updates; check "a job cannot hide behind the update command" out 'updatectl'; check "...nor count as automatic updates" out 'not downloaded automatically'
+  audit backdoors,updates; check "a job cannot hide behind the update command" out 'updatectl'; pkg info -e FreeBSD-runtime || check "...nor count as automatic updates" out 'not downloaded automatically'
 
   command -v visudo > /dev/null || { echo "SKIP sudo (not installed)"; return; }
   echo 'Good!Pass2026x' | pw usermod alice -h 0; X=/usr/local/etc/sudoers.d/x
@@ -395,13 +398,13 @@ review3() {
   conf 'ssh ftp nfs'; pw useradd ftp -d /var/ftp -s /usr/sbin/nologin; mkdir -p /var/ftp /srv; echo hello > /var/ftp/x.txt; chmod 755 /var/ftp /srv; chmod 644 /var/ftp/x.txt
   echo '/srv -network 10.9.9.0/24' > /etc/exports; sysrc ftpd_enable=YES nfs_server_enable=YES mountd_enable=YES rpcbind_enable=YES > /dev/null
   service ftpd start > /dev/null 2>&1; service nfsd start > /dev/null 2>&1; sleep 2; jailclient
-  check "(plant) FTP works without a firewall" getftp
-  apply firewall; check "the question says that a range is opened" out '\? Turn on pf.*49152:65535/tcp: file transfers of ftpd'
+  if ftpd; then check "(plant) FTP works without a firewall" getftp; else echo "SKIP this FreeBSD has no ftpd"; fi
+  apply firewall; ! ftpd || check "the question says that a range is opened" out '\? Turn on pf.*49152:65535/tcp: file transfers of ftpd'
   check "pf is on" sh -c 'pfctl -s info | grep -q "Status: Enabled"'
-  check "passive FTP works through the firewall" getftp
+  ! ftpd || check "passive FTP works through the firewall" getftp
   check "NFS clients can ask mountd" jexec cl timeout 20 showmount -e 10.9.9.1
   audit firewall; check "second audit accepts it" no out '^\[HIGH'
-  sed -i '' '/49152/d' /etc/pf.conf; audit firewall; check "a missing port in our own pf.conf is reported" out 'HIGH.*does not open.*49152:65535/tcp'
+  sed -i '' '/49152/d' /etc/pf.conf; audit firewall; ! ftpd || check "a missing port in our own pf.conf is reported" out 'HIGH.*does not open.*49152:65535/tcp'
   nojail; pfoff; service nfsd stop > /dev/null 2>&1; service mountd stop > /dev/null 2>&1; service ftpd stop > /dev/null 2>&1; service rpcbind stop > /dev/null 2>&1
   sysrc ftpd_enable=NO nfs_server_enable=NO mountd_enable=NO rpcbind_enable=NO > /dev/null; sysrc -x mountd_flags; rm -f /etc/exports; pw userdel ftp; conf ssh
 
@@ -443,7 +446,7 @@ review3() {
   mkdir -p /etc/rc.conf.d/cron /boot/loader.conf.d; echo '/var/db/y &' > /etc/rc.conf.d/cron/x; echo 'evil_load="YES"' > /boot/loader.conf.d/x.conf; sysrc kld_list='evil if_tap' > /dev/null
   cp /usr/bin/nc /var/db/mkd; /var/db/mkd -lk 7722 > /dev/null 2>&1 & sleep 1
   audit backdoors,files
-  for t in 'data/dave/.profile' 'data/dave/.forward' 'eve/.ssh/authorized_keys' '/etc/daily.local' '/etc/rc.conf runs commands' '/etc/rc.conf.d/cron/x runs commands' '/etc/rc.subr was changed' 'at job' 'loader.conf.d/x.conf' 'kld_list.: evil' 'no package listens on .*7722' 'Media file: /data/dave/a.mp3'; do check "audit reports: $t" out "^\[.*$t"; done
+  for t in 'data/dave/.profile' 'data/dave/.forward' 'eve/.ssh/authorized_keys' '/etc/daily.local' '/etc/rc.conf runs commands' '/etc/rc.conf.d/cron/x runs commands' '/etc/rc.subr was changed' 'at job' 'loader.conf.d/x.conf' 'kernel module evil, but there is no such module' 'no package listens on .*7722' 'Media file: /data/dave/a.mp3'; do check "audit reports: $t" out "^\[.*$t"; done
   check "values over several lines are no commands" no out '^ +[0-9]+:(multi|ref|b c)'; check "a module of FreeBSD gives no alarm" no out 'kld_list.*if_tap'
   apply backdoors
   check "cron notices that a job was disabled" sh -c 'grep -q "^# DISABLED" /var/cron/tabs/bob && [ -n "$(find /var/cron/tabs -maxdepth 0 -newer /root/stamp)" ]'
@@ -578,9 +581,10 @@ lists() {  # "none", empty lists, people who need a repair and not a deletion
 corners() {
   conf ssh; echo 'Root!Pass2026x' | pw usermod root -h 0; audit backdoors,kernel; cp "$OUT" /root/clean.out
   check "a clean system gives none of these alarms" no grep -E 'does not ship this file|start another program|immutable|access list|mailer.conf|by itself \(as root\)|libmap|mac_do|imitates' /root/clean.out
+  grep -E -A4 'does not ship this file|start another program|immutable|access list|mailer.conf|by itself \(as root\)|libmap|mac_do|imitates' /root/clean.out | head -20 | sed 's/^/  clean: /'
   mkdir -p /opt/z /usr/local/etc/libmap.d /etc/syslog.d /etc/newsyslog.conf.d /usr/local/etc/pkg/repos; printf '#!/bin/sh\nexit 0\n' > /opt/z/run; chmod 755 /opt/z/run
   sed -i '' 's#^sendmail.*#sendmail /opt/z/run#' /etc/mail/mailer.conf; echo '*.* |/opt/z/run' > /etc/syslog.d/z.conf; echo 'cron_program="/opt/z/run"' >> /etc/rc.conf; printf 'path: ["/"]\ntrigger: { type: lua, script: "x" }\n' > /usr/local/share/pkg/triggers/z.ucl
-  echo 'libopie.so.8 /opt/z/x.so' > /usr/local/etc/libmap.d/z.conf; echo x > /usr/local/etc/apache24/envvars.d/z.env; echo 'FreeBSD: { enabled: no }' > /usr/local/etc/pkg/repos/FreeBSD.conf; echo x > /etc/locked; chflags schg /etc/locked; echo 'alias su /opt/z/run' >> /root/.cshrc
+  echo 'libopie.so.8 /opt/z/x.so' > /usr/local/etc/libmap.d/z.conf; echo x > /usr/local/etc/apache24/envvars.d/z.env; REPO=$(repo); echo "$REPO: { enabled: no }" > /usr/local/etc/pkg/repos/FreeBSD.conf; echo x > /etc/locked; chflags schg /etc/locked; echo 'alias su /opt/z/run' >> /root/.cshrc
   sed -i '' 's/pam_passwdqc.so.*/pam_passwdqc.so min=1,1,1,1,1 enforce=none/; s/^#password/password/' /etc/pam.d/passwd; sed -i '' '/pam_unix/ s/$/ nullok/' /etc/pam.d/sshd; sed -i '' 's/:tc=auth-defaults:/&/; s/^default:\\$/default:\\\n\t:passwordtime=10y:\\/' /etc/login.conf; cap_mkdb /etc/login.conf
   mkdir -p /usr/local/etc/sudoers.d; echo 'Defaults exempt_group=staff, targetpw' > /usr/local/etc/sudoers.d/z; chmod 440 /usr/local/etc/sudoers.d/z; sysctl vfs.usermount=1 > /dev/null
   mkdir -p /etc/rc.conf.d; echo 'sshd_flags="-oPermitRootLogin=yes"' > /etc/rc.conf.d/sshd
@@ -588,7 +592,7 @@ corners() {
   for t in 'mailer.conf.*opt/z/run' 'does not ship this file.*syslog.d/z.conf' 'start another program' 'by itself .as root.*triggers/z.ucl' 'envvars.d/z.env' 'libmap.d/z.conf replaces' 'server off' 'immutable or append' 'alias can replace' 'lets weak passwords through' 'pam.d/sshd differs' 'passwordtime|10y' 'Risky sudo rule' 'overrides.*unsafe settings'; do check "audit reports: $t" out "$t"; done
   apply auth,sudo,ssh,kernel,backdoors,updates 
   check "mail is FreeBSD's own again" cmp /etc/mail/mailer.conf /var/db/etcupdate/current/etc/mail/mailer.conf; check "unowned triggers and settings are gone" no ls /usr/local/share/pkg/triggers/z.ucl /usr/local/etc/apache24/envvars.d/z.env /usr/local/etc/libmap.d/z.conf
-  check "the package server is on" sh -c 'pkg -vv | grep -A3 "FreeBSD: {" | grep -q "enabled.*yes"'; check "short passwords are refused" no sh -c 'printf "ab1\nab1\n" | su bob -c "passwd -l"'; check "sshd asks for a password again" no grep -q nullok /etc/pam.d/sshd
+  check "the package server is on" sh -c "pkg -vv | grep -A3 '^  $REPO: {' | grep -q 'enabled.*yes'"; check "short passwords are refused" no sh -c 'printf "ab1\nab1\n" | su bob -c "passwd -l"'; check "sshd asks for a password again" no grep -q nullok /etc/pam.d/sshd
   check "passwords expire in a year at most" sh -c 'grep -A9 "^default:" /etc/login.conf | grep -q passwordtime=90d'; check "the sudo defaults are off" no grep -q '^Defaults' /usr/local/etc/sudoers.d/z; check "vfs.usermount is off" test "$(sysctl -n vfs.usermount)" = 0
   check "root cannot use SSH through rc.conf.d" no sh -c 'ps -axww -o command | grep -i "[s]shd.*PermitRootLogin=yes" || grep -q PermitRootLogin=yes /etc/rc.conf.d/sshd'; check "single-user mode asks for a password" grep -q '^console.*insecure' /etc/ttys; check "DTrace only looks" grep -q 'allow_destructive_dtrace="0"' /boot/loader.conf
   audit kernel,backdoors; check "its own console line is no alarm" no out 'ttys was changed'
@@ -620,7 +624,7 @@ walls() {  # firewalls that were there before, Apache with two files
   echo 'pass all' > /etc/pf.conf; audit firewall; check "rules that only count after a reboot are checked too" out 'HIGH.*After a reboot pf does not block'; echo 'nonsense here' > /etc/pf.conf; audit firewall; check "...and a file that pf cannot read" out 'HIGH.*cannot read'
   printf 'pass all\n' > /usr/local/etc/pf.conf; sysrc pf_rules=/usr/local/etc/pf.conf > /dev/null; pfctl -f /usr/local/etc/pf.conf 2> /dev/null; apply firewall; check "the file that pf reads at boot is changed" grep -q '^block in log all' /usr/local/etc/pf.conf
   pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; sysrc -x pf_rules; kenv net.inet.ip.fw.default_to_accept=1 > /dev/null; sysrc firewall_enable=YES firewall_type=open firewall_quiet=YES > /dev/null; service ipfw start > /dev/null 2>&1
-  apply firewall; check "ipfw blocks" sh -c 'ipfw list | tail -n 2 | grep -q "deny ip from any to any"'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
+  apply firewall; ipfw list | tail -n 3 | sed 's/^/  ipfw: /'; check "ipfw blocks" sh -c 'ipfw list | grep -E " (allow|deny) ip from any to any$" | tail -n 2 | head -n 1 | grep -q deny'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
   service ipfw stop > /dev/null 2>&1; sysctl net.inet.ip.fw.enable=0 > /dev/null; sysrc firewall_enable=NO > /dev/null
   printf 'ServerTokens Full\nTraceEnable On\n<Directory "/usr/local/www/apache24/data">\n  Options All\n</Directory>\n' > /usr/local/etc/apache24/Includes/zz.conf; service apache24 restart > /dev/null 2>&1; apply apps
   check "Apache hides its version, also with two files" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^Server: Apache" | grep -qv /'; check "...and ignores TRACE" no sh -c 'printf "TRACE / HTTP/1.0\r\nX-T: 1\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^X-T"'
@@ -629,8 +633,49 @@ walls() {  # firewalls that were there before, Apache with two files
   conf 'ssh nginx'; apply apps; check "nginx: files without .conf are found" grep -q 'autoindex off' /usr/local/etc/nginx/sites/intranet; check "nginx hides its version" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 81 | tr -d "\r" | grep -qx "Server: nginx"'
 }
 
+jails() {  # what LolMeBSD, a practice image with ezjail, showed: normal things that looked like malware, and one question per file
+  conf ssh; B=/usr/jails/basejail; mkdir -p $B/usr/bin $B/bin $B/lib $B/var/empty /usr/jails/shop/usr/bin /usr/jails/shop/usr/local/bin /usr/jails/shop/basejail /usr/jails/old/usr/bin /usr/jails/old/bin
+  cp /bin/freebsd-version $B/bin/; for x in su passwd login; do cp /usr/bin/$x $B/usr/bin/; chmod 4555 $B/usr/bin/$x; done; cp /lib/libc.so.7 $B/lib/; chflags schg $B/lib/libc.so.7 $B/var/empty
+  cp /bin/sh $B/usr/bin/lock; chmod 4555 $B/usr/bin/lock; cp /usr/bin/id $B/usr/bin/quota; chmod 4555 $B/usr/bin/quota   # two fakes with the names of normal programs
+  cp /usr/bin/id /usr/jails/shop/usr/local/bin/helper; chmod 4755 /usr/jails/shop/usr/local/bin/helper
+  sed 's/^USERLAND_VERSION=.*/USERLAND_VERSION="13.0-RELEASE"/' /bin/freebsd-version > /usr/jails/old/bin/freebsd-version; cp /usr/bin/id /usr/jails/old/usr/bin/su; cp /bin/csh /usr/jails/old/usr/bin/passwd; chmod 4555 /usr/jails/old/usr/bin/su /usr/jails/old/usr/bin/passwd
+  mount -t nullfs -o ro $B /usr/jails/shop/basejail
+  # a folder that is open for everybody, with a file that a job uses, and one open file somewhere else
+  mkdir -p /srv/share/a/b; for i in 1 2 3 4 5 6 7 8 9; do echo x > "/srv/share/a/f $i"; done; echo x > /srv/share/a/b/job.txt; chmod -R 777 /srv/share; mkdir -p /srv/share-two; echo x > /srv/share-two/one; chmod 666 /srv/share-two/one
+  echo '0 3 * * * root /bin/cat /srv/share/a/b/job.txt' >> /etc/crontab
+  mkdir -p /srv/many; for i in 1 2 3 4 5 6; do echo x > /srv/many/$i.txt; done; chmod 666 /srv/many/*
+  apply permissions
+  check "SUID programs of a jail that are FreeBSD's own are normal" no out 'basejail/usr/bin/(su|passwd|login)'; check "...also through the second mount" no out 'shop/basejail'
+  check "a shell under the name of a normal program is found" out 'CRITICAL.*basejail/usr/bin/lock'; check "...and another program too" out 'CRITICAL.*basejail/usr/bin/quota'; check "...both lose the bits" find $B/usr/bin/lock $B/usr/bin/quota -perm -4000 -exec false {} +
+  check "a SUID program of nobody in a jail is found" out 'CRITICAL.*shop/usr/local/bin/helper'
+  check "a jail with another version is not compared" out 'INFO.*jails/old has another version'; check "...but a shell in it is found" out 'CRITICAL.*old/usr/bin/passwd'; check "...and nothing else" no out 'CRITICAL.*old/usr/bin/su'
+  check "one question for a whole open folder" test "$(grep -c '^? .*all of them.* y$' "$OUT")" = 2; check "...with examples" out '/srv/share/a/f 3'; check "...it is closed" test "$(find /srv/share /srv/many -perm -0002 | wc -l | tr -d ' ')" = 0
+  check "a file that a job uses has its own question" out '^\[HIGH\] Everyone can change this file: /srv/share/a/b/job.txt'; check "a single open file too" out '^\[HIGH\] Everyone can change this file: /srv/share-two/one'
+  undo; check "--undo: everything is open again" test "$(find /srv/share /srv/many -perm -0002 | wc -l | tr -d ' ')" = 19
+  umount /usr/jails/shop/basejail
+  # sounds of the scoring program, a browser, names of the own network
+  mkdir -p /opt/aeacus/assets/wav /home/bob/.config/chromium/Default/Extensions/x/1/a /home/bob/.config/chromium/ZxcvbnData/3; for f in /opt/aeacus/assets/wav/alarm.wav /home/bob/.config/chromium/Default/Extensions/x/1/a/n.webm /home/bob/.config/chromium/ZxcvbnData/3/passwords.txt /home/bob/song.mp3 /home/bob/.config/chromium/secret-passwords.txt; do echo x > "$f"; done
+  apply files; check "the scoring program keeps its sounds" test -f /opt/aeacus/assets/wav/alarm.wav; check "...they are not even mentioned" no out 'alarm\.wav'; check "a song is still found" no test -f /home/bob/song.mp3
+  check "files of a browser are no finding" no out 'n\.webm|ZxcvbnData'; check "...a hidden list next to them is" out 'secret-passwords'
+  printf '127.0.0.1 shop.local mail.shop.local\n127.0.0.1 update.example.com\n6.6.6.6 files.local\n' >> /etc/hosts; printf 'export ENV=$HOME/.shrc\nalias su=/tmp/su\n' >> /root/.profile; printf '%s\n' "$B /usr/jails/shop/basejail nullfs ro 0 0" > /etc/fstab.shop; printf '%s\n/ /usr/jails/old/host nullfs rw 0 0\n' "$B /usr/jails/old/basejail nullfs ro 0 0" > /etc/fstab.old
+  sysrc kld_list+=nosuchmodule > /dev/null
+  audit backdoors; check "own names for this machine are fine" no out '[0-9]+:127.0.0.1 shop.local'; check "...a real address on it is not" out '[0-9]+:127.0.0.1 update.example.com'; check "...an own name on a foreign address is not" out '[0-9]+:6.6.6.6 files.local'
+  check "FreeBSD's ENV line is fine" no out 'export ENV='; check "...an alias for su is not" out 'alias su='
+  check "ezjail's fstab is fine" no out 'check it.: /etc/fstab.shop'; check "...one that shows the jail the whole disk is not" out 'check it.: /etc/fstab.old'
+  check "protected files of a jail are normal" no out 'basejail/(lib/libc|var/empty)'; check "a module that does not exist is said to be missing" out 'WARN.*nosuchmodule.*no such module'
+  # PAM settings that a package brings
+  if pkg -N > /dev/null 2>&1; then
+    mkdir -p /tmp/pk/usr/local/etc/pam.d; printf 'auth required pam_permit.so\naccount required pam_permit.so\n' > /tmp/pk/usr/local/etc/pam.d/autotest.sample
+    printf 'name: ccptest\nversion: "1"\norigin: local/ccptest\ncomment: test\ndesc: test\nmaintainer: a@example.com\nwww: http://example.com\nprefix: /usr/local\n' > /tmp/pk.m; echo /usr/local/etc/pam.d/autotest.sample > /tmp/pk.l
+    (cd /tmp && pkg create -M /tmp/pk.m -p /tmp/pk.l -r /tmp/pk -o /tmp) > /dev/null 2>&1; pkg add /tmp/ccptest-1.pkg > /dev/null 2>&1
+    check "(plant) the package is there" pkg info -e ccptest; cp /usr/local/etc/pam.d/autotest.sample /usr/local/etc/pam.d/autotest; audit auth; check "PAM settings exactly as in the package are fine" no out 'autotest'
+    echo 'auth sufficient pam_exec.so /tmp/x' >> /usr/local/etc/pam.d/autotest; audit auth; check "...changed ones are not" out 'autotest'
+    echo 'auth sufficient pam_exec.so /tmp/x' >> /usr/local/etc/pam.d/autotest.sample; cp /usr/local/etc/pam.d/autotest.sample /usr/local/etc/pam.d/autotest; audit auth; check "...not even if the sample was changed too" out 'autotest'
+  else echo "SKIP pkg is not installed"; fi
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]
