@@ -65,6 +65,23 @@ $list = Read-AccountList "[admins]`noperator`n[users]`nAll employees`nallowed" @
 Check ([bool](Get-KeepReason $list @('operator','allowed'))) 'role list prevents deletion'
 $list = Read-AccountList "[admins]`noperator`n[users]`nnone"
 Check (-not (Get-KeepReason $list @('operator'))) 'explicit none distinguished from a missing list'
+$blank = [IO.File]::ReadAllText("$PSScriptRoot\..\cp-practice-playbook\examples\users.example.txt")
+$list = Read-AccountList $blank
+Check (-not $list.Admins.Count -and -not $list.Users.Count -and -not $list.None) 'unfilled template cannot authorize changes'
+$helpText = ((Get-Help $file).description | ForEach-Object { $_.Text }) -join "`n"
+$snippet = [regex]::Match($helpText,'(?s)\$secret = \$null.*?ConvertTo-SecureString -String \$rows\[0\]\.protected\s*\}').Value
+$printed = @((Get-Help $file -Full | Out-String -Width 80) -split '\r?\n' | ForEach-Object { $_.Trim() })
+$broken = @($snippet -split '\r?\n' | Where-Object { $_.Trim() -notin $printed })
+Check ($snippet -and -not $broken.Count) 'recovery steps fit an 80-column PowerShell help window'
+function Read-TestRecovery([string]$which) {
+    function Read-Host($Prompt) {
+        if ($Prompt -eq 'Account name') { return $which }
+        if ($Prompt -eq 'Full recovery file path') { return $pwFile }
+        throw 'Unexpected help prompt'
+    }
+    . ([scriptblock]::Create($snippet))
+    return $secret
+}
 $reportOnly=$false
 $skipRid='-(500|501|502|503|504)$'; $engineUserRx='^(magistrate|aeacus|cyberpatriot|ccsclient)$'
 $me='operator'; $meSid='S-1-5-21-1-2-3-911'
@@ -110,10 +127,83 @@ foreach ($isDC in $false,$true) {
         $blocked=$false
         try { $other=Open-RecoveryFile $pwFile $owner; $other.Dispose() } catch { $blocked=$true }
         Check ($blocked -and (Get-Item -LiteralPath $pwFile).Length) "$kind existing recovery file cannot be overwritten"
+        $test = Read-TestRecovery allowed
+        try { Check ($test -is [Security.SecureString] -and $test.Length -eq 24) "$kind help returns only a protected value" }
+        finally { $test.Dispose() }
+        $blocked=$false
+        try { $null=Read-TestRecovery wrong } catch { $blocked=$true }
+        Check $blocked "$kind recovery rejects an unknown account"
+        $pending = $rows[0] | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($pwFile,$pending)
+        $blocked=$false
+        try { $null=Read-TestRecovery allowed } catch { $blocked=$true }
+        Check $blocked "$kind recovery rejects an interrupted operation"
     } finally { Remove-Item -LiteralPath $pwFile -Force }
 }
 Check ($failed -eq 0 -and $changes -eq 2) 'verified counts only'
 $actions=@(); $asked=@(); $passwordsBlocked=$true
 $null=Invoke-ServerResets $sample 6>&1
 Check (-not $actions.Count -and $failed -eq 1) 'blocked journal prevents provider call and counts failure'
+
+# Exercise both complete review functions in a child scope. Stub every
+# provider in those functions. A new command must be reviewed before testing.
+& {
+    $names = 'Invoke-ServerLocalReview','Invoke-ServerDomainReview','Change','Show-Unlisted','Get-LookAlike','In-List','In-ReadmeText'
+    $providers = 'Add-LocalGroupMember','Enable-LocalUser','Ensure-UsersMembership','Get-LocalGroup','Get-LocalGroupMember',
+        'Get-LocalUser','net','Read-GroupMembers','Remove-LocalGroupMember','Remove-LocalUser','Set-NewPassword',
+        'Add-ADGroupMember','Enable-ADAccount','Get-ADDomain','Get-ADGroup','Get-ADGroupMember','Get-ADUser',
+        'Read-AdUsers','Remove-ADGroupMember','Remove-ADUser','Set-ADUser'
+    $allowed = $names + $providers + @('Ask','Get-AppUse','Get-Sam','Invoke-ServerResets','Out-Null','Select-Object','Where-Object','Write-Host')
+    foreach ($name in $names) {
+        $body = [scriptblock]::Create($server[$name])
+        if ($name -like 'Invoke-Server*Review') {
+            $cmds = $body.Ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)
+            foreach ($cmd in $cmds) {
+                if ($cmd.GetCommandName() -notin $allowed) { throw "Review unexpected command in $name" }
+            }
+        }
+        . $body
+    }
+    $script:unexpected = 0
+    foreach ($provider in $providers) {
+        Set-Item -LiteralPath "Function:\$provider" -Value { $script:unexpected++; throw 'Unexpected provider call' }
+    }
+    function Get-LocalGroup($SID) { if ($SID -eq 'S-1-5-32-544') { 'Admins' } }
+    function Get-LocalGroupMember { $operator }
+    function Get-ADGroupMember($Identity) { if ($Identity -eq 'Domain Admins') { $operator } }
+    $operator = FakeAccount operator 911
+    $operator | Add-Member NoteProperty ObjectClass 'User'
+    $local = @($operator; FakeAccount allowed 901; FakeAccount unlisted 981; FakeAccount svc 982; FakeAccount web 983
+        FakeAccount task 984; FakeAccount magistrate 985; FakeAccount guest 501)
+    $adUsers = $local + @(FakeAccount 'trust$' 986)
+    $list = Read-AccountList "[admins]`noperator`n[users]`nallowed" @('operator','allowed')
+    $admins = $list.Admins; $users = $list.Users; $authorized = @($admins) + @($users)
+    $scope = [scriptblock]::Create([regex]::Match($source,'(?s)\$reportOnly = -not \(\$accounts.*?\r?\n\}\)').Value)
+    $deleted = New-Object 'System.Collections.Generic.HashSet[string]'
+    $created = @(); $listFailed=$false; $ResetPasswords=$false; $reply='n'
+    foreach ($isDC in $false,$true) {
+        $kind=if ($isDC) { 'domain' } else { 'local' }
+        $accounts=if ($isDC) { $adUsers } else { $local }
+        $review=if ($isDC) { 'Invoke-ServerDomainReview' } else { 'Invoke-ServerLocalReview' }
+        $Apply=$true; $keepReason=''; $operator.Enabled=$false
+        . $scope
+        $script:asked=@(); $null=& $review 6>&1
+        Check ($reportOnly -and -not $asked.Count) "$kind disabled administrator alone cannot authorize edits"
+        $operator.Enabled=$true
+        . $scope
+        $Apply=$false
+        $script:asked=@(); $out=& $review 6>&1 | Out-String
+        Check (-not $reportOnly -and -not $asked.Count -and $out.Contains('unlisted')) "$kind preview lists findings without prompting"
+        $Apply=$true; $keepReason='roles'
+        $script:asked=@(); $null=& $review 6>&1
+        Check (-not $asked.Count) "$kind role-based list suppresses deletion"
+        $keepReason=''
+        $script:asked=@(); $null=& $review 6>&1
+        Check ($asked.Count -eq 1 -and $asked[0] -like " *Delete *'unlisted'*") "$kind only an eligible unlisted user is proposed"
+    }
+    Check ($unexpected -eq 0) 'no underlying mutation is attempted after a declined or blocked review'
+    $script:changes=0; $script:failed=0
+    $null=Change 'example' { throw 'synthetic provider error' } { $true } 6>&1
+    Check ($failed -eq 1 -and $changes -eq 0) 'provider failure cannot be reported as a success'
+}
 Write-Output "$checks passed"

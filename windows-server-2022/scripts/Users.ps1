@@ -41,15 +41,22 @@
   To recover a verified entry as a SecureString, use the exact file printed by
   this run under the same Windows profile on this computer. Keep it private.
 
-      $file = Read-Host 'Full path to the recovery file from this run'
-      $name = Read-Host 'Account name'
-      $rows = Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop |
-          ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop }
-      $entry = @($rows | Where-Object { $_.name -eq $name -and $_.status -eq 'pending' })
-      if ($entry.Count -ne 1) { throw 'Check the file and account name' }
-      $result = @($rows | Where-Object { $_.id -eq $entry[0].id -and $_.status -ne 'pending' })
-      if ($result.Count -ne 1 -or $result[0].status -ne 'verified') { throw 'Check the outcome manually' }
-      $secret = ConvertTo-SecureString -String $entry[0].protected -ErrorAction Stop
+      $secret = $null
+      $secret = & {
+          $ErrorActionPreference = 'Stop'
+          $path = Read-Host 'Full recovery file path'
+          $name = Read-Host 'Account name'
+          $rows = @(Get-Content -LiteralPath $path -Encoding UTF8 |
+              ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object { $_.name -eq $name })
+          if ($rows.Count -ne 2 -or -not $rows[0].id -or
+              $rows[0].id -ne $rows[1].id -or
+              $rows[0].status -ne 'pending' -or
+              $rows[1].status -ne 'verified') {
+              throw 'Review this account and its outcome manually'
+          }
+          ConvertTo-SecureString -String $rows[0].protected
+      }
 
   Use $secret with a trusted local prompt or cmdlet that accepts SecureString.
   Dispose of it with $secret.Dispose() when finished. Never include the file
@@ -309,7 +316,9 @@ function Change([string]$cpOkText, [scriptblock]$cpDo, [scriptblock]$cpCheck) {
     $cpWhy = ''
     try { $cpErr = @(& $cpDo 2>&1 | Where-Object { $_ -is [Management.Automation.ErrorRecord] }) | Select-Object -First 1; if ($cpErr) { $cpWhy = $cpErr.Exception.Message } } catch { $cpWhy = $_.Exception.Message }
     $cpOk = $false
-    try { $cpOk = [bool](& $cpCheck) } catch { if (-not $cpWhy) { $cpWhy = $_.Exception.Message } }
+    if (-not $cpWhy) {
+        try { $cpOk = [bool](& $cpCheck) } catch { $cpWhy = $_.Exception.Message }
+    }
     if ($cpOk) { $script:changes++; Write-Host "    $cpOkText" -ForegroundColor Green } else { $script:failed++; Write-Host "    FAILED (not $cpOkText)$(if ($cpWhy) { ": $("$cpWhy".Trim())" })" -ForegroundColor Red }
 }
 function Show-Unlisted([int]$unlisted, [int]$total) {
@@ -489,8 +498,11 @@ Write-Host "README: $($admins.Count) admins, $($users.Count) standard users" -Fo
 Write-Host "  admins: $($admins -join ', ')`n  users:  $($users -join ', ')" -ForegroundColor Cyan
 if ($list.Skipped.Count) { Write-Host "Check line(s) $($list.Skipped -join ', ') in the list file. They were not read as names." -ForegroundColor Yellow }
 if (-not $admins.Count) { throw 'No administrators found in the list. No changes made.' }
-$reportOnly = -not ($admins | Where-Object { $names -contains $_ })
-if ($reportOnly) { Write-Host 'Report only. No administrator in the list exists here. Check the names and machine role.' -ForegroundColor Yellow }
+$reportOnly = -not ($accounts | Where-Object {
+    $accountName = if ($isDC) { $_.SamAccountName } else { $_.Name }
+    $_.Enabled -and $admins -contains $accountName
+})
+if ($reportOnly) { Write-Host 'Report only. No enabled account matches the listed administrators. Check the names and machine role.' -ForegroundColor Yellow }
 $keepReason = Get-KeepReason $list $names
 if ($keepReason) { Write-Host "Unlisted accounts are shown but NOT offered for deletion: $keepReason." -ForegroundColor Yellow }
 $usedAccounts = Get-AccountUse $accounts $isDC $env:COMPUTERNAME $meSid
@@ -539,8 +551,7 @@ if ($Apply -and -not $reportOnly) {
     }
 }
 
-try {
-if (-not $isDC) {
+function Invoke-ServerLocalReview {
     # ============================================================ LOCAL ACCOUNTS
     $adminGroup = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
     $adminMembers = @()
@@ -636,7 +647,7 @@ if (-not $isDC) {
 
     Invoke-ServerResets $local
 }
-else {
+function Invoke-ServerDomainReview {
     # ============================================================ ACTIVE DIRECTORY
     function Get-Sam([string]$sam) { return @(Get-ADUser -Filter "SamAccountName -eq '$($sam.Replace("'", "''"))'" -Properties PasswordLastSet -ErrorAction Stop) }
     $adminGroups = 'Administrators','Domain Admins','Enterprise Admins','Schema Admins'
@@ -740,6 +751,8 @@ else {
 
     Invoke-ServerResets $adUsers
 }
+try {
+    if ($isDC) { Invoke-ServerDomainReview } else { Invoke-ServerLocalReview }
 } finally {
     if ($journal) {
         $empty = $journal.Length -eq 0
