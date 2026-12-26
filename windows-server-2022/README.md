@@ -36,7 +36,7 @@ Without forensics questions, and with a stand-in for a student who picks only th
 | System Hardening 9 | 0 | 52 (29 of 47 items) |
 | Town of Salem | 0 | 45 (28 of 56 items) |
 | Beyond Journey's End | 3 | 30 (19 of 52 items) |
-| The New York Times | 1 | 35 (20 of 50 items) |
+| The New York Times | 1 | 38 (21 of 50 items) |
 
 ## Tests
 

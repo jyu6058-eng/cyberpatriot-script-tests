@@ -7,7 +7,7 @@ These are community practice images, not official CyberPatriot images. We solved
 | Image | Scripts alone | Score reached | Points in this key | Status |
 |---|---|---|---|---|
 | [Chocolate Factory](chocolate-factory.md) | 65 | **100** | 100 | Tested |
-| [The New York Times](new-york-times.md) | 35 | **82** | 100 | Complete; the last items are not tested, Google Drive blocks the image |
+| [The New York Times](new-york-times.md) | 38 | **100** | 100 | Tested |
 | [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
 | [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |
 | [Town of Salem](town-of-salem.md) | 45 | **100** | 100 | Tested |
