@@ -3249,7 +3249,14 @@ main() {
   fi
   for s in $ONLY; do in_list "$s" "$SECTIONS" || { echo "Unknown section: $s (see --list)" >&2; exit 1; }; done
 
-  mkdir -p "$BK" || exit 1
+  # Two runs can start in the same second: the second one must not take over the folder of the first, or nothing could be undone
+  mkdir -p "$WORK/backups" || exit 1
+  n=1
+  until mkdir "$BK" 2>/dev/null; do
+    [ -d "$BK" ] || { echo "Cannot create $BK." >&2; exit 1; }
+    n=$((n + 1)); BK=$WORK/backups/$RUN_ID-$n
+  done
+  RUN_ID=${BK##*/}; MANIFEST=$BK/manifest; REPORT=$WORK/findings-$RUN_ID.txt
   if [ "$(df -m "$WORK" | awk 'NR == 2 {print $4}')" -lt 100 ]; then
     echo "Less than 100 MB free in $WORK: too little for backups. Free some space first." >&2
     exit 1

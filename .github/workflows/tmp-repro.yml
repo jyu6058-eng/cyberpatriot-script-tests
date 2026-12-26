@@ -1,0 +1,16 @@
+name: undo experiment
+on:
+  push:
+    branches: [claude/bold-gates-pijqyj]
+    paths: ['tmp-repro/**']
+permissions:
+  contents: read
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y -q qemu-system-x86 qemu-utils genisoimage >/dev/null; sudo chmod 666 /dev/kvm
+          bash tmp-repro/host.sh 15.1
