@@ -935,6 +935,84 @@ webshells)   # pages that run commands of visitors, and real programs that only 
   check "normal pages stay" ls $W/lib/graph.php $W/lib/form.php $W/lib/uptime.php $W/lib/tool.phar /var/lib/tomcat10/webapps/x/mem.jsp; check "...and are not called web shells" no out 'webshell.*(graph|form|uptime|mem|lib/tool)\.'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo brings them back" ls $W/a/tool.php $W/small.php /var/lib/tomcat10/webapps/x/up.jsp
   ;;
+boxes)   # what Gemstones and Potato Kingdom showed: files that nobody can change, a user whose group is left over, containers
+  conf "ssh"; sed -i 's/^AUTHORIZED_USERS=.*/AUTHORIZED_USERS="bob carl"/' /root/t.conf; groupadd -g 1500 carl
+  mkdir -p "/opt/vault/my data"; printf 'services:\n  web:\n    image: x\n    privileged: true\n' > /opt/vault/docker-compose.yml; echo 'x = 1' > "/opt/vault/my data/php.ini"; echo log > /opt/vault/log; chmod 666 /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini"
+  chattr +i /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini"; chattr +a /opt/vault/log
+  check "(plant) even root cannot change them" no sh -c 'echo y >> /opt/vault/docker-compose.yml'
+  bash "$S" --no-color --config /root/t.conf --audit --only permissions > /tmp/out 2>&1; check "protected files are listed" out '^ +/opt/vault/my data/php.ini'; check "...an audit does not change them" sh -c 'lsattr -d /opt/vault/docker-compose.yml | grep -q "i.* "'
+  run '.' --apply --only users,permissions,apps
+  check "the protection is gone" sh -c '! lsattr -d /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini" /opt/vault/log | cut -d" " -f1 | grep -q "[ia]"'; check "...and what it protected is repaired" test "$(stat -c %a /opt/vault/docker-compose.yml "/opt/vault/my data/php.ini" | tr '\n' ' ')" = "644 644 "
+  check "...also inside of the file" grep -q 'privileged: false' /opt/vault/docker-compose.yml; check "no change failed" no out 'NOT \(fully\)'
+  check "the copies in the backup are left alone" sh -c "grep -rq 'privileged: true' /root/cp-super/backups/$(last_run)/opt/vault/docker-compose.yml"; check "...and not reported" no out '(HIGH|CRITICAL|WARN).*cp-super/backups'
+  check "a user is made although the group is there" test "$(id -gn carl)" = carl
+  # Docker as a stand-in: "net" does not start without its rights
+  load; MODE=apply; CRIT_NAMED="Caddy vault mysql"; ask_yes_no() { echo "? $1" >> /tmp/asked; return 0; }; sleep() { :; }
+  mkdir -p /opt/mail; printf 'services:\n    db:\n      image: mariadb\n      privileged: true\n    net:\n      image: some/net\n      privileged: true\n    netfilter-mail:\n      image: some/filter\n      privileged: true\n    agent:\n      image: portainer/agent\n      volumes:\n        - /var/run/docker.sock:/var/run/docker.sock\n    app:\n      image: app\n      cap_add:\n        - SYS_ADMIN\n        - NET_ADMIN\nx-other:\n  privileged: true\n' > /opt/mail/docker-compose.yml; cp /opt/mail/docker-compose.yml /root/mail.yml
+  cat > /usr/local/bin/docker <<'D'
+#!/bin/bash
+f=/opt/mail/docker-compose.yml
+case "$*" in
+  "ps --format {{.Names}} {{.Image}}") printf 'proxy-caddy-1 caddy:2\nvault-1 some/vault\nmysql-1 mysql:8\n' ;;
+  "port proxy-caddy-1") printf '80/tcp -> 0.0.0.0:80\n443/tcp -> 0.0.0.0:443\n443/tcp -> [::]:443\n443/udp -> [::]:8443\n' ;;
+  "port mysql-1") echo '3306/tcp -> 127.0.0.1:3306' ;;
+  "compose version"|compose*" config "*|compose*" up "*) ;;
+  compose*" ps -q "*) echo "id-${!#}" ;;
+  "logs --tail 3 id-net"|"logs --tail 3 net") echo 'net needs its rights' ;;
+  "inspect -f {{.Name}} "*) echo "/${!#}" ;;
+  inspect*State*) if [[ "${!#}" == id-net ]] && ! sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'; then echo 'run=false,loop=true,health=none'; else echo 'run=true,loop=false,health=none'; fi ;;
+esac
+D
+  chmod 755 /usr/local/bin/docker; hash -r
+  check "ports of a critical container" test "$(container_ports | tr '\n' ' ')" = "Caddy 443/tcp Caddy 80/tcp Caddy 8443/udp "
+  rm -rf /opt/vault; check_compose_files > /tmp/out 2>&1; f=/opt/mail/docker-compose.yml
+  check "the database loses its rights" sh -c "sed -n '/db:/,/net:/p' $f | grep -q 'privileged: false'"; check "...the application too, but keeps the harmless one" sh -c "grep -q '# DISABLED-BY-CCP: - SYS_ADMIN' $f && grep -q '^        - NET_ADMIN' $f"
+  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*did not start without their rights.*: net \(net needs its rights\)$'
+  check "a packet filter and an agent for Docker are left alone" sh -c "sed -n '/netfilter-mail:/,/agent:/p' $f | grep -q 'privileged: true' && grep -q '^        - /var/run/docker.sock' $f"; check "FIXED names the others" out 'FIXED.*: db app$'
+  bash "$S" --undo "$RUN_ID" --no-color </dev/null >/dev/null 2>&1; check "--undo: the file is back" cmp -s $f /root/mail.yml
+  ;;
+gaps)   # more of Gemstones and Potato Kingdom: each problem next to something normal that looks like it
+  conf "ssh docker"
+  # root's jobs that open the password files again every minute; a packaged job (as Google Chrome has it) that decodes its own key
+  printf '* * * * * chmod 777 /etc/shadow\n*/5 * * * * chmod -R a+rw /etc/sudoers.d\n0 3 * * * chmod 640 /var/log/app.log\n0 4 * * * chmod 755 /usr/local/bin/x\n' > /var/spool/cron/crontabs/root
+  mkdir -p /opt/chrome/cron; printf '#!/bin/sh\necho "$PGP_KEY_DATA" | base64 -d > "$GPG_FILE.tmp"\n' > /opt/chrome/cron/chrome; ln -s /opt/chrome/cron/chrome /etc/cron.daily/chrome; for f in /opt/chrome/cron/chrome /etc/cron.daily/chrome; do echo $f >> /var/lib/dpkg/info/sudo.list; done; echo "$(md5sum /opt/chrome/cron/chrome | cut -d' ' -f1)  opt/chrome/cron/chrome" >> /var/lib/dpkg/info/sudo.md5sums
+  mkdir -p /etc/NetworkManager/dispatcher.d; printf '#!/bin/bash\n[ "$2" = up ] || exit 0\nnohup hspa -lnp 1293 & /bin/sh\nssh -fNL 8080:localhost:80 backup\n' > /etc/NetworkManager/dispatcher.d/50-security; chmod 755 /etc/NetworkManager/dispatcher.d/50-security
+  # search paths, terminals, modules
+  sed -i '/^ENV_SUPATH/d;/^ENV_PATH/d;/^TTYPERM/d;/^SYSLOG_SU_ENAB/d' /etc/login.defs; printf 'ENV_SUPATH\tPATH=/usr/local/sbin:/usr/local/bin:/tmp:/usr/sbin:/usr/bin:/sbin:/bin\nENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin\nTTYPERM\t\t0666\nSYSLOG_SU_ENAB\tno\n' >> /etc/login.defs
+  echo 'PATH="/usr/local/sbin:/usr/local/bin:.:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' > /etc/environment; printf 'lp\ncramfs\n' > /etc/modules-load.d/x.conf
+  run '.' --apply --only passwords,backdoors
+  check "root's jobs do not open the password files any more" no grep -qE '^[^#]*chmod (777|-R a\+rw)' /var/spool/cron/crontabs/root; check "...normal jobs stay" test "$(grep -cE '^0 [34] .*chmod (640|755)' /var/spool/cron/crontabs/root)" = 2
+  check "a packaged job stays as it is" grep -q '^echo "$PGP_KEY_DATA" | base64 -d' /opt/chrome/cron/chrome; check "...and is not reported" no out 'cron.daily/chrome'
+  check "netcat under another name does not start any more" no grep -qE '^nohup hspa' /etc/NetworkManager/dispatcher.d/50-security; check "...an SSH tunnel does" grep -q '^ssh -fNL' /etc/NetworkManager/dispatcher.d/50-security
+  check "root's search path is clean" grep -qE '^ENV_SUPATH[[:space:]]+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$' /etc/login.defs; check "...the good one is untouched" grep -qP '^ENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin$' /etc/login.defs
+  check "/etc/environment keeps its path, only without the dot" grep -qx 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' /etc/environment
+  check "terminals are private and su is recorded" test "$(awk '$1 == "TTYPERM" || $1 == "SYSLOG_SU_ENAB" {printf "%s ", $2}' /etc/login.defs)" = "0600 yes "
+  check "a rare module is not loaded" no grep -q '^cramfs' /etc/modules-load.d/x.conf; check "...and blocked" grep -q '^install cramfs /bin/false' /etc/modprobe.d/ccp-modules.conf; check "...the printer module is" grep -q '^lp$' /etc/modules-load.d/x.conf
+  check "no change failed" no out 'NOT \(fully\)'; check "its own file is not reported" no out 'WARN.*ccp-modules'; check "the question shows the whole new path" out '^\? Take it out \(new: ENV_SUPATH PATH=/usr/local/sbin'
+  bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "^\* \* \* \* \* chmod 777" /var/spool/cron/crontabs/root && grep -q "/bin:/tmp:" /etc/login.defs && grep -q "^cramfs" /etc/modules-load.d/x.conf && ! test -e /etc/modprobe.d/ccp-modules.conf'
+  # package sources without "main"
+  load; MODE=apply; ask_yes_no() { return 0; }
+  printf 'Types: deb\nURIs: http://us.archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: multiverse\nSigned-By: /x.gpg\n\n# off\nTypes: deb\nEnabled: no\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble-backports\nComponents: universe\n\nTypes: deb\nURIs: https://dl.example.com/chrome/deb/\nSuites: stable\nComponents: beta\n' > /tmp/a.sources
+  printf 'deb [arch=amd64] http://deb.debian.org/debian bookworm contrib # x\ndeb http://deb.debian.org/debian bookworm-updates main contrib\ndeb https://download.docker.com/linux/ubuntu noble stable\n#deb http://deb.debian.org/debian x contrib\n' > /tmp/a.list
+  check "an Ubuntu source without main" test "$(source_parts /tmp/a.sources)" = "$(printf '4\tComponents: main restricted universe multiverse')"; check "a Debian one" test "$(source_parts /tmp/a.list)" = "$(printf '1\tdeb [arch=amd64] http://deb.debian.org/debian bookworm main contrib')"
+  # settings of containers
+  mkdir -p /tmp/w; cd /tmp/w || exit 1; printf '[mysqld]\ngeneral_log\t\t= 1\ngeneral_log_file = /var/lib/x\nslow_query_log = 1\n' > my.cnf; printf 'smtpd_banner = Welcome to X SMTP Postfix 3.7.1.1\nmyhostname = a.b\n' > main.cf; printf 'smtpd_banner = $myhostname ESMTP\n' > extra.cf
+  printf 'auth_mechanisms = plain\nservice auth {\n  unix_listener auth-master {\n    mode = 0666\n    user = root\n  }\n  unix_listener /var/spool/postfix/private/auth {\n    mode = 0666\n    user = root\n  }\n}\nservice lmtp {\n  user = vmail\n}\n' > dovecot.conf; sed '/^service lmtp/,$d' dovecot.conf > 10-master.conf; printf '  ImapDebugEnabled = YES;\n  //LDAPDebugEnabled = YES;\n  SOGoEASSearchInBody = YES;\n' > sogo.conf
+  check "a database does not write down every command" test "$(container_weak_lines my.cnf)" = "$(printf '2\tgeneral_log\t\t= 0')"; check "a greeting without version" test "$(container_weak_lines main.cf)$(container_weak_lines extra.cf)" = "$(printf '1\tsmtpd_banner = $myhostname ESMTP')"
+  check "Dovecot's master socket is private, the one for Postfix stays" test "$(container_weak_lines dovecot.conf)" = "$(printf '4\t    mode = 0600\n5\t    user = vmail')"; check "...without an account for mail its owner stays" test "$(container_weak_lines 10-master.conf)" = "$(printf '4\t    mode = 0600')"; check "passwords stay out of SOGo's log" test "$(container_weak_lines sogo.conf)" = "$(printf '1\t  //ImapDebugEnabled = YES;')"
+  # images of attack tools, folders under git
+  printf '#!/bin/bash\ncase "$*" in\n  images*) printf "p0wny:latest 111\\nmariadb:10 222\\nmy/shop:1 333\\n" ;;\n  "ps -a"*) printf "nice_raman p0wny\\ndb-1 mariadb:10\\n" ;;\n  *) echo "$*" >> /tmp/dk ;;\nesac\n' > /usr/local/bin/docker; chmod 755 /usr/local/bin/docker; hash -r
+  check_bad_images > /tmp/out 2>&1; check "an image of an attack tool goes, with its container" test "$(xargs < /tmp/dk)" = "rm -f nice_raman rmi -f 111"; check "...normal ones are not named" no out 'mariadb|shop'
+  for d in /opt/mail /srv/evil; do git init -q $d; cd $d || exit 1; git config user.email a@b; git config user.name a; printf 'privileged: no\nport: 1\n' > a.conf; echo x > same.conf; git add .; git commit -qm a; printf 'privileged: yes\nport: 1\n' > a.conf; done
+  git config core.fsmonitor 'touch /tmp/ran; false'; cd /; check_git_folders > /tmp/out 2>&1
+  check "changes since git are shown" sh -c 'grep -q "WARN.*1 file(s) of /opt/mail" /tmp/out && grep -q "^ *+privileged: yes" /tmp/out && ! grep -q same.conf /tmp/out'; check "a git folder that starts a program is reported" out 'HIGH.*git settings of /srv/evil'; check "...and nothing of it runs" no test -e /tmp/ran
+  git init -q /srv/box; cd /srv/box || exit 1; git config user.email a@b; git config user.name a; printf 'services:\n  db:\n    image: x\n' > docker-compose.yml; git add .; git commit -qm a; printf '    privileged: true\n' >> docker-compose.yml; cd /; sec_containers > /tmp/out 2>&1
+  check "git shows what others changed, not this script" out '^ *\+ *privileged: true'; check "...which then repairs it" grep -q 'privileged: false' /srv/box/docker-compose.yml
+  # APT ends without an error although it could not reinstall anything: after loading the lists it works
+  mkdir -p /fake; cp /usr/bin/chattr /root/chattr.real; printf '#!/bin/bash\necho no\n' > /usr/bin/chattr
+  printf '#!/bin/bash\ncase "$*" in\n  *update*) touch /tmp/lists ;;\n  *--reinstall*) if [ -e /tmp/lists ]; then cat /root/chattr.real > /usr/bin/chattr; else echo "Reinstallation of e2fsprogs is not possible, it cannot be downloaded."; fi ;;\nesac\nexit 0\n' > /fake/apt-get; chmod 755 /fake/apt-get
+  APT_UPDATED=0; PATH=/fake:$PATH check_own_tools > /tmp/out 2>&1; check "a replaced program is put back at the second try" out 'FIXED.*chattr is the original program again'; check "...it is the original" cmp -s /usr/bin/chattr /root/chattr.real
+  ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
   printf 'services:\n  a:\n    image: x\n    privileged: true\n    cap_drop:\n      - ALL\n    cap_add: ["NET_ADMIN"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - ./data:/data\n' > /opt/bots/docker-compose.yml
