@@ -8,6 +8,9 @@
 [ "${CCP_TEST_VM:-}" = 1 ] && [ "$(uname -s)" = FreeBSD ] || { echo "Only for a disposable FreeBSD VM (see the top of this file)." >&2; exit 1; }
 S=${SCRIPT:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/ccp-freebsd.sh}
 OUT=/root/t.out; CONF=/root/t.conf; P=0; F=0
+# FreeBSD 15 has no FTP server of its own any more, and its package server has another name
+ftpd() { [ -x /usr/libexec/ftpd ]; }
+repo() { if pkg -vv | grep -q '^  FreeBSD-ports: {'; then echo FreeBSD-ports; else echo FreeBSD; fi; }
 check() { what=$1; shift; if "$@" > /dev/null 2>&1; then P=$((P + 1)); echo "PASS $what"; else F=$((F + 1)); echo "FAIL $what"; fi; }
 no() { ! "$@"; }
 out() { grep -qE -- "$1" "$OUT"; }
@@ -395,13 +398,13 @@ review3() {
   conf 'ssh ftp nfs'; pw useradd ftp -d /var/ftp -s /usr/sbin/nologin; mkdir -p /var/ftp /srv; echo hello > /var/ftp/x.txt; chmod 755 /var/ftp /srv; chmod 644 /var/ftp/x.txt
   echo '/srv -network 10.9.9.0/24' > /etc/exports; sysrc ftpd_enable=YES nfs_server_enable=YES mountd_enable=YES rpcbind_enable=YES > /dev/null
   service ftpd start > /dev/null 2>&1; service nfsd start > /dev/null 2>&1; sleep 2; jailclient
-  check "(plant) FTP works without a firewall" getftp
-  apply firewall; check "the question says that a range is opened" out '\? Turn on pf.*49152:65535/tcp: file transfers of ftpd'
+  if ftpd; then check "(plant) FTP works without a firewall" getftp; else echo "SKIP this FreeBSD has no ftpd"; fi
+  apply firewall; ! ftpd || check "the question says that a range is opened" out '\? Turn on pf.*49152:65535/tcp: file transfers of ftpd'
   check "pf is on" sh -c 'pfctl -s info | grep -q "Status: Enabled"'
-  check "passive FTP works through the firewall" getftp
+  ! ftpd || check "passive FTP works through the firewall" getftp
   check "NFS clients can ask mountd" jexec cl timeout 20 showmount -e 10.9.9.1
   audit firewall; check "second audit accepts it" no out '^\[HIGH'
-  sed -i '' '/49152/d' /etc/pf.conf; audit firewall; check "a missing port in our own pf.conf is reported" out 'HIGH.*does not open.*49152:65535/tcp'
+  sed -i '' '/49152/d' /etc/pf.conf; audit firewall; ! ftpd || check "a missing port in our own pf.conf is reported" out 'HIGH.*does not open.*49152:65535/tcp'
   nojail; pfoff; service nfsd stop > /dev/null 2>&1; service mountd stop > /dev/null 2>&1; service ftpd stop > /dev/null 2>&1; service rpcbind stop > /dev/null 2>&1
   sysrc ftpd_enable=NO nfs_server_enable=NO mountd_enable=NO rpcbind_enable=NO > /dev/null; sysrc -x mountd_flags; rm -f /etc/exports; pw userdel ftp; conf ssh
 
@@ -578,9 +581,10 @@ lists() {  # "none", empty lists, people who need a repair and not a deletion
 corners() {
   conf ssh; echo 'Root!Pass2026x' | pw usermod root -h 0; audit backdoors,kernel; cp "$OUT" /root/clean.out
   check "a clean system gives none of these alarms" no grep -E 'does not ship this file|start another program|immutable|access list|mailer.conf|by itself \(as root\)|libmap|mac_do|imitates' /root/clean.out
+  grep -E -A4 'does not ship this file|start another program|immutable|access list|mailer.conf|by itself \(as root\)|libmap|mac_do|imitates' /root/clean.out | head -20 | sed 's/^/  clean: /'
   mkdir -p /opt/z /usr/local/etc/libmap.d /etc/syslog.d /etc/newsyslog.conf.d /usr/local/etc/pkg/repos; printf '#!/bin/sh\nexit 0\n' > /opt/z/run; chmod 755 /opt/z/run
   sed -i '' 's#^sendmail.*#sendmail /opt/z/run#' /etc/mail/mailer.conf; echo '*.* |/opt/z/run' > /etc/syslog.d/z.conf; echo 'cron_program="/opt/z/run"' >> /etc/rc.conf; printf 'path: ["/"]\ntrigger: { type: lua, script: "x" }\n' > /usr/local/share/pkg/triggers/z.ucl
-  echo 'libopie.so.8 /opt/z/x.so' > /usr/local/etc/libmap.d/z.conf; echo x > /usr/local/etc/apache24/envvars.d/z.env; echo 'FreeBSD: { enabled: no }' > /usr/local/etc/pkg/repos/FreeBSD.conf; echo x > /etc/locked; chflags schg /etc/locked; echo 'alias su /opt/z/run' >> /root/.cshrc
+  echo 'libopie.so.8 /opt/z/x.so' > /usr/local/etc/libmap.d/z.conf; echo x > /usr/local/etc/apache24/envvars.d/z.env; REPO=$(repo); echo "$REPO: { enabled: no }" > /usr/local/etc/pkg/repos/FreeBSD.conf; echo x > /etc/locked; chflags schg /etc/locked; echo 'alias su /opt/z/run' >> /root/.cshrc
   sed -i '' 's/pam_passwdqc.so.*/pam_passwdqc.so min=1,1,1,1,1 enforce=none/; s/^#password/password/' /etc/pam.d/passwd; sed -i '' '/pam_unix/ s/$/ nullok/' /etc/pam.d/sshd; sed -i '' 's/:tc=auth-defaults:/&/; s/^default:\\$/default:\\\n\t:passwordtime=10y:\\/' /etc/login.conf; cap_mkdb /etc/login.conf
   mkdir -p /usr/local/etc/sudoers.d; echo 'Defaults exempt_group=staff, targetpw' > /usr/local/etc/sudoers.d/z; chmod 440 /usr/local/etc/sudoers.d/z; sysctl vfs.usermount=1 > /dev/null
   mkdir -p /etc/rc.conf.d; echo 'sshd_flags="-oPermitRootLogin=yes"' > /etc/rc.conf.d/sshd
@@ -588,7 +592,7 @@ corners() {
   for t in 'mailer.conf.*opt/z/run' 'does not ship this file.*syslog.d/z.conf' 'start another program' 'by itself .as root.*triggers/z.ucl' 'envvars.d/z.env' 'libmap.d/z.conf replaces' 'server off' 'immutable or append' 'alias can replace' 'lets weak passwords through' 'pam.d/sshd differs' 'passwordtime|10y' 'Risky sudo rule' 'overrides.*unsafe settings'; do check "audit reports: $t" out "$t"; done
   apply auth,sudo,ssh,kernel,backdoors,updates 
   check "mail is FreeBSD's own again" cmp /etc/mail/mailer.conf /var/db/etcupdate/current/etc/mail/mailer.conf; check "unowned triggers and settings are gone" no ls /usr/local/share/pkg/triggers/z.ucl /usr/local/etc/apache24/envvars.d/z.env /usr/local/etc/libmap.d/z.conf
-  check "the package server is on" sh -c 'pkg -vv | grep -A3 "FreeBSD: {" | grep -q "enabled.*yes"'; check "short passwords are refused" no sh -c 'printf "ab1\nab1\n" | su bob -c "passwd -l"'; check "sshd asks for a password again" no grep -q nullok /etc/pam.d/sshd
+  check "the package server is on" sh -c "pkg -vv | grep -A3 '^  $REPO: {' | grep -q 'enabled.*yes'"; check "short passwords are refused" no sh -c 'printf "ab1\nab1\n" | su bob -c "passwd -l"'; check "sshd asks for a password again" no grep -q nullok /etc/pam.d/sshd
   check "passwords expire in a year at most" sh -c 'grep -A9 "^default:" /etc/login.conf | grep -q passwordtime=90d'; check "the sudo defaults are off" no grep -q '^Defaults' /usr/local/etc/sudoers.d/z; check "vfs.usermount is off" test "$(sysctl -n vfs.usermount)" = 0
   check "root cannot use SSH through rc.conf.d" no sh -c 'ps -axww -o command | grep -i "[s]shd.*PermitRootLogin=yes" || grep -q PermitRootLogin=yes /etc/rc.conf.d/sshd'; check "single-user mode asks for a password" grep -q '^console.*insecure' /etc/ttys; check "DTrace only looks" grep -q 'allow_destructive_dtrace="0"' /boot/loader.conf
   audit kernel,backdoors; check "its own console line is no alarm" no out 'ttys was changed'
@@ -620,7 +624,7 @@ walls() {  # firewalls that were there before, Apache with two files
   echo 'pass all' > /etc/pf.conf; audit firewall; check "rules that only count after a reboot are checked too" out 'HIGH.*After a reboot pf does not block'; echo 'nonsense here' > /etc/pf.conf; audit firewall; check "...and a file that pf cannot read" out 'HIGH.*cannot read'
   printf 'pass all\n' > /usr/local/etc/pf.conf; sysrc pf_rules=/usr/local/etc/pf.conf > /dev/null; pfctl -f /usr/local/etc/pf.conf 2> /dev/null; apply firewall; check "the file that pf reads at boot is changed" grep -q '^block in log all' /usr/local/etc/pf.conf
   pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; sysrc -x pf_rules; kenv net.inet.ip.fw.default_to_accept=1 > /dev/null; sysrc firewall_enable=YES firewall_type=open firewall_quiet=YES > /dev/null; service ipfw start > /dev/null 2>&1
-  apply firewall; check "ipfw blocks" sh -c 'ipfw list | tail -n 2 | grep -q "deny ip from any to any"'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
+  apply firewall; ipfw list | tail -n 3 | sed 's/^/  ipfw: /'; check "ipfw blocks" sh -c 'ipfw list | tail -n 2 | grep -q "deny ip from any to any"'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
   service ipfw stop > /dev/null 2>&1; sysctl net.inet.ip.fw.enable=0 > /dev/null; sysrc firewall_enable=NO > /dev/null
   printf 'ServerTokens Full\nTraceEnable On\n<Directory "/usr/local/www/apache24/data">\n  Options All\n</Directory>\n' > /usr/local/etc/apache24/Includes/zz.conf; service apache24 restart > /dev/null 2>&1; apply apps
   check "Apache hides its version, also with two files" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^Server: Apache" | grep -qv /'; check "...and ignores TRACE" no sh -c 'printf "TRACE / HTTP/1.0\r\nX-T: 1\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^X-T"'

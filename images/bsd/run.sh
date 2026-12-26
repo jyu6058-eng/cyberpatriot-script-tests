@@ -36,7 +36,7 @@ group() {
 }
 i=0
 for g in "${GROUPS_[@]}"; do while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done; i=$((i + 1)); group "$g" $((2200 + i)) & done; wait
-for g in "${GROUPS_[@]}"; do echo "== $g: $(grep -c '^PASS' "out/$g.txt") passed $(grep -E '^SKIP' "out/$g.txt" | head -2 | xargs)"; grep -E '^(FAIL|GROUP)' "out/$g.txt"; done
+for g in "${GROUPS_[@]}"; do echo "== $g: $(grep -c '^PASS' "out/$g.txt") passed $(grep -E '^SKIP' "out/$g.txt" | head -2 | xargs)"; grep -E '^(FAIL|GROUP|  (clean|ipfw):)' "out/$g.txt"; done
 bad=$(cat out/*.txt | grep -cE '^(FAIL|GROUP)')
 echo "FreeBSD $REL: $(cat out/*.txt | grep -c '^PASS') passed, $bad failed"
 [ "$bad" = 0 ]   # not "! cat | grep -q": with pipefail that says yes although there are failures

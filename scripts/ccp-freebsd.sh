@@ -380,8 +380,8 @@ is_stock() {
 }
 
 owned_files() {
-  # Every file that a package installed, sorted (made once per run)
-  [ -f "$TMP/owned" ] || pkg query -a '%Fp' 2>/dev/null | sort > "$TMP/owned"
+  # Every file that a package installed, sorted (made once per run). Not the ones of FreeBSD itself: /etc/crontab is the machine's own list of jobs
+  [ -f "$TMP/owned" ] || pkg query -a '%n %Fp' 2>/dev/null | sed -e '/^FreeBSD-/d' -e 's/^[^ ]* //' | sort > "$TMP/owned"
 }
 
 homes() {
@@ -393,6 +393,7 @@ homes() {
 }
 
 pkg_ready() { pkg -N > /dev/null 2>&1; }
+base_is_pkg() { pkg_ready && [ -n "$(pkg query -e '%n = FreeBSD-runtime' %n 2>/dev/null)" ]; }   # FreeBSD itself consists of packages
 pkg_owner() {
   # The package that brought a file. Since FreeBSD 15 the system itself can consist of packages (FreeBSD-ssh ...): those do not count,
   # or every changed file of the system would look like a program that somebody installed on purpose
@@ -403,11 +404,12 @@ pkg_owner() {
 }
 
 pkg_unchanged() {
-  # pkg_unchanged FILE: it belongs to a package and is still as the package brought it
-  local own sum
+  # pkg_unchanged FILE: it belongs to a package and is still as the package brought it (pkg knows its checksums, of several kinds)
+  local own c
   own=$(pkg_owner "$1"); [ -n "$own" ] || return 1
-  sum=$(pkg query '%Fs %Fp' "$own" 2>/dev/null | awk -v f="$1" 'substr($0, index($0, " ") + 1) == f {print $1; exit}')
-  case $sum in '1$'*) [ "${sum#1?}" = "$(sha256 -q "$1" 2>/dev/null)" ] ;; *) return 1 ;; esac
+  c="$TMP/sum.$own"
+  [ -f "$c" ] || { pkg check -sq "$own" > "$c" 2>&1 || [ -s "$c" ] || echo "failed" > "$c"; }
+  [ -f "$1" ] && ! grep -qxF failed "$c" && ! grep -qF -- "$1" "$c"
 }
 
 jail_roots() {
@@ -2981,7 +2983,7 @@ sec_updates() {
     [ -f "$f" ] || continue
     is_stock "$f" && continue
     if grep -vE '^[[:space:]]*#' "$f" | grep -qiE 'signature_type:[[:space:]]*"?none'; then finding HIGH "$f accepts packages without a signature."; fi
-    if grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -qiE 'FreeBSD:[[:space:]]*\{[^}]*enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)'; then
+    if grep -vE '^[[:space:]]*#' "$f" | tr '\n' ' ' | grep -qiE 'FreeBSD(-ports)?(-kmods)?:[[:space:]]*\{[^}]*enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)'; then
       finding HIGH "$f switches FreeBSD's package server off, so packages get no updates."
       if ask "Take the 'enabled: no' out of $f (no if the README wants another server)?" risky "package server" repository mirror; then
         sed -E '/^[[:space:]]*#/! s/enabled[[:space:]]*[:=][[:space:]]*"?(no|false|off)"?/enabled: yes/' "$f" > "$TMP/repo" && put "$TMP/repo" "$f"
@@ -2991,14 +2993,16 @@ sec_updates() {
     fi
     if grep -vE '^[[:space:]]*#' "$f" | grep -iE 'url:' | grep -qviE 'freebsd\.org'; then finding WARN "$f uses a package server that is not FreeBSD's: check it."; fi
   done
-  if ! grep -qE "$FBCRON" /etc/crontab; then
+  # (freebsd-update does not work when FreeBSD itself consists of packages)
+  if base_is_pkg; then finding INFO "This FreeBSD consists of packages: 'pkg upgrade' updates the system too."
+  elif ! grep -qE "$FBCRON" /etc/crontab; then
     finding WARN "Security updates are not downloaded automatically."
     if ask "Check for them every day (freebsd-update cron)?"; then
       add_line /etc/crontab "$(printf '# Added by ccp-freebsd.sh\n0\t3\t*\t*\t*\troot\tfreebsd-update cron')"
       finding FIXED "freebsd-update runs every night and mails root when updates are ready."
     fi
   fi
-  if ask "Install FreeBSD security updates now (needs internet, can take long)?" risky; then
+  if ! base_is_pkg && ask "Install FreeBSD security updates now (needs internet, can take long)?" risky; then
     if ( umask 022; env PAGER=cat freebsd-update --not-running-from-cron fetch install ); then
       REBOOT=1
       finding FIXED "Installed the FreeBSD updates."
@@ -3018,7 +3022,7 @@ sec_updates() {
       locked=$(pkg lock -lq 2>/dev/null | tr '\n' ' ')
     fi
   fi
-  if pkg_ready && ask "Update all packages now (pkg upgrade)?" risky; then
+  if pkg_ready && ask "Update all packages now (pkg upgrade)$(base_is_pkg && echo ', which also updates FreeBSD itself (no if the README forbids that)')?" risky upgrade "operating system"; then
     if pkg update -q && pkg upgrade -y; then finding FIXED "Packages are up to date${locked:+, except the locked ones: $locked}."; else finding WARN "pkg upgrade failed: see the messages above."; fi
   fi
 }
