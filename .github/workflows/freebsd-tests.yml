@@ -1,7 +1,7 @@
 name: FreeBSD tests
 on:
   push:
-    branches: [main, claude/bold-gates-pijqyj]
+    branches: [main]
     paths: ['scripts/ccp-freebsd.sh', 'tests/freebsd/**', '.github/workflows/freebsd-tests.yml']
   workflow_dispatch:
 permissions:

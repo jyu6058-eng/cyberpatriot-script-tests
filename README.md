@@ -33,7 +33,7 @@ On Windows 10/11, `Cleanup.ps1` needs `-Force`, because it is made for Server 20
 |---|---|---|
 | `ccp-script.sh` | Checks and fixes Mint, Ubuntu and Debian | Only with `--apply`, and asks about risky changes |
 | `ccp-evidence.py` | Finds clues for forensics questions on Linux | Never |
-| `ccp-freebsd.sh` | Checks and fixes FreeBSD 14 | Only with `--apply`, and asks first |
+| `ccp-freebsd.sh` | Checks and fixes FreeBSD 14 and 15 | Only with `--apply`, and asks first |
 
 ## How the general Windows scripts are tested
 
@@ -104,10 +104,33 @@ README really names none. Next to a question you see what the README says about 
 clear, nothing is asked. "The README mentions it: ...": you decide, the script does not understand every sentence. Before
 the firewall question it lists the programs that could not be reached any more: compare these ports with the README. Sign in from a second terminal before you close the first one.
 
+What protects you while it runs:
+
+- **Fake programs.** A practice image can replace a command like `chattr` with a program that never ends, or start one whenever
+  an account is deleted. The script checks the programs it uses before the first step and offers to put the originals back.
+- **Full disk.** It asks `apt` how much room the updates need. With too little room it installs them in small steps, important
+  ones first, keeps at least 1.5 GB free, and names what it left out.
+- **Critical services.** At the end it checks that critical services and containers that ran before still run, and starts them again.
+- **Containers.** It changes the settings files that a container uses, never anything inside. If the container does not come up
+  with the change, the file is put back.
+- **Mistakes in the script itself.** If one section fails, it is named, and the run goes on with the next one.
+
 `tests/linux/run.sh [mint21|debian12|ubuntu22|ubuntu24] [script]` plants each vulnerability in throwaway
 Docker containers and checks the result. `tests/linux/run.sh live [mint21|debian12] [script]` does the same with
-systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered: a real
-desktop session and `dist-upgrade`.
+systemd and running services (SSH, Apache, Nginx, Samba, MariaDB, PostgreSQL, vsftpd, NFS, UFW). Not covered there: a real
+desktop session and a real `dist-upgrade`.
+
+Scores of the script alone on community practice images, with the questions answered from the README, and no forensics questions
+or work by hand. "After a restart" is what counts:
+
+| Image | Right after the script | After a restart | Penalties |
+|---|---|---|---|
+| BotForge (Mint 22) | 132 of 256 | 135 of 256 | 0 |
+| Eth007's Arena, Debian 11 | 62 of 100 | 62 of 100 | 0 |
+| Eth007's Arena, Ubuntu 22 | 53 of 100 | 53 of 100 | 0 |
+| Gemstones (Ubuntu 24.04) | 22 of 100 | 22 of 100 | 0 |
+
+The rest needs a person: forensics questions, files to judge, and settings that differ on each image.
 
 ## Linux: `scripts/ccp-evidence.py`
 
@@ -130,7 +153,7 @@ still needs a person to try the program and think. Settings that are merely weak
 `python3 tests/linux/evidence.py` plants a fake disk in a temporary folder and checks the report. It needs no root
 rights or Docker. Not covered: a complete desktop installation, where more harmless files will be listed.
 
-## FreeBSD 14: `scripts/ccp-freebsd.sh`
+## FreeBSD 14 and 15: `scripts/ccp-freebsd.sh`
 
 The same idea for FreeBSD, written from scratch in plain `sh` for FreeBSD's own tools (pw, pf, sysrc,
 login.conf, pkg). The Linux script does not run there. **Practice only**, for the same reason.
@@ -148,7 +171,11 @@ says next to the question, for example about a file it wants to delete. It does 
 Before the firewall question it lists what listens now and would be closed: compare that with your README.
 
 It has no desktop or browser section. Settings of MySQL, PostgreSQL, Redis and NFS are only reported, not changed.
-`tests/freebsd/cases.sh` runs inside a disposable FreeBSD 14 VM.
+Jails: programs in them are compared with FreeBSD's own ones, so only changed ones are reported. If FreeBSD 15 was installed as
+packages, `pkg upgrade` also updates the system itself: answer no if your README forbids that.
+
+`tests/freebsd/run.sh 14.5` (or `15.1`) starts official FreeBSD machines and runs `cases.sh` in them, each group in a fresh copy
+(needs Linux with KVM). It has not been scored on a practice image yet.
 
 ## License
 
