@@ -514,6 +514,20 @@ own_services() {
   done | sort -u
 }
 
+own_running() {
+  # Not every start file of an own program can say whether it runs: then look for a process with one of its files
+  local f
+  svc_running "$1" && return 0
+  [ -f "/usr/local/etc/rc.d/$1" ] || return 1
+  ps -axww -o jid= -o command= 2>/dev/null | awk '$1 == 0 {print $2; print $3}' | sort -u > "$TMP/runs"
+  for f in $(paths_in "/usr/local/etc/rc.d/$1"); do
+    # (an interpreter runs other programs too)
+    case $f in */sh|*/bash|*/ruby*|*/perl*|*/php*|*/python*|/usr/local/etc/rc.d/*) continue ;; esac
+    grep -qxF -- "$f" "$TMP/runs" && return 0
+  done
+  return 1
+}
+
 paths_in() {
   # Files that a script or a job names with their whole path (without the programs of FreeBSD)
   local f
@@ -2220,14 +2234,14 @@ sec_services() {
 
   [ $SERVICES_KNOWN -eq 1 ] || finding WARN "CRITICAL_SERVICES is empty, so no service is offered to be stopped. Fill it in, or write none if the README names no service."
   for rc in $(own_services); do
-    if svc_running "$rc" && svc_on "$rc"; then finding INFO "Critical service $rc is on."; continue; fi
+    if own_running "$rc" && svc_on "$rc"; then finding INFO "Critical service $rc is on."; continue; fi
     finding WARN "Critical service $rc is not running or does not start at boot (or its start script cannot say so)."
     if ask "Enable and start $rc?" risky "$rc"; then
       var=$(rcvar_of "$rc")
       [ -n "$var" ] && rc_set "$var" YES
-      svc_running "$rc" || try service "$rc" start
+      own_running "$rc" || try service "$rc" start
       sleep 1
-      svc_running "$rc" || EDIT_ERR=1
+      own_running "$rc" || EDIT_ERR=1
       finding FIXED "$rc is on."
     fi
   done
