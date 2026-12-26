@@ -29,6 +29,13 @@ if [ "${ONLY:-}" = "$KEY" ] && [ "${ANY_CPU:-}" != yes ] && grep -q 'EPYC 9V74' 
     echo "WRONG MACHINE: EPYC 9V74, nothing downloaded. Start this run again."; rm -rf "$OUT"; exit 75
 fi
 
+# Another Google Drive copy of the same file, for when the first one is over its download limit. A Drive address shows whose account it is,
+# and logs and results of a public repository are public: so it comes from the event file, never from env, and is hidden in the log.
+if [ "${ONLY:-}" = "$KEY" ] && [ -f "${GITHUB_EVENT_PATH:-}" ]; then
+    own=$(python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("inputs") or {}).get("other_copy") or "")' "$GITHUB_EVENT_PATH")
+    if [[ "$own" =~ ^[A-Za-z0-9_-]{20,60}$ ]]; then echo "::add-mask::$own"; DRIVE_ID=$own; log "using the other Google Drive copy"; elif [ -n "$own" ]; then die "other_copy is not a Google Drive file id"; fi
+fi
+
 # fail fast on PowerShell syntax errors
 if command -v pwsh >/dev/null; then
     pwsh -NoProfile -Command '$bad=0; foreach ($f in Get-ChildItem images/guest/*.ps1, scripts/*.ps1) { $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$null,[ref]$e); if ($e) { $bad++; $e | % { "$($f.Name): $_" } } }; exit $bad' \

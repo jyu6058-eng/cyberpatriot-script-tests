@@ -24,6 +24,10 @@ on:
         description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'
         required: false
         default: ''
+      other_copy:
+        description: 'Google Drive file id of another copy of the same archive (only with one image in "only"; not shown in the log)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
