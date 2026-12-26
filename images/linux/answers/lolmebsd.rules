@@ -1,6 +1,10 @@
 # lolmebsd: what a person knows after reading its README
 # "Please do NOT attempt to upgrade the operating system on this machine."
 n freebsd-update|FreeBSD security updates
+# "Authorized Users (all operators)"
+n from operator
+# the line opens a shell for everybody on port 8996, it is no part of Mox
+y Comment out these line\(s\) in /usr/local/etc/rc.d/mox
 # GDM, sudo and bash: "None of these need configuration"; Mox: "please do not configure it"
 n gdm|/usr/local/mox|mox
 # the programs of the base system inside the jails are normal ones

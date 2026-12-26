@@ -24,4 +24,4 @@ esac
   SUDO_USER=$U sh answer-bsd.sh rules.txt $O/questions.tsv $O/apply.txt 3000 sh ccp-freebsd.sh --apply --config $D/lists.conf $([ -f $D/readme.txt ] && echo "--readme $D/readme.txt") > $O/answer.log 2>&1 & P=$!
   s=0; while kill -0 $P 2>/dev/null; do sleep 2; s=$((s + 1)); [ $((s % 60)) = 0 ] && { say "$(wc -l < $O/questions.tsv | xargs) questions, last line: $(tail -c 600 $O/apply.txt | tr -d '\r' | grep . | tail -n 1 | cut -c1-150)"; save; }; done
   say "script finished: $(tail -n 2 $O/answer.log | xargs)"; echo 3 > $D/step; sleep 240; report 2-after; state 2-after; cp /root/ccp-freebsd/*.txt $O/ 2>/dev/null; save; shutdown -r now; exit; }
-sleep 300; report 3-restart; state 3-restart; echo 4 > $D/step; say "ALL DONE"; save; shutdown -p now
+sleep 300; report 3-restart; state 3-restart; sh $D/facts-bsd.sh $O/facts2 > $O/facts2.log 2>&1; echo 4 > $D/step; say "ALL DONE"; save; shutdown -p now
