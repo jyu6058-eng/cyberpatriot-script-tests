@@ -32,7 +32,9 @@ bash -n scripts/ccp-script.sh &&
   bash tests/recovery.sh
 ```
 
-`cli-options.sh` uses synthetic configuration files. It exercises the command-line parsers, configuration loaders in both modes, and literal README filename matching. It stops before system sections can run. `recovery.sh` works in a unique temporary directory and uses simulated service commands. It checks successful restore, changed destination types, missing copies and a failed undo record. A nonzero test exit requires investigation.
+`cli-options.sh` uses synthetic configuration files. It exercises the command-line parsers, configuration loaders in both modes, guest identification, README conversion failures, instruction extraction and literal filename matching. The URL cases use stubs. Installations with Python 3 exercise both Linux parsers. It stops before system sections can run.
+
+`recovery.sh` works in a unique temporary directory and uses simulated service commands. It checks successful restore, changed destination types, missing copies and a failed undo record. A nonzero test exit requires investigation.
 
 Two additional smoke tests use the actual entry points. The blank template must display unknown account and service lists and no password, then exit successfully without starting an audit.
 

@@ -17,6 +17,8 @@ Expect FreeBSD 14 or 15. Check the VM manager if the guest value is `none` or un
 
 **2. Check the inputs before becoming root.** Save an accurate, plain-text copy of the lab README as `README.txt`. Check any lists or tables that wrapped during conversion. Start with [the blank template](../examples/practice.conf.example). Run these commands under `sh`. If your interactive shell is `csh` or `tcsh`, enter `sh` first.
 
+Use the document itself for `--readme`. An empty document, a PDF, a shortcut or a file yielding no text stops the run. Save readable plain text or HTML and compare it to the original. The script takes account and service lists from the configuration or your answers.
+
 ```sh
 umask 077
 ( set -C; cat practice.conf.example > practice.conf )

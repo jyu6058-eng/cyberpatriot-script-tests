@@ -3338,16 +3338,22 @@ ask_lists() {
 }
 
 find_readme() {
-  local f
+  local f supplied
+  supplied=$README
   if [ -n "$README" ] && [ "$README" != none ]; then
-    [ -r "$README" ] && [ -f "$README" ] || { echo "Cannot read the README: $README" >&2; exit 1; }
+    [ -r "$README" ] && [ -f "$README" ] && [ -s "$README" ] || cli_error "Cannot read the README. Supply a nonempty local text or HTML file."
+    case $README in *.[pP][dD][fF]|*.desktop|*.url|*.webloc) cli_error "Supply the README as plain text or HTML. Save the document itself first." ;; esac
   elif [ -z "$README" ]; then
     for f in /root/README* /root/Desktop/README* /home/*/README* /home/*/Desktop/README* /usr/home/*/README* /opt/*/README*; do
       case $f in *.txt|*.md|*.html|*.htm|*/README) [ -f "$f" ] && [ -s "$f" ] && { README=$f; break; } ;; esac
     done
   fi
   if [ -n "$README" ] && [ "$README" != none ]; then
-    load_readme "$README"
+    if ! load_readme "$README" || [ ! -s "$TMP/readme" ]; then
+      [ -z "$supplied" ] || cli_error "Cannot extract text from the supplied README. Check a plain-text copy and try again."
+      finding WARN "Could not extract instructions from the discovered README. Check requirements manually."
+      return 0
+    fi
     finding INFO "Sentences of this README are shown next to the questions: $README ($(grep -c '' "$TMP/readme") sentences; another one: --readme FILE, off: --readme none)"
   else
     finding INFO "No README found, so nothing can be compared with it. Give it with --readme FILE."

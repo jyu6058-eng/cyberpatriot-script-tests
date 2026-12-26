@@ -14,7 +14,11 @@ cd "$HOME/cp" && pwd
 
 Stop if you see the wrong folder, distribution or release. A [virtualization hint](https://manpages.ubuntu.com/manpages/noble/man1/systemd-detect-virt.1.html) alone cannot prove this is the disposable VM. Do not run hardening on a host, WSL or a shared container. If the utility is missing or returns `none`, confirm the lab in the VM manager before continuing.
 
+The script checks for Linux and a distribution ID of `debian`, `ubuntu` or `linuxmint` before running its system sections. This check cannot confirm the release or that you are in a disposable VM. If it stops, verify the guest and consult the [manual guide](unix.md). Leave the guest’s release metadata intact.
+
 **2. Write the requirements.** Save the lab's README as plain UTF-8 text named `README.txt` in the reviewed folder. Check its contents, especially tables, headings and wrapped names. Renaming an HTML or PDF file does not convert it. Copy the [blank template](../examples/practice.conf.example) once. The copy command below refuses to overwrite an existing file.
+
+With `--config`, use the **local document** for `--readme`. A URL, shortcut, empty file or failed PDF conversion stops the run. The configuration provides the account and service lists. The document supplies instructions about what to preserve. If the script extracts no instructions, check every requirement manually before considering a change.
 
 ```sh
 umask 077

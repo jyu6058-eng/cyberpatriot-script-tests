@@ -113,8 +113,9 @@ Linux and FreeBSD accept one mode at a time. A missing option value, unknown sec
 
 **Upgrading a configuration file** — Both `--audit` and `--apply` now use the same checks as `--check-config`. Replace repeated definitions with one setting per key. Correct unknown keys, broken quotes and invalid port lists before running. A report may be created before a run stops. Always check its exit status.
 
-It reads the README on the Desktop. Check the lists it prints before you answer the first question: they decide which
-accounts, services and programs are protected. If it misreads something, write the lists yourself and add `--config FILE`:
+Linux checks the operating system and distribution family before running its system sections. Use [manual review](cp-practice-playbook/playbook/unix.md) for other distributions. The check cannot verify that this is an authorized VM.
+
+Without explicit inputs the script looks for a local README. With `--config FILE`, the file supplies the lists and `--readme` takes a local document with the additional instructions. Supply the document itself. An explicit URL with `--config`, an empty file or a failed conversion stops the run. Check the displayed lists against the original before deciding which accounts, services and programs to protect.
 
     AUTHORIZED_ADMINS="alice dave"
     AUTHORIZED_USERS="bob carol"

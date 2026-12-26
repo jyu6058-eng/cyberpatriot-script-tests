@@ -319,6 +319,104 @@ for p in linux bsd; do out="$(readme "$p" lf.conf)"; report "$p accepts a README
 out="$(readme linux https://example.invalid/README.html)"; report "linux accepts a README address" "$out" is_reached "$out" 'mode='
 out="$(readme bsd none)"; rc=$?; report "bsd accepts --readme none" "status $rc, $out" test "$rc:$out" = 0:
 
+# No system section or network command is called here. Do not let a failed
+# converter pass off partial output, or a shortcut stand in for the README.
+printf 'Keep the required service.\n' > 'Practice README.txt'
+printf ' \t\n' > whitespace.txt
+printf 'placeholder\n' > sample.pdf
+printf 'placeholder\n' > shortcut.desktop
+printf 'placeholder\n' > parser-error.txt
+printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="none"\nCRITICAL_SERVICES="ssh"\n' > safe.conf
+linux_doc() {
+  bash -c "${LINUX_LOAD/discover_readme /}"'
+    WORK_DIR=$PWD
+    MODE=apply
+    CONFIG_FILE="$1"; README_ARG="$2"
+    fetch_readme_url() { echo "FETCH CALLED" >&2; return 1; }
+    read_readme_link() { echo "SHORTCUT CALLED" >&2; return 1; }
+    pdftotext() { echo "partial result"; return 1; }
+    parse_readme_file() {
+      [[ "$1" != parser-error.txt ]] || return 1
+      README_TEXT=$(cat "$1")
+      AUTHORIZED_ADMINS=other; AUTHORIZED_USERS=other; README_USERS_NONE=0; CRITICAL_SERVICES=web
+    }
+    discover_readme
+    printf "REACHED %s|%s|%s|%s|%s" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$README_USERS_NONE" "$CRITICAL_SERVICES" "$README_TEXT"
+  ' cli-options "$LINUX" "$1" "$2" 2>&1 </dev/null
+}
+bsd_doc() {
+  sh -c "$BSD_LOAD"'
+    TMP=$PWD
+    MODE=apply; README="$1"
+    finding() { :; }
+    find_readme
+    printf "REACHED %s" "$(cat "$TMP/readme")"
+  ' cli-options "$BSD" "$1" 2>&1 </dev/null
+}
+for f in empty.conf whitespace.txt sample.pdf shortcut.desktop; do
+  out="$(linux_doc safe.conf "$f")"; rc=$?
+  report "linux: supplied README must be usable ($f)" "$out" is_refused "$rc" "$out" 'README'
+  out="$(bsd_doc "$f")"; rc=$?
+  report "bsd: supplied README must be usable ($f)" "$out" is_refused "$rc" "$out" 'README'
+done
+out="$(linux_doc safe.conf parser-error.txt)"; rc=$?
+report "linux: a failed README parser stops the run" "$out" is_refused "$rc" "$out" 'Could not parse'
+out="$(linux_doc safe.conf 'https://example.invalid/private-reference')"; rc=$?
+report "linux: config with URL needs the local README" "$out" is_refused "$rc" "$out" 'local document'
+report "linux: config with URL stays offline" "$out" is_hidden "$out" 'FETCH CALLED'
+report "linux: does not print the supplied link" "$out" is_hidden "$out" private-reference
+out="$(linux_doc '' 'https://example.invalid/private-reference')"; rc=$?
+report "linux: failed explicit download stops the run" "$out" is_refused "$rc" "$out" 'Could not fetch'
+out="$(linux_doc safe.conf 'Practice README.txt')"; rc=$?
+report "linux: instructions come from the README, lists and none flag from the config" "$out" test "$rc:$out" = '0:REACHED alice||1|ssh|Keep the required service.'
+out="$(bsd_doc 'Practice README.txt')"; rc=$?
+report "bsd: loads a local document with spaces in its name" "$out" test "$rc:$out" = '0:REACHED Keep the required service.'
+
+# Use the actual parser with synthetic documents, account data and service names.
+# The parser may use Python 3 or its built-in fallback. Exercise both when available.
+actual_doc() {
+  bash -c "${LINUX_LOAD/discover_readme /}"'
+    WORK_DIR=$PWD
+    CONFIG_FILE=safe.conf; README_ARG="$1"; MODE=audit
+    awk() { if [[ "${!#}" == /etc/passwd ]]; then echo alice; else command awk "$@"; fi; }
+    ls() { echo ssh.service; }
+    if [[ "$2" == fallback ]]; then
+      command() { if [[ "$*" == "-v python3" ]]; then return 1; fi; builtin command "$@"; }
+    fi
+    discover_readme
+    printf "REACHED %s|%s|%s|%s|%s" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$README_USERS_NONE" "$CRITICAL_SERVICES" "$README_TEXT"
+  ' cli-options "$LINUX" "$1" "$2" 2>&1 </dev/null
+}
+printf '%s\n' '<h1>Practice lab</h1><p>You must keep the required calendar service running.</p>' \
+  '<h2>Authorized Administrators</h2><ul><li>other</li></ul>' > 'Example README.html'
+for parser in normal fallback; do
+  out="$(actual_doc 'Example README.html' "$parser")"; rc=$?
+  report "linux: $parser parser keeps the config lists" "$out" test "$rc:${out%%1|ssh|*}" = '0:REACHED alice||'
+  report "linux: $parser parser extracts the required service sentence" "$out" is_reached "$out" 'alice||1|ssh|'
+  report "linux: $parser parser keeps the instruction" "$out" test "${out#*calendar service}" != "$out"
+done
+
+guest() {
+  bash -c "$LINUX_LOAD"'
+    uname() { echo "$kernel"; }
+    kernel=$1; OS_ID=$2; MODE=$3
+    check_linux_guest
+    echo REACHED
+  ' cli-options "$LINUX" "$@" 2>&1 </dev/null
+}
+for distro in ubuntu linuxmint debian; do
+  out="$(guest Linux "$distro" apply)"; rc=$?
+  report "linux: recognizes $distro" "$out" test "$rc:$out" = 0:REACHED
+done
+for distro in fedora alpine unknown ''; do
+  out="$(guest Linux "$distro" apply)"; rc=$?
+  report "linux: no system sections on '$distro'" "$out" is_refused "$rc" "$out" 'Expected Debian'
+done
+out="$(guest FreeBSD debian apply)"; rc=$?
+report "linux: a non-Linux guest is never accepted" "$out" is_refused "$rc" "$out" 'requires Linux'
+out="$(guest Linux unknown undo)"; rc=$?
+report "linux: damaged release metadata does not block recovery" "$out" test "$rc:$out" = 0:REACHED
+
 # --check-config stands alone
 for o in --audit --apply; do
   refused "$together" --check-config lf.conf "$o"

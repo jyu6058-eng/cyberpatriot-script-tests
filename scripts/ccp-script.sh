@@ -12,10 +12,10 @@
 #
 #  Usage:
 #    sudo bash ccp-script.sh                    Interactive menu
-#    sudo bash ccp-script.sh --audit            Read-only scan (no edits)
+#    sudo bash ccp-script.sh --audit            Audit settings and write reports
 #    sudo bash ccp-script.sh --apply            Apply fixes (confirms risky)
 #    sudo bash ccp-script.sh --apply --yes      Apply with fewer prompts
-#    sudo bash ccp-script.sh --readme PATH|URL  Use local README or URL
+#    sudo bash ccp-script.sh --readme PATH|URL  Use a local document with --config
 #    sudo bash ccp-script.sh --config FILE      Load scenario config file
 #    sudo bash ccp-script.sh --only users,ssh   Run selected sections only
 #    sudo bash ccp-script.sh --undo RUN_ID      Partial recovery of one whole run
@@ -37,7 +37,7 @@ set -uo pipefail
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/snap/bin"
 umask 022   # a planted "umask 000" (or a strict one) must not decide the mode of the files written here
 
-SCRIPT_VERSION="2.12.0-fixed1"
+SCRIPT_VERSION="2.12.0-fixed1-codex"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -2673,6 +2673,8 @@ PYEOF
           USERS_NONE)    README_USERS_NONE=1 ;;
         esac
       done <<< "$parsed"
+    else
+      return 1
     fi
   else
     # Fallback pure awk + Bash parser when python3 is not installed
@@ -3050,8 +3052,11 @@ local_readmes() {
 readme_as_text() {   # a PDF becomes text, everything else stays what it is
   local f="$1" out="$WORK_DIR/readme-text-$RUN_ID.txt"
   if [[ "${f,,}" != *.pdf ]]; then printf '%s\n' "$f"; return 0; fi
-  if command -v pdftotext >/dev/null 2>&1; then pdftotext -layout "$f" - 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out"
-  elif command -v mutool >/dev/null 2>&1; then mutool draw -F txt -o - "$f" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out"; fi
+  if command -v pdftotext >/dev/null 2>&1; then
+    pdftotext -layout "$f" - 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out" || return 1
+  elif command -v mutool >/dev/null 2>&1; then
+    mutool draw -F txt -o - "$f" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g' > "$out" || return 1
+  else return 1; fi
   [[ -s "$out" ]] && printf '%s\n' "$out"
 }
 
@@ -3083,39 +3088,44 @@ read_readme_link() {   # a link to a page on the internet
 }
 
 discover_readme() {
-  local target="$README_ARG"
+  local target="$README_ARG" text_file
   if [[ -n "$target" && ! "$target" =~ ^https?:// && ! ( -f "$target" && -r "$target" ) ]]; then
     echo "Cannot read this README: $target" >&2
     exit 1
   fi
   if [[ -n "$CONFIG_FILE" ]]; then
     load_config_file "$CONFIG_FILE"
-    # The lists come from the config file, but the README can still say which programs and files are needed
-    [[ -n "$target" ]] || target="$(local_readmes | grep -vE '\.(desktop|url|webloc)$' | head -n 1)"
-    [[ -r "$target" ]] && target="$(readme_as_text "$target")"
-    if [[ -r "$target" && "$target" != *.desktop ]]; then
-      README_TEXT="$(parse_readme_file "$target" >/dev/null 2>&1; printf '%s' "$README_TEXT")"
-      README_FILE="$target"
+    # This path has always been offline. Never treat a URL or shortcut as a document.
+    if [[ "$target" =~ ^https?:// || "${target,,}" == *.@(desktop|url|webloc) ]]; then
+      cli_error "With --config, give --readme the local document itself. Save the README as plain text or HTML first."
     fi
+    [[ -n "$target" ]] || target="$(local_readmes | grep -vE '\.(desktop|url|webloc)$' | head -n 1)"
+    [[ -n "$target" ]] || return 0
+  elif [[ -z "$target" ]]; then
+    read_local_readmes; return
+  elif [[ "$target" =~ ^https?:// ]]; then
+    echo "Fetching the supplied README."
+    target="$(fetch_readme_url "$target")" || cli_error "Could not fetch the README. Save a local copy and try again."
+  elif [[ "$target" == *.desktop ]]; then
+    read_readme_link "$target" || cli_error "No README loaded from the shortcut. Use the local document instead."
     return
   fi
-  [[ -n "$target" ]] || { read_local_readmes; return; }
 
-  if [[ -n "$target" ]]; then
-    if [[ "$target" =~ ^https?:// ]]; then
-      echo "Fetching README URL: $target"
-      local fetched
-      if fetched="$(fetch_readme_url "$target")"; then
-        parse_readme_file "$fetched"
-      fi
-    elif [[ "$target" == *.desktop && -r "$target" ]]; then
-      read_readme_link "$target" || true
-    elif [[ -r "$target" ]]; then
-      local text_file; text_file="$(readme_as_text "$target")"
-      [[ -n "$text_file" ]] || { echo "This PDF cannot be read here (no pdftotext). Save it as text, or answer n below and type its lists." >&2; return; }
-      echo "Parsing local README: $target"
-      parse_readme_file "$text_file"
-    fi
+  if [[ ! -f "$target" || ! -s "$target" ]] || ! text_file="$(readme_as_text "$target")" ||
+     [[ ! -f "$text_file" ]] || ! LC_ALL=C grep -q '[^[:space:]]' < "$text_file"; then
+    [[ -z "$README_ARG" ]] || cli_error "Cannot read the supplied README as nonempty text. Check the file or save a plain-text copy."
+    echo "The discovered README could not be read. Use --readme with a local text file." >&2
+    return 0
+  fi
+  if [[ -n "$CONFIG_FILE" ]]; then
+    # Only copy the instructions from the subshell. The configured lists and known-empty flags take priority.
+    README_TEXT="$(parse_readme_file "$text_file" >/dev/null 2>&1 && printf '%s' "$README_TEXT")" ||
+      cli_error "Could not parse the README. Check a local plain-text copy and try again."
+    README_FILE="$text_file"
+    [[ -n "$README_TEXT" ]] || echo "No README instructions were extracted. Check file and service requirements manually." >&2
+  else
+    echo "Parsing local README: $target"
+    parse_readme_file "$text_file" || cli_error "Could not parse the README. Check a local plain-text copy and try again."
   fi
 }
 
@@ -10190,6 +10200,17 @@ show_help() {
 # The option checks below exist in ccp-freebsd.sh too, so change both. tests/cli-options.sh runs the same cases on each.
 cli_error() { printf '%s\n' "$1" >&2; exit 1; }
 
+check_linux_guest() {
+  # Never run the Debian-specific system sections on another Unix or Linux family.
+  # Keep recovery available if a previous Linux run changed the release metadata.
+  [[ "$(uname -s)" == Linux ]] || cli_error "This script requires Linux. Use the FreeBSD or manual Unix guide for this guest."
+  [[ "$MODE" == undo ]] && return 0
+  case "$OS_ID" in
+    debian|ubuntu|linuxmint) return 0 ;;
+    *) cli_error "Expected Debian, Ubuntu or Linux Mint. Check /etc/os-release and use the manual guide for other guests." ;;
+  esac
+}
+
 need_value() {
   # need_value OPTION [VALUE] stops if the value is missing, blank or another option
   case "${2:-}" in
@@ -10272,6 +10293,7 @@ main() {
 
   setup_colors
   detect_os
+  check_linux_guest
 
   if [[ $EUID -ne 0 ]]; then
     echo "Please run as root:  sudo bash $0" >&2
