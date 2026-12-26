@@ -8121,7 +8121,7 @@ sec_backdoors() {
     keep_by_readme $mods && continue
     if ask_yes_no "Load them no more, and block them (/etc/modprobe.d/ccp-modules.conf)?" destructive; then
       comment_hits "$hookf" "$hits" || EDIT_ERR=1
-      record_created_file /etc/modprobe.d/ccp-modules.conf
+      mkdir -p /etc/modprobe.d; record_created_file /etc/modprobe.d/ccp-modules.conf
       for mod in $mods; do
         printf 'install %s /bin/false\nblacklist %s\n' "$mod" "$mod" >> /etc/modprobe.d/ccp-modules.conf || EDIT_ERR=1
         modprobe -r "$mod" >/dev/null 2>&1
