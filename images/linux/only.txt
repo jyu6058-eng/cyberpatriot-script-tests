@@ -1,2 +1,2 @@
-# keys of the images to run, empty = all
+# keys of the images to run, empty = all (LolMeBSD with the version after the .phar fix)
 lolmebsd
