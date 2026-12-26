@@ -958,6 +958,7 @@ case "$*" in
   "port mysql-1") echo '3306/tcp -> 127.0.0.1:3306' ;;
   "compose version"|compose*" config "*|compose*" up "*) ;;
   compose*" ps -q "*) echo "id-${!#}" ;;
+  "logs --tail 3 id-net"|"logs --tail 3 net") echo 'net needs its rights' ;;
   "inspect -f {{.Name}} "*) echo "/${!#}" ;;
   inspect*State*) if [[ "${!#}" == id-net ]] && ! sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'; then echo 'run=false,loop=true,health=none'; else echo 'run=true,loop=false,health=none'; fi ;;
 esac
@@ -966,7 +967,7 @@ D
   check "ports of a critical container" test "$(container_ports | tr '\n' ' ')" = "Caddy 443/tcp Caddy 80/tcp Caddy 8443/udp "
   rm -rf /opt/vault; check_compose_files > /tmp/out 2>&1; f=/opt/mail/docker-compose.yml
   check "the database loses its rights" sh -c "sed -n '/db:/,/net:/p' $f | grep -q 'privileged: false'"; check "...the application too, but keeps the harmless one" sh -c "grep -q '# DISABLED-BY-CCP: - SYS_ADMIN' $f && grep -q '^        - NET_ADMIN' $f"
-  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*did not start without their rights.*: net$'
+  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*did not start without their rights.*: net \(net needs its rights\)$'
   check "a packet filter and an agent for Docker are left alone" sh -c "sed -n '/netfilter-mail:/,/agent:/p' $f | grep -q 'privileged: true' && grep -q '^        - /var/run/docker.sock' $f"; check "FIXED names the others" out 'FIXED.*: db app$'
   bash "$S" --undo "$RUN_ID" --no-color </dev/null >/dev/null 2>&1; check "--undo: the file is back" cmp -s $f /root/mail.yml
   ;;
@@ -987,7 +988,7 @@ gaps)   # more of Gemstones and Potato Kingdom: each problem next to something n
   check "/etc/environment keeps its path, only without the dot" grep -qx 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' /etc/environment
   check "terminals are private and su is recorded" test "$(awk '$1 == "TTYPERM" || $1 == "SYSLOG_SU_ENAB" {printf "%s ", $2}' /etc/login.defs)" = "0600 yes "
   check "a rare module is not loaded" no grep -q '^cramfs' /etc/modules-load.d/x.conf; check "...and blocked" grep -q '^install cramfs /bin/false' /etc/modprobe.d/ccp-modules.conf; check "...the printer module is" grep -q '^lp$' /etc/modules-load.d/x.conf
-  check "no change failed" no out 'NOT \(fully\)'
+  check "no change failed" no out 'NOT \(fully\)'; check "its own file is not reported" no out 'WARN.*ccp-modules'; check "the question shows the whole new path" out '^\? Take it out \(new: ENV_SUPATH PATH=/usr/local/sbin'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: everything is back" sh -c 'grep -q "^\* \* \* \* \* chmod 777" /var/spool/cron/crontabs/root && grep -q "/bin:/tmp:" /etc/login.defs && grep -q "^cramfs" /etc/modules-load.d/x.conf && ! test -e /etc/modprobe.d/ccp-modules.conf'
   # package sources without "main"
   load; MODE=apply; ask_yes_no() { return 0; }
@@ -996,9 +997,9 @@ gaps)   # more of Gemstones and Potato Kingdom: each problem next to something n
   check "an Ubuntu source without main" test "$(source_parts /tmp/a.sources)" = "$(printf '4\tComponents: main restricted universe multiverse')"; check "a Debian one" test "$(source_parts /tmp/a.list)" = "$(printf '1\tdeb [arch=amd64] http://deb.debian.org/debian bookworm main contrib')"
   # settings of containers
   mkdir -p /tmp/w; cd /tmp/w || exit 1; printf '[mysqld]\ngeneral_log\t\t= 1\ngeneral_log_file = /var/lib/x\nslow_query_log = 1\n' > my.cnf; printf 'smtpd_banner = Welcome to X SMTP Postfix 3.7.1.1\nmyhostname = a.b\n' > main.cf; printf 'smtpd_banner = $myhostname ESMTP\n' > extra.cf
-  printf 'auth_mechanisms = plain\nservice auth {\n  unix_listener auth-master {\n    mode = 0666\n    user = root\n  }\n  unix_listener /var/spool/postfix/private/auth {\n    mode = 0666\n  }\n}\n' > dovecot.conf; printf '  ImapDebugEnabled = YES;\n  //LDAPDebugEnabled = YES;\n  SOGoEASSearchInBody = YES;\n' > sogo.conf
+  printf 'auth_mechanisms = plain\nservice auth {\n  unix_listener auth-master {\n    mode = 0666\n    user = root\n  }\n  unix_listener /var/spool/postfix/private/auth {\n    mode = 0666\n    user = root\n  }\n}\nservice lmtp {\n  user = vmail\n}\n' > dovecot.conf; sed '/^service lmtp/,$d' dovecot.conf > 10-master.conf; printf '  ImapDebugEnabled = YES;\n  //LDAPDebugEnabled = YES;\n  SOGoEASSearchInBody = YES;\n' > sogo.conf
   check "a database does not write down every command" test "$(container_weak_lines my.cnf)" = "$(printf '2\tgeneral_log\t\t= 0')"; check "a greeting without version" test "$(container_weak_lines main.cf)$(container_weak_lines extra.cf)" = "$(printf '1\tsmtpd_banner = $myhostname ESMTP')"
-  check "Dovecot's master socket is private, the one for Postfix stays" test "$(container_weak_lines dovecot.conf)" = "$(printf '4\t    mode = 0600')"; check "passwords stay out of SOGo's log" test "$(container_weak_lines sogo.conf)" = "$(printf '1\t  //ImapDebugEnabled = YES;')"
+  check "Dovecot's master socket is private, the one for Postfix stays" test "$(container_weak_lines dovecot.conf)" = "$(printf '4\t    mode = 0600\n5\t    user = vmail')"; check "...without an account for mail its owner stays" test "$(container_weak_lines 10-master.conf)" = "$(printf '4\t    mode = 0600')"; check "passwords stay out of SOGo's log" test "$(container_weak_lines sogo.conf)" = "$(printf '1\t  //ImapDebugEnabled = YES;')"
   # images of attack tools, folders under git
   printf '#!/bin/bash\ncase "$*" in\n  images*) printf "p0wny:latest 111\\nmariadb:10 222\\nmy/shop:1 333\\n" ;;\n  "ps -a"*) printf "nice_raman p0wny\\ndb-1 mariadb:10\\n" ;;\n  *) echo "$*" >> /tmp/dk ;;\nesac\n' > /usr/local/bin/docker; chmod 755 /usr/local/bin/docker; hash -r
   check_bad_images > /tmp/out 2>&1; check "an image of an attack tool goes, with its container" test "$(xargs < /tmp/dk)" = "rm -f nice_raman rmi -f 111"; check "...normal ones are not named" no out 'mariadb|shop'
