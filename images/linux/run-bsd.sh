@@ -16,7 +16,7 @@ aria2c -q -x 8 -s 8 -k 64M --file-allocation=none --max-tries=8 --retry-wait=10 
 VMX=$(find ex -name '*.vmx' | head -1); [ -n "$VMX" ] || die "no .vmx"; tr -d '\r' < "$VMX" > res/vm.vmx; FW=$(sed -nE 's/^firmware *= *"(.*)"/\1/p' res/vm.vmx); MEM=$(sed -nE 's/^memsize *= *"(.*)"/\1/p' res/vm.vmx)
 d=$(grep -iE '^(scsi|sata|nvme|ide)[0-9]+:[0-9]+\.fileName *= *".*\.vmdk"' res/vm.vmx | head -1 | sed -E 's/^[^=]*= *"(.*)".*/\1/'); d="$(dirname "$VMX")/$(basename "$d")"; [ -f "$d" ] || die "no disk"
 qemu-img create -q -f qcow2 -b "$(realpath "$d")" -F vmdk disk.qcow2; log "disk $(basename "$d"), firmware ${FW:-bios}"
-mkdir -p cfg/cp; cp "$REPO/scripts/ccp-freebsd.sh" cfg/cp/; cp "$HERE/guest-bsd.sh" cfg/cp/; cat "$HERE/answers/$KEY.rules" "$HERE/default-bsd.rules" 2>/dev/null > cfg/cp/rules.txt; cp "$HERE/answers/$KEY.conf" cfg/cp/lists.conf 2>/dev/null; cp "$HERE/answers/$KEY.readme" cfg/cp/readme.txt 2>/dev/null; echo "${MAIN_USER:-}" > cfg/cp/user; grep -qx "$KEY" "$HERE/only-look.txt" 2>/dev/null && touch cfg/cp/only-look
+mkdir -p cfg/cp; cp "$REPO/scripts/ccp-freebsd.sh" cfg/cp/; cp "$HERE/guest-bsd.sh" "$HERE/answer-bsd.sh" cfg/cp/; cat "$HERE/answers/$KEY.rules" "$HERE/default-bsd.rules" 2>/dev/null > cfg/cp/rules.txt; cp "$HERE/answers/$KEY.conf" cfg/cp/lists.conf 2>/dev/null; cp "$HERE/answers/$KEY.readme" cfg/cp/readme.txt 2>/dev/null; echo "${MAIN_USER:-}" > cfg/cp/user; grep -qx "$KEY" "$HERE/only-look.txt" 2>/dev/null && touch cfg/cp/only-look
 printf 'instance-id: h1\nlocal-hostname: helper\n' > cfg/meta-data
 cat > cfg/user-data <<'U'
 #!/bin/sh

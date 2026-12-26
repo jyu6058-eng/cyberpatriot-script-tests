@@ -18,18 +18,8 @@ case $step in
    if [ -f $D/only-look ]; then say "read-only scan"; (cd $D; SUDO_USER=$U timeout 1200 sh ccp-freebsd.sh --audit > $O/audit.txt 2>&1 < /dev/null); say "ALL DONE"; save; shutdown -p now; exit; fi ;;
 esac
 [ "$(cat $D/step)" = 2 ] && [ "$step" != 3 ] && {
-  say "the script with answers"; cd $D; mkfifo in; : > $O/apply.txt; : > $O/questions.tsv
-  (sleep 100000 > in &) ; SUDO_USER=$U script -q -t 0 $O/apply.txt sh ccp-freebsd.sh --apply --config $D/lists.conf $([ -f $D/readme.txt ] && echo "--readme $D/readme.txt") < in > /dev/null 2>&1 & P=$!
-  n=0; t0=$(date +%s)
-  while kill -0 $P 2>/dev/null; do
-    sleep 1; c=$(grep -c '\[y/N\]' $O/apply.txt)
-    if [ "$c" -gt "$n" ] && tail -c 400 $O/apply.txt | tail -n 1 | grep -q '\[y/N\][: ]*$'; then
-      q=$(tail -c 1500 $O/apply.txt | tail -n 1 | tr -d '\r'); a=""
-      while IFS= read -r r; do case $r in "#"*|"") ;; "default "*) [ -n "$a" ] || a=${r#default } ;; *) [ -n "$a" ] || { echo "$q" | grep -qiE -- "${r#? }" && a=${r%% *}; } ;; esac; done < $D/rules.txt
-      printf '%s\t%s\n' "${a:-n}" "$q" >> $O/questions.tsv; echo "${a:-n}" > in; n=$c
-    fi
-    s=$(($(date +%s) - t0)); [ $((s / 180)) -gt "${last:-0}" ] && { last=$((s / 180)); say "after $s s: $(tail -c 600 $O/apply.txt | tr -d '\r' | grep . | tail -n 1 | cut -c1-150)"; save; }
-    [ $(($(date +%s) - t0)) -gt 3600 ] && { say "the script took too long"; kill $P; }
-  done
-  pkill -f 'sleep 100000'; say "script finished: $(($(date +%s) - t0)) s, $(wc -l < $O/questions.tsv | xargs) questions"; echo 3 > $D/step; sleep 240; report 2-after; state 2-after; cp /root/ccp-freebsd/*.txt $O/ 2>/dev/null; save; shutdown -r now; exit; }
+  say "the script with answers"; cd $D
+  SUDO_USER=$U sh answer-bsd.sh rules.txt $O/questions.tsv $O/apply.txt 3000 sh ccp-freebsd.sh --apply --config $D/lists.conf $([ -f $D/readme.txt ] && echo "--readme $D/readme.txt") > $O/answer.log 2>&1 & P=$!
+  s=0; while kill -0 $P 2>/dev/null; do sleep 2; s=$((s + 1)); [ $((s % 60)) = 0 ] && { say "$(wc -l < $O/questions.tsv | xargs) questions, last line: $(tail -c 600 $O/apply.txt | tr -d '\r' | grep . | tail -n 1 | cut -c1-150)"; save; }; done
+  say "script finished: $(tail -n 2 $O/answer.log | xargs)"; echo 3 > $D/step; sleep 240; report 2-after; state 2-after; cp /root/ccp-freebsd/*.txt $O/ 2>/dev/null; save; shutdown -r now; exit; }
 sleep 300; report 3-restart; state 3-restart; echo 4 > $D/step; say "ALL DONE"; save; shutdown -p now
