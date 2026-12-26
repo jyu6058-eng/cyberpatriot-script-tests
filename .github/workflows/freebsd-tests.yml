@@ -7,18 +7,19 @@ permissions:
   contents: read
 jobs:
   bsd:
-    name: FreeBSD ${{ matrix.rel }}
+    name: FreeBSD ${{ matrix.rel }} ${{ matrix.script }}
     strategy:
       fail-fast: false
       matrix:
         rel: ['14.5', '15.1']
+        script: [new, old]
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -q >/dev/null; sudo apt-get install -y -q qemu-system-x86 qemu-utils genisoimage >/dev/null; sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p
-          bash images/bsd/run.sh ${{ matrix.rel }} $(cat images/bsd/groups.txt 2>/dev/null)
+          SCRIPT_REL=$([ ${{ matrix.script }} = old ] && echo images/bsd/old.sh || echo scripts/ccp-freebsd.sh) bash images/bsd/run.sh ${{ matrix.rel }} $(cat images/bsd/groups.txt 2>/dev/null)
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'bsd-${{ matrix.rel }}', path: ~/bsd/out }
+        with: { name: 'bsd-${{ matrix.rel }}-${{ matrix.script }}', path: ~/bsd/out }

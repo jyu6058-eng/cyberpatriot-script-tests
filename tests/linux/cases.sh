@@ -937,6 +937,18 @@ fakes)   # commands that every administrator uses, replaced by a program that ne
   check "without the internet it says what to do" out 'apt-get install --reinstall e2fsprogs'
   timeout 60 bash "$S" --no-color --audit --only users < /dev/null > /tmp/out 2>&1; check "--audit names the fake too" out 'chattr is not the one'
   cp /root/chattr.real /usr/bin/chattr; bash "$S" --no-color --audit --only users < /dev/null > /tmp/out 2>&1; check "with the original there is no message" no out 'Programs that this script itself uses'
+  # what Linux itself starts when an account is deleted
+  printf '#!/bin/bash\ntrap "" TERM INT\necho ran >> /root/hook-ran\nwhile :; do sleep 1; done\n' > /usr/sbin/user_del; mkdir -p /usr/local/sbin; printf '#!/bin/sh\necho x\n' > /usr/local/sbin/deluser.local; chmod 755 /usr/sbin/user_del /usr/local/sbin/deluser.local; echo 'USERDEL_CMD /usr/sbin/user_del' >> /etc/login.defs; useradd -m eve; useradd -m frank
+  timeout 100 python3 "$HERE/drive.py" 'eve|frank|Comment this line|deluser' -- bash "$S" --no-color --config /root/t.conf --apply --only users > /tmp/out 2>&1; rc=$?
+  check "a program that runs when an account is deleted is named" out 'USERDEL_CMD'; check "...and did not run" no test -e /root/hook-ran; check "...the accounts are gone" no grep -qE '^(eve|frank):' /etc/passwd; check "...it did not hang" test "$rc" != 124
+  check "...the hook of deluser is gone too" no test -e /usr/local/sbin/deluser.local; bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null 2>&1; check "--undo: both are back" sh -c 'grep -q "^USERDEL_CMD" /etc/login.defs && test -e /usr/local/sbin/deluser.local'
+  # somebody answers no: the deletion must still end
+  useradd -m gus; SECONDS=0; timeout 130 python3 "$HERE/drive.py" 'gus' -- bash "$S" --no-color --config /root/t.conf --apply --only users > /tmp/out 2>&1; check "with the hook in place it does not wait forever ($SECONDS s)" test "$SECONDS" -lt 60; check "...the account is gone all the same" no grep -q '^gus:' /etc/passwd; check "...the setting is still there, as answered" grep -q '^USERDEL_CMD' /etc/login.defs; check "...no hook program is left running" no pgrep -f /usr/sbin/user_del
+  # Filebeat -> Logstash -> system log -> Filebeat
+  load; MODE=apply; mkdir -p /etc/filebeat/modules.d /etc/logstash/conf.d; ask_yes_no() { echo "ASK $1"; return 0; }; restart_or_rollback() { return 0; }
+  printf 'output {\n  elasticsearch { hosts => ["localhost:9200"] }\n  # stdout { codec => rubydebug }\n}\n' > /etc/logstash/conf.d/a.conf; log_loop > /tmp/out; check "no loop without the system log" test ! -s /tmp/out
+  touch /etc/filebeat/modules.d/system.yml; log_loop > /tmp/out; check "no loop without printed messages" test ! -s /tmp/out
+  sed -i 's/# stdout/stdout/' /etc/logstash/conf.d/a.conf; log_loop > /tmp/out; check "a loop of logs is found" grep -q 'comes back into the log' /tmp/out; check "...rsyslog leaves the output of Logstash out" grep -q '"logstash" stop' /etc/rsyslog.d/00-ccp-logstash.conf
   load; echo x > /root/f; own_flags +i /root/f; if /usr/bin/lsattr /root/f 2>/dev/null | grep -q -- '^[^ ]*i'; then check "the replacement for chattr sets and removes the flag" sh -c '! sh -c "echo y > /root/f" 2>/dev/null'; own_flags -ia /root/f; check "...the file can be changed again" sh -c 'echo y > /root/f'; else echo "SKIP no immutable flag in this container"; fi
   ;;
 room)    # updates must not fill the disk

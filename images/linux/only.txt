@@ -1,2 +1,3 @@
 # keys of the images to run, empty = all
-lolmebsd
+ubu22-arena
+gemstones

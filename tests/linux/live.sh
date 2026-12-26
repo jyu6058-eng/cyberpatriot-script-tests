@@ -234,6 +234,15 @@ planted)  # traps of a hard practice image: a socket that starts a template, hid
   grep -aE 'web-notify|2222|\.sync|vex@|NOT \(fully' /tmp/out | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-200
   undo; sleep 1; check "--undo: both files are back" ls /etc/systemd/system/web-notify.socket /etc/cron.d/.sync
   ;;
+early)    # a service that is too early at boot: it failed, and works later without any change
+  only nginx; conf "ssh nginx"; systemctl enable nginx; printf 'server { listen 8099; location / { proxy_pass http://later.test:80; } }\n' > /etc/nginx/conf.d/up.conf; systemctl restart nginx; sleep 1
+  check "(plant) nginx failed: it does not find a name yet" systemctl is-failed nginx; echo '127.0.0.1 later.test' >> /etc/hosts
+  run 'again|critical service .nginx|wait for the network' --apply --only services; check "it runs again" active nginx; check "...and waits for the network from now on" grep -q network-online /etc/systemd/system/nginx.service.d/ccp-later.conf
+  check "...systemd knows it" sh -c 'systemctl show nginx -p Restart --value | grep -qx on-failure'
+  # the same fault once more: this time it repairs itself
+  grep -v later.test /etc/hosts > /tmp/h; cat /tmp/h > /etc/hosts; systemctl stop nginx; systemctl start nginx --no-block; sleep 3; check "(plant) it cannot start" no active nginx; echo '127.0.0.1 later.test' >> /etc/hosts; sleep 9; check "it starts by itself as soon as the name is there" active nginx
+  undo; check "--undo: the file for systemd is gone" no test -e /etc/systemd/system/nginx.service.d/ccp-later.conf
+  ;;
 *) echo "Unknown group: ${1:-}" >&2; exit 2 ;;
 esac
 exit "$FAILED"

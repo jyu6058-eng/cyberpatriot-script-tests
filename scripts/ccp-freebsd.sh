@@ -393,7 +393,14 @@ homes() {
 }
 
 pkg_ready() { pkg -N > /dev/null 2>&1; }
-pkg_owner() { pkg_ready && pkg which -q "$1" 2>/dev/null; }
+pkg_owner() {
+  # The package that brought a file. Since FreeBSD 15 the system itself can consist of packages (FreeBSD-ssh ...): those do not count,
+  # or every changed file of the system would look like a program that somebody installed on purpose
+  local o
+  pkg_ready && o=$(pkg which -q "$1" 2>/dev/null) && [ -n "$o" ] || return 1
+  case $o in FreeBSD-*) return 1 ;; esac
+  printf '%s\n' "$o"
+}
 
 pkg_unchanged() {
   # pkg_unchanged FILE: it belongs to a package and is still as the package brought it

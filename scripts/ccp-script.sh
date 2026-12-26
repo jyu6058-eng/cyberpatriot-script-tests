@@ -718,6 +718,36 @@ stop_user_unit() {
   (( EDIT_ERR == 0 ))
 }
 
+start_later() {
+  # It failed at boot and works now, without any change: it was too early, for example before the network was there
+  local d="/etc/systemd/system/$1.d" f
+  f="$d/ccp-later.conf"
+  [[ -f "$f" ]] && return 0
+  finding WARN "$1 failed at the last start of this computer, but it starts now. It would probably fail again after the next restart."
+  if ask_yes_no "Let $1 wait for the network at boot, and try again if it fails (a small file for systemd, the settings of the program stay as they are)?"; then
+    mkdir -p "$d"; record_created_file "$f"
+    printf '# Written by ccp-script.sh: this service failed at boot and worked later\n[Unit]\nWants=network-online.target\nAfter=network-online.target nss-lookup.target\nStartLimitIntervalSec=0\n[Service]\nRestart=on-failure\nRestartSec=5\n' > "$f" || EDIT_ERR=1
+    systemctl daemon-reload >/dev/null 2>&1; unit_active "$1" || EDIT_ERR=1
+    finding FIXED "$1 waits for the network at boot and tries again."
+  fi
+}
+
+log_loop() {
+  # Filebeat reads /var/log/syslog and sends it to Logstash. If Logstash prints what it gets, that lands in the syslog again: it never ends, and the disk gets full
+  local f=/etc/rsyslog.d/00-ccp-logstash.conf conf
+  [[ -f /etc/filebeat/modules.d/system.yml || -n "$(grep -lsE '^[^#]*/var/log/(syslog|messages|\*)' /etc/filebeat/filebeat.yml /etc/filebeat/inputs.d/*.yml)" ]] || return 0
+  [[ ! -f "$f" ]] || return 0
+  conf="$(grep -lsE '^[^#]*\bstdout\b[[:space:]]*(\{|=>)' /etc/logstash/conf.d/*.conf /etc/logstash/conf.d/*/*.conf /usr/share/logstash/pipeline/*.conf | head -n 1)"
+  [[ -n "$conf" ]] || return 0
+  finding HIGH "Logstash prints every message ($conf: stdout), and Filebeat sends the system log to it: each message comes back into the log, and the disk gets full."
+  if ask_yes_no "Leave the output of Logstash out of the system log ($f)? Logstash itself stays as it is"; then
+    record_created_file "$f"
+    printf '# Written by ccp-script.sh: Filebeat sends this log to Logstash, so what Logstash prints must not come back into it\n:programname, isequal, "logstash" stop\n' > "$f" || EDIT_ERR=1
+    if ! command -v rsyslogd >/dev/null 2>&1 || rsyslogd -N1 >/dev/null 2>&1; then unit_active rsyslog && restart_or_rollback rsyslog "$f"; finding FIXED "The output of Logstash does not come back into the system log."
+    else rm -f "$f"; finding WARN "rsyslog did not accept the rule, so it is gone again. Take the line 'stdout' out of $conf if Logstash may be changed."; fi
+  fi
+}
+
 started_ok() {
   # "systemctl enable --now" also succeeds for a service that dies right after its start
   sleep 1
@@ -814,6 +844,9 @@ keep_room() {
   local f=/etc/apt/apt.conf.d/99ccp-room
   record_created_file "$f"
   printf '// Written by ccp-script.sh, because this disk is almost full\nAPT::Periodic::Download-Upgradeable-Packages "0";\n' > "$f" && finding INFO "The daily updates do not download everything in advance ($f), because the disk has little room."
+  # The journal may take a tenth of the disk
+  f=/etc/systemd/journald.conf.d/ccp-room.conf; mkdir -p "${f%/*}"; record_created_file "$f"
+  printf '# Written by ccp-script.sh, because this disk is almost full\n[Journal]\nSystemMaxUse=300M\n' > "$f" && systemctl kill --kill-who=main --signal=SIGUSR2 systemd-journald >/dev/null 2>&1; systemctl restart systemd-journald >/dev/null 2>&1
 }
 
 running_services() {
@@ -842,6 +875,8 @@ start_lost_services() {
   for u in $1; do
     unit_active "$u" && continue
     [[ -z "${2:-}" ]] || is_critical_service "$u" || continue
+    # A timer starts these from time to time, they end by themselves (anacron)
+    [[ "$(systemctl show -p TriggeredBy --value "$u" 2>/dev/null)" == *.timer* || "$(systemctl show -p Type --value "$u" 2>/dev/null)" == oneshot ]] && continue
     [[ "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" == loaded ]] || continue
     unit_enabled "$u" || is_critical_service "$u" || continue
     systemctl reset-failed "$u" >/dev/null 2>&1
@@ -1122,6 +1157,13 @@ check_auth_file_immutable() {
 }
 
 GONE_USERS=""   # accounts that were deleted in this run
+# Linux can start other programs when an account changes (USERDEL_CMD). A planted one that never ends must not stop this script:
+# timeout ends the whole group of processes
+for _cmd in userdel useradd usermod groupadd groupdel groupmod gpasswd chage pkill killall loginctl; do
+  eval "$_cmd() { command timeout -k 5 60 $_cmd \"\$@\"; }"
+done
+unset _cmd
+
 delete_user_keep_home() {
   GONE_USERS+=" $1"
   local u="$1" uid=""
@@ -1156,7 +1198,21 @@ delete_user_keep_home() {
     pkill -KILL -u "$u" 2>/dev/null || true
     sleep 1
   fi
-  userdel "$u" 2>/dev/null || userdel -f "$u" 2>/dev/null || true
+  local hook; hook="$(awk '$1 == "USERDEL_CMD" {print $2; exit}' /etc/login.defs 2>/dev/null)"
+  if [[ "$hook" == /* ]]; then
+    # Linux starts this program first. It gets 20 seconds, and can ignore the end of userdel and go on
+    command timeout -k 5 20 userdel "$u" >/dev/null 2>&1 </dev/null
+    pkill -KILL -f -- "(^| )${hook//./\\.}( |\$)" >/dev/null 2>&1
+    if id "$u" >/dev/null 2>&1; then
+      finding WARN "$hook did not end (USERDEL_CMD in /etc/login.defs starts it whenever an account is deleted). '$u' is deleted without it."
+      cp -p /etc/login.defs "$WORK_DIR/.login.defs"
+      sed_i 's/^([[:space:]]*USERDEL_CMD)/#\1/' /etc/login.defs
+      userdel "$u" >/dev/null 2>&1 </dev/null || userdel -f "$u" >/dev/null 2>&1 </dev/null
+      cat "$WORK_DIR/.login.defs" > /etc/login.defs; rm -f "$WORK_DIR/.login.defs"
+    fi
+  else
+    userdel "$u" >/dev/null 2>&1 </dev/null || { id "$u" >/dev/null 2>&1 && userdel -f "$u" >/dev/null 2>&1 </dev/null; }
+  fi
   ! id "$u" >/dev/null 2>&1
 }
 
@@ -5439,9 +5495,11 @@ sec_services() {
         fi
         finding WARN "Critical service '$primary' is installed but NOT running!"
         if ask_yes_no "Enable and start critical service '$primary'?"; then
+          local early=0; unit_enabled "$primary" && [[ "$(systemctl show -p ActiveState --value "$primary" 2>/dev/null)" == failed ]] && early=1
           systemctl unmask "$primary" >/dev/null 2>&1 || true
+          systemctl reset-failed "$primary" >/dev/null 2>&1 || true
           if systemctl enable --now "$primary" 2>/dev/null; then
-            started_ok "$primary" && finding FIXED "Started $primary."
+            started_ok "$primary" && { finding FIXED "Started $primary."; (( early == 1 )) && start_later "$primary"; }
           else
             finding WARN "Could not start $primary: see 'journalctl -u $primary'."
           fi
@@ -5484,7 +5542,7 @@ sec_services() {
              finding HIGH "'$u' should run, but it failed: $(journalctl -b -u "$u" --no-pager -o cat 2>/dev/null | grep -iE 'emerg|error|fatal|fail|not found' | head -n 1 | cut -c1-200)"
              if ask_yes_no "Start '$u' again?"; then
                systemctl reset-failed "$u" >/dev/null 2>&1
-               if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u."; else finding WARN "Could not start $u: see 'journalctl -u $u'."; fi
+               if systemctl start "$u" >/dev/null 2>&1 && started_ok "$u"; then finding FIXED "Started $u."; start_later "$u"; else finding WARN "Could not start $u: see 'journalctl -u $u'."; fi
              fi
            done
            continue ;;
@@ -6524,6 +6582,7 @@ PYALIAS
       record_created_file /etc/filebeat/modules.d/system.yml
       if filebeat modules enable system >/dev/null 2>&1 && filebeat test config >/dev/null 2>&1; then
         restart_or_rollback filebeat && finding FIXED "Enabled Filebeat system logs module."
+        log_loop
       else
         filebeat modules disable system >/dev/null 2>&1 || true
         finding WARN "Filebeat system module enable/test failed — reverted."
@@ -9125,6 +9184,7 @@ sec_logging() {
   else
     finding INFO "rsyslog is enabled and active."
   fi
+  log_loop
   # The service can run and still write nothing about logins
   local log_hits jf rsf
   for rsf in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
@@ -9774,12 +9834,32 @@ sys.exit(bad)
 PYEOF
 }
 
+check_account_hooks() {
+  # Programs that Linux starts by itself when an account is made or deleted
+  local line f
+  line="$(grep -nE '^[[:space:]]*USERDEL_CMD[[:space:]]+[^[:space:]]' /etc/login.defs 2>/dev/null)"
+  if [[ -n "$line" ]]; then
+    f="$(awk '{print $2; exit}' <<< "${line#*:}")"
+    finding HIGH "Whenever an account is deleted, Linux runs $f ($([[ -e "$f" ]] && file -b "$f" 2>/dev/null | cut -c1-50 || echo 'it does not exist'); USERDEL_CMD in /etc/login.defs)."
+    if ! keep_by_readme "$f" "${f##*/}" && ask_yes_no "Comment this line out of /etc/login.defs, before accounts are deleted?"; then
+      comment_hits /etc/login.defs "$line"; finding FIXED "Deleting an account starts no other program any more."
+    fi
+  fi
+  for f in /etc/shadow-maint/user{add,del}-{pre,post}.d/* /usr/local/sbin/adduser.local /usr/local/sbin/deluser.local; do
+    [[ -f "$f" ]] && not_owned "$f" || continue
+    finding HIGH "This runs whenever an account is made or deleted, and belongs to no package: $f: $(grep -vE '^[[:space:]]*(#|$)' "$f" 2>/dev/null | head -n 3 | tr '\n' ';' | cut -c1-200)"
+    keep_by_readme "$f" "${f##*/}" && continue
+    if ask_yes_no "Remove $f (backed up first)?"; then backup_file "$f"; own_flags -ia "$f"; rm -f -- "$f" && finding FIXED "Removed $f."; fi
+  done
+}
+
 check_own_tools() {
   # A practice image can hide a fake behind a command that every administrator uses, for example a chattr that never ends.
   # Look before anything of it runs. dpkg compares the files with the checksums of their packages.
   local line f pkg p pkgs=() hits fake="" own='coreutils e2fsprogs passwd login util-linux procps psmisc sudo systemd apt dpkg adduser grep sed gawk mawk findutils iproute2 ufw bash dash tar gzip libc-bin kmod cron diffutils debianutils hostname iptables file lsof openssh-server openssh-client python3-minimal'
   command -v dpkg >/dev/null 2>&1 || return 0
   for p in $own; do pkg_installed "$p" && pkgs+=("$p"); done
+  check_account_hooks
   hits="$(timeout 90 dpkg -V "${pkgs[@]}" 2>/dev/null | awk '($1 ~ /^..5/ && NF == 2 && $2 ~ /\/s?bin\//) || ($1 == "missing" && NF == 2 && $2 ~ /\/s?bin\//) {print $1, $2}')"
   [[ -n "$hits" ]] || return 0
   banner "0. Programs that this script itself uses"
@@ -9794,13 +9874,17 @@ check_own_tools() {
     keep_by_readme "$f" "${f##*/}" && continue
     if ask_yes_no "Put the original $f back before anything else (reinstalls $pkg, needs the internet; the other file is backed up)?"; then
       [[ -f "$f" ]] && { backup_file "$f"; own_flags -ia "$f"; }
-      timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" >/dev/null 2>&1 </dev/null || { apt_update_once; timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" >/dev/null 2>&1 </dev/null; }
+      p="$WORK_DIR/.reinstall"
+      # The installed version can be gone from the server, then the newest one takes its place
+      timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" >"$p" 2>&1 </dev/null \
+        || { apt_update_once; timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" >"$p" 2>&1 </dev/null; } \
+        || timeout 300 apt-get install --reinstall --allow-downgrades -y -o DPkg::Lock::Timeout=60 "$pkg=$(apt-cache policy "$pkg" 2>/dev/null | awk '$1 == "Candidate:" {print $2}')" >"$p" 2>&1 </dev/null
       if [[ -f "$f" ]] && ! grep -qE "^(..5|missing).* $f\$" < <(timeout 60 dpkg -V "$pkg" 2>/dev/null); then
         unset -f "${f##*/}" 2>/dev/null
         finding FIXED "$f is the original program again."
       else
         fake+=" $f"
-        finding WARN "Could not reinstall $pkg. Do it by hand as soon as the internet works: apt-get install --reinstall $pkg"
+        finding WARN "Could not reinstall $pkg ($(grep -E '^(E|W):|not possible|Err:' "$p" 2>/dev/null | head -n 2 | xargs -d'\n' | cut -c1-240)). Do it by hand as soon as the internet works: apt-get install --reinstall $pkg"
       fi
     else fake+=" $f"; fi
   done <<< "$hits"

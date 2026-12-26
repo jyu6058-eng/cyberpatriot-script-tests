@@ -443,7 +443,7 @@ review3() {
   mkdir -p /etc/rc.conf.d/cron /boot/loader.conf.d; echo '/var/db/y &' > /etc/rc.conf.d/cron/x; echo 'evil_load="YES"' > /boot/loader.conf.d/x.conf; sysrc kld_list='evil if_tap' > /dev/null
   cp /usr/bin/nc /var/db/mkd; /var/db/mkd -lk 7722 > /dev/null 2>&1 & sleep 1
   audit backdoors,files
-  for t in 'data/dave/.profile' 'data/dave/.forward' 'eve/.ssh/authorized_keys' '/etc/daily.local' '/etc/rc.conf runs commands' '/etc/rc.conf.d/cron/x runs commands' '/etc/rc.subr was changed' 'at job' 'loader.conf.d/x.conf' 'kld_list.: evil' 'no package listens on .*7722' 'Media file: /data/dave/a.mp3'; do check "audit reports: $t" out "^\[.*$t"; done
+  for t in 'data/dave/.profile' 'data/dave/.forward' 'eve/.ssh/authorized_keys' '/etc/daily.local' '/etc/rc.conf runs commands' '/etc/rc.conf.d/cron/x runs commands' '/etc/rc.subr was changed' 'at job' 'loader.conf.d/x.conf' 'kernel module evil, but there is no such module' 'no package listens on .*7722' 'Media file: /data/dave/a.mp3'; do check "audit reports: $t" out "^\[.*$t"; done
   check "values over several lines are no commands" no out '^ +[0-9]+:(multi|ref|b c)'; check "a module of FreeBSD gives no alarm" no out 'kld_list.*if_tap'
   apply backdoors
   check "cron notices that a job was disabled" sh -c 'grep -q "^# DISABLED" /var/cron/tabs/bob && [ -n "$(find /var/cron/tabs -maxdepth 0 -newer /root/stamp)" ]'
@@ -642,7 +642,7 @@ jails() {  # what LolMeBSD, a practice image with ezjail, showed: normal things 
   mkdir -p /srv/many; for i in 1 2 3 4 5 6; do echo x > /srv/many/$i.txt; done; chmod 666 /srv/many/*
   apply permissions
   check "SUID programs of a jail that are FreeBSD's own are normal" no out 'basejail/usr/bin/(su|passwd|login)'; check "...also through the second mount" no out 'shop/basejail'
-  check "a shell under the name of a normal program is found" out 'CRITICAL.*basejail/usr/bin/lock'; check "...and another program too" out 'CRITICAL.*basejail/usr/bin/quota'; check "...both lose the bits" no find $B/usr/bin/lock $B/usr/bin/quota -perm -4000 -exec false {} +
+  check "a shell under the name of a normal program is found" out 'CRITICAL.*basejail/usr/bin/lock'; check "...and another program too" out 'CRITICAL.*basejail/usr/bin/quota'; check "...both lose the bits" find $B/usr/bin/lock $B/usr/bin/quota -perm -4000 -exec false {} +
   check "a SUID program of nobody in a jail is found" out 'CRITICAL.*shop/usr/local/bin/helper'
   check "a jail with another version is not compared" out 'INFO.*jails/old has another version'; check "...but a shell in it is found" out 'CRITICAL.*old/usr/bin/passwd'; check "...and nothing else" no out 'CRITICAL.*old/usr/bin/su'
   check "one question for a whole open folder" test "$(grep -c '^? .*all of them.* y$' "$OUT")" = 2; check "...with examples" out '/srv/share/a/f 3'; check "...it is closed" test "$(find /srv/share /srv/many -perm -0002 | wc -l | tr -d ' ')" = 0

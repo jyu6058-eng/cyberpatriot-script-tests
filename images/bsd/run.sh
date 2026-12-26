@@ -27,13 +27,16 @@ for _ in $(seq 40); do kill -0 "$(cat prep.pid 2>/dev/null)" 2>/dev/null || brea
 group() {
   local g=$1 p=$2; qemu-img create -q -f qcow2 -b disk.qcow2 -F qcow2 "$g.qcow2"
   if boot "$g.qcow2" "$p" "$g"; then
-    tar -C "$REPO" -cf - scripts/ccp-freebsd.sh tests/freebsd/cases.sh | S "$p" 'mkdir -p /root/w && tar -C /root/w -xf -'
-    timeout 1500 ssh -q -p "$p" -i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 root@127.0.0.1 "cd /root/w && CCP_TEST_VM=1 sh tests/freebsd/cases.sh $g" > "out/$g.txt" 2>&1 || echo "GROUP $g FAILED" >> "out/$g.txt"
+    tar -C "$REPO" -cf - "${SCRIPT_REL:-scripts/ccp-freebsd.sh}" tests/freebsd/cases.sh | S "$p" 'mkdir -p /root/w && tar -C /root/w -xf -'
+    timeout 1500 ssh -q -p "$p" -i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 root@127.0.0.1 "cd /root/w && CCP_TEST_VM=1 SCRIPT=/root/w/${SCRIPT_REL:-scripts/ccp-freebsd.sh} sh tests/freebsd/cases.sh $g" > "out/$g.txt" 2>&1 || echo "GROUP $g FAILED" >> "out/$g.txt"
     S "$p" 'cat /root/t.out' > "out/$g.last" 2>/dev/null
+    [ "$g" != jails ] || S "$p" 'sh -s' < "$REPO/images/bsd/probe.sh" > out/probe.txt 2>&1
   else echo "GROUP $g did not start" > "out/$g.txt"; fi
   kill "$(cat "$g.pid")" 2>/dev/null; sleep 1; rm -f "$g.qcow2"
 }
 i=0
 for g in "${GROUPS_[@]}"; do while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done; i=$((i + 1)); group "$g" $((2200 + i)) & done; wait
 for g in "${GROUPS_[@]}"; do echo "== $g: $(grep -c '^PASS' "out/$g.txt") passed $(grep -E '^SKIP' "out/$g.txt" | head -2 | xargs)"; grep -E '^(FAIL|GROUP)' "out/$g.txt"; done
-echo "FreeBSD $REL: $(cat out/*.txt | grep -c '^PASS') passed, $(cat out/*.txt | grep -cE '^(FAIL|GROUP)') failed"; ! cat out/*.txt | grep -qE '^(FAIL|GROUP)'
+bad=$(cat out/*.txt | grep -cE '^(FAIL|GROUP)')
+echo "FreeBSD $REL: $(cat out/*.txt | grep -c '^PASS') passed, $bad failed"
+[ "$bad" = 0 ]   # not "! cat | grep -q": with pipefail that says yes although there are failures

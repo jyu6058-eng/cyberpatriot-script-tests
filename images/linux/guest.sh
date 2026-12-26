@@ -15,7 +15,7 @@ report() {   # $1 = name of the copy
   while IFS= read -r f; do n=$((n + 1)); cp -p "$f" "$O/$1/$n-$(basename "$f")"; echo "$n $f $(stat -c '%y' "$f")" >> "$O/$1/list.txt"; done < <(reports)
   say "$1: $n report file(s)"; cat "$O/$1"/*.html 2>/dev/null | sed 's/<[^>]*>/ /g' | grep -oiE '[0-9.-]+ out of [0-9.-]+ (total )?points?( received)?|[0-9]+ out of [0-9]+ scored security issues|[0-9]+ penalt(y|ies)[^<.]{0,40}' | sort -u | head -5 | while IFS= read -r l; do say "$1 | $l"; done
 }
-state() { { systemctl --failed --no-pager; echo; ss -tulnp; echo; systemctl list-units --type=service --state=running --no-pager --plain; echo; (docker ps -a) 2>&1; ip -br a; for u in $(systemctl --failed --plain --no-legend | cut -d" " -f1 | head -6); do echo "#### $u"; systemctl cat "$u" 2>&1 | head -40; journalctl -b -u "$u" --no-pager 2>&1 | tail -15; done; } > "$O/$1/state.txt" 2>&1; }
+state() { { df -h /; du -xm /var/log /var/lib/snapd /var/cache/apt 2>/dev/null | sort -n | tail -12; ls -laS /var/log | head -6; tail -n 3 /var/log/syslog | cut -c1-300; grep -h '^hosts' /etc/nsswitch.conf; cat /etc/hosts; grep -rhs stdout /etc/logstash/conf.d; grep -hs USERDEL_CMD /etc/login.defs; head -c 300 /usr/sbin/user_del; echo; } > "$O/$1/room.txt" 2>&1; { systemctl --failed --no-pager; echo; ss -tulnp; echo; systemctl list-units --type=service --state=running --no-pager --plain; echo; (docker ps -a) 2>&1; ip -br a; for u in $(systemctl --failed --plain --no-legend | cut -d" " -f1 | head -6); do echo "#### $u"; systemctl cat "$u" 2>&1 | head -40; journalctl -b -u "$u" --no-pager 2>&1 | tail -15; done; } > "$O/$1/state.txt" 2>&1; }
 say "step $step, user $U, $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r)"
 case "$step" in
 1)
