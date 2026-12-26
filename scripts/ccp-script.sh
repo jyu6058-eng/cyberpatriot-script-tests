@@ -6670,7 +6670,9 @@ PYALIAS
   fi
 
   # Postfix
-  if is_critical_service postfix && command -v postconf >/dev/null 2>&1; then
+  if is_critical_service postfix && command -v postconf >/dev/null 2>&1 && [[ ! -s /etc/postfix/main.cf ]]; then
+    finding INFO "Postfix is installed, but was never set up on this computer itself (/etc/postfix/main.cf is missing), so there is nothing to harden."
+  elif is_critical_service postfix && command -v postconf >/dev/null 2>&1; then
     if [[ "$(postconf -h mynetworks 2>/dev/null || true)" == *"0.0.0.0/0"* ]]; then
       finding CRITICAL "Postfix mynetworks contains 0.0.0.0/0 (OPEN RELAY)!"
       if ask_yes_no "Accept mail for other servers only from this computer (n if other computers send through it: then set mynetworks by hand)?" destructive; then
@@ -8134,6 +8136,7 @@ sec_backdoors() {
               /usr/lib/systemd/system/*.service /lib/systemd/system/*.service /usr/local/lib/systemd/system/*.service \
               /home/*/.config/systemd/user/*.service /root/.config/systemd/user/*.service; do
     [[ -f "$unit" && ! -L "$unit" ]] || continue
+    [[ "$unit" == /lib/* && "$unit" -ef "/usr$unit" ]] && continue   # the same folder, already seen
     [[ "$unit" =~ $SCORING_REGEX ]] && continue
     unit_base="${unit##*/}"
     case "$unit_base" in snap-*) continue ;; *vmware*|*vmtools*|*open-vm-tools*|*vbox*|*virtualbox*) vm_tool_unit "$unit" && continue ;; esac
@@ -8419,11 +8422,15 @@ sec_backdoors() {
 
   # 8b. Unpackaged regular files in /usr/bin, /usr/sbin & /usr/lib (plus non-ELF .so files)
   build_owned_db
-  local _ubf
+  local _ubf _ubc
   while IFS= read -r _ubf; do
     [[ -z "$_ubf" || "$_ubf" =~ $SCORING_REGEX ]] && continue
     # The package cups links its programs into this folder while it is installed
-    [[ "$_ubf" == /usr/lib/cups/backend/* ]] && cmp -s "$_ubf" "/usr/lib/cups/backend-available/${_ubf##*/}" && ! not_owned "/usr/lib/cups/backend-available/${_ubf##*/}" && continue
+    # (dnssd also under the name mdns)
+    if [[ "$_ubf" == /usr/lib/cups/backend/* ]]; then
+      _ubc="/usr/lib/cups/backend-available/${_ubf##*/}"; [[ "${_ubf##*/}" == mdns ]] && _ubc="/usr/lib/cups/backend-available/dnssd"
+      cmp -s "$_ubf" "$_ubc" && ! not_owned "$_ubc" && continue
+    fi
     in_list "$_ubf" "$div_all" && { finding INFO "$_ubf is the original of a diverted program (see above), so it stays."; continue; }
     finding CRITICAL "Unpackaged file in system dir: $_ubf (possible exploit/PoC/backdoor)"
     keep_by_readme "$_ubf" "${_ubf##*/}" && continue
@@ -8497,7 +8504,9 @@ sec_backdoors() {
   # 9b. Things that do not belong into a web folder
   local web_dirs=()
   mapfile -t web_dirs < <(web_roots)
-  hits="$(find "${web_dirs[@]}" -xdev \( -name .git -o -name .svn -o -iname '*.sql' -o -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -iname '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' -o -iname 'adminer*.php' \) -print 2>/dev/null | head -n 20 | xargs -d'\n')"
+  hits=""
+  # Without any folder "find" would search the one this script was started from, for example the Desktop
+  (( ${#web_dirs[@]} == 0 )) || hits="$(find "${web_dirs[@]}" -xdev \( -name .git -o -name .svn -o -iname '*.sql' -o -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -iname '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' -o -iname 'adminer*.php' \) -print 2>/dev/null | head -n 20 | xargs -d'\n')"
   [[ -n "$hits" ]] && finding WARN "Everybody can perhaps download this from the web server, look at it and move it away: $hits"
   while IFS= read -r desk; do
     [[ -f "$desk" ]] || continue
@@ -8510,7 +8519,7 @@ sec_backdoors() {
     if ask_yes_no "Take $desk out of the web folder (a copy is kept in the backup)?" destructive; then
       backup_file "$desk"; rm -f -- "$desk" && finding FIXED "Removed $desk from the web folder."
     fi
-  done < <(find "${web_dirs[@]}" -xdev -type f \( -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -name '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' \) -print 2>/dev/null | head -n 15)
+  done < <((( ${#web_dirs[@]} == 0 )) || find "${web_dirs[@]}" -xdev -type f \( -iname '*.bak' -o -iname '*.old' -o -iname '*.swp' -o -name '*~' -o -iname 'phpinfo*.php' -o -iname 'info.php' \) -print 2>/dev/null | head -n 15)
 
   # 10. PHP webshells & exposed credential files in web folders
   if (( ${#web_dirs[@]} > 0 )); then
