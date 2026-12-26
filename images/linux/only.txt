@@ -1,3 +1,0 @@
-# keys of the images to run, empty = all (final version)
-gemstones
-potato
