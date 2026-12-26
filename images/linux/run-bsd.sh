@@ -45,6 +45,8 @@ sudo iptables -A OUTPUT -m owner --uid-owner imgvm -d 127.0.0.0/8 -p tcp -m mult
 sudo -u imgvm curl -s -m 8 -o /dev/null http://example.com/ && die "the network filter does not work"
 log "booting ($M MB), at most $MIN minutes"; sudo -u imgvm bash -c 'umask 000; exec qemu-system-x86_64 "$@"' _ "${Q[@]}" >> res/qemu.log 2>&1 & P=$!; s=$SECONDS; seen=0; n=0
 while kill -0 $P 2>/dev/null; do sleep 20; n=$((n + 1)); c=$(grep -ac '^cptest' res/serial.log 2>/dev/null); [ "${c:-0}" -gt "$seen" ] && { grep -a '^cptest' res/serial.log | tail -n +$((seen + 1)) | tr -d '\r'; seen=$c; }
+  # somebody sits in front of the machine: without this the desktop of the image puts it to sleep after 15 minutes
+  printf 'mouse_move %s 0\nsendkey ctrl\n' "$(( n % 2 ? 40 : -40 ))" | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1
   [ $((n % 6)) = 0 ] && echo "screendump $W/res/shots/$(printf %03d $(((SECONDS - s) / 60))).png -f png" | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1
   [ $((SECONDS - s)) -gt $((MIN * 60)) ] && { log "TIME OVER"; echo quit | socat - "UNIX-CONNECT:$W/mon" >/dev/null 2>&1; sleep 5; sudo pkill -u imgvm; break; }; done
 grep -a '^cptest' res/serial.log 2>/dev/null | tail -n +$((seen + 1)); kill $MP; log "machine off after $(((SECONDS - s) / 60)) min"; mkdir -p res/guest; mcopy -n -i res.img@@1M ::out.tgz res/out.tgz && tar -xzf res/out.tgz -C res/guest --strip-components=1; grep -h '|' res/guest/run.log 2>/dev/null | cut -c1-160; pack

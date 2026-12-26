@@ -28,6 +28,7 @@ esac
       while IFS= read -r r; do case $r in "#"*|"") ;; "default "*) [ -n "$a" ] || a=${r#default } ;; *) [ -n "$a" ] || { echo "$q" | grep -qiE -- "${r#? }" && a=${r%% *}; } ;; esac; done < $D/rules.txt
       printf '%s\t%s\n' "${a:-n}" "$q" >> $O/questions.tsv; echo "${a:-n}" > in; n=$c
     fi
+    s=$(($(date +%s) - t0)); [ $((s / 180)) -gt "${last:-0}" ] && { last=$((s / 180)); say "after $s s: $(tail -c 600 $O/apply.txt | tr -d '\r' | grep . | tail -n 1 | cut -c1-150)"; save; }
     [ $(($(date +%s) - t0)) -gt 3600 ] && { say "the script took too long"; kill $P; }
   done
   pkill -f 'sleep 100000'; say "script finished: $(($(date +%s) - t0)) s, $(wc -l < $O/questions.tsv | xargs) questions"; echo 3 > $D/step; sleep 240; report 2-after; state 2-after; cp /root/ccp-freebsd/*.txt $O/ 2>/dev/null; save; shutdown -r now; exit; }
