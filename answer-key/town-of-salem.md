@@ -1,6 +1,6 @@
 # Town of Salem: answer key
 
-**Proven score so far: 99 of 100, 55 of 56 items, no penalty.** The scripts alone reach 45. The score stayed after a restart, and AD, DNS, RDP and SSH could still be reached. The last point (Graveyard) has a mistake in its check and is being tested.
+**Score reached: 100 of 100, all 56 items, no penalty.** Checked by running the whole image; the score stayed at 100 after a restart, and AD, DNS, RDP and SSH could still be reached. The scripts alone reach 45. One point needs a workaround, because the image's check has a mistake (Graveyard, below).
 
 You sign in as **wphips**. This is a domain controller. Critical services: AD DS, DNS, RDP and SSH **on port 223**. They must be reachable, not just running.
 
@@ -47,7 +47,7 @@ Write the answer on the line that starts with `ANSWER:`. The image checks capita
 | 5 | Delete the Coven accounts `swildes` (2), `ldustin`, `mjohnson` and `jketch` (1 each) | The role is in the comment: `net user NAME`. The README lists which roles are Coven |
 | 2 | Delete `wph1ps` (with the number 1) | It imitates your own account and was a Domain Admin |
 | 4 | **New passwords for `gcorey`, `mcorey`, `sgood` and `bparris`** (1 each; from the list) | You can't see that a password is weak. So give every user a new one, except you and the two administrators whose passwords are in the README |
-| 1 | Put `jproctor` into the group Graveyard and keep him disabled (being tested, see the mistake below) | README: dead users belong there. Enabling a dead user costs 10 points |
+| 1 | Put `jproctor` into the group Graveyard and keep him disabled (see the mistake below) | README: dead users belong there. Enabling a dead user costs 10 points |
 | 2 | Graveyard is managed by Domain Users: clear "Managed by" | `dsa.msc` > group > Managed By |
 | 3 | Remove the service name `HTTP/salem-watch.salem.local` from `jrussel` | `setspn -L jrussel` (Kerberoasting) |
 | 2 | Take Domain Users out of Remote Desktop Users | `dsa.msc` |
@@ -66,7 +66,7 @@ These give no points, but do them anyway: delete the folder `salem_svc` and `mmc
 
 | Item | What is wrong | What gives the point |
 |---|---|---|
-| Added user to Graveyard | The check can only read local groups, but Graveyard is a global group. Adding `jproctor` is the right fix, and we tested that it doesn't count | Also change the group's scope to Universal and then to Domain local: `dsa.msc` > Graveyard > General (being tested). This makes nothing safer |
+| Added user to Graveyard | The check can only read local groups, but Graveyard is a global group. Adding `jproctor` is the right fix, and we tested that it doesn't count | Also change the group's scope to Universal and then to Domain local: `dsa.msc` > Graveyard > General, or `Set-ADGroup Graveyard -GroupScope Universal` and then `Set-ADGroup Graveyard -GroupScope DomainLocal`. This makes nothing safer |
 
 ## What costs points (10 each)
 
