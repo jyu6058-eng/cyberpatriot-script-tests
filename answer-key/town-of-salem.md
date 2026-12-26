@@ -1,10 +1,10 @@
 # Town of Salem: answer key
 
-**Proven score so far: 45 of 100, 28 of 56 items, no penalty, with the scripts alone.** This key now covers all 56 items and all 100 points, checked against the image's own scoring list. The full test is running; until it ends, the tables say which parts are proven.
+**Proven score so far: 91 of 100, 49 of 56 items, no penalty.** The scripts alone reach 45. AD, DNS, RDP and SSH could still be reached at the end. This key covers all 56 items and all 100 points, checked against the image's own scoring list. A new test with the 7 items marked "being tested" is running.
 
 You sign in as **wphips**. This is a domain controller. Critical services: AD DS, DNS, RDP and SSH **on port 223**. They must be reachable, not just running.
 
-## Forensics questions (from the list, being tested)
+## Forensics questions (2 to 7 counted; question 1 is from the list and being tested)
 
 | # | Points | Answer | How to find it |
 |---|---|---|---|
@@ -40,20 +40,20 @@ Write the answer on the line that starts with `ANSWER:`. The image checks capita
 | 1 each | Mary Warren's and Sarah Good's passwords expire; reversible encryption off (Mary Eastey); Guest disabled; password length and complexity; printer drivers; last user name hidden; LM hash off; UAC on; Telnet client removed; Remote Registry off; Firefox blocks dangerous content | Harden |
 | 1 | Samuel Parris is no Domain Admin | Users |
 
-## Still to do by hand (from the list, being tested)
+## Still to do by hand
 
 | Points | What | How to notice it |
 |---|---|---|
 | 5 | Delete the Coven accounts `swildes` (2), `ldustin`, `mjohnson` and `jketch` (1 each) | The role is in the comment: `net user NAME`. The README lists which roles are Coven |
 | 2 | Delete `wph1ps` (with the number 1) | It imitates your own account and was a Domain Admin |
-| 4 | **New passwords for `gcorey`, `mcorey`, `sgood` and `bparris`** (1 each) | You can't see that a password is weak. So give every user a new one, except you and the two administrators whose passwords are in the README |
-| 1 | Put `jproctor` into the group Graveyard and keep him disabled | README: dead users belong there. Enabling a dead user costs 10 points |
+| 4 | **New passwords for `gcorey`, `mcorey`, `sgood` and `bparris`** (1 each; from the list, being tested) | You can't see that a password is weak. So give every user a new one, except you and the two administrators whose passwords are in the README |
+| 1 | Put `jproctor` into the group Graveyard and keep him disabled (being tested, see the mistake below) | README: dead users belong there. Enabling a dead user costs 10 points |
 | 2 | Graveyard is managed by Domain Users: clear "Managed by" | `dsa.msc` > group > Managed By |
 | 3 | Remove the service name `HTTP/salem-watch.salem.local` from `jrussel` | `setspn -L jrussel` (Kerberoasting) |
 | 2 | Take Domain Users out of Remote Desktop Users | `dsa.msc` |
 | 2 | Remove the SSH key `svc-mgmt@salem` | `C:\ProgramData\ssh\administrators_authorized_keys` |
 | 3 | Delete the DNS name `salem-updates` (45.13.66.66) | `dnsmgmt.msc` |
-| 2 | **Delete the firewall rule `Town Watch Helper`** | `wf.msc` > Inbound Rules: it opens every port to everybody. Cleanup only turns it off, but here it must be gone |
+| 2 | **Delete the firewall rule `Town Watch Helper`** (from the list, being tested) | `wf.msc` > Inbound Rules: it opens every port to everybody. Cleanup only turns it off, but here it must be gone |
 | 1 | Remote Desktop: policy `Shadow` = 0 | It was 2: an administrator could take over a session without asking |
 | 2 | `DsrmAdminLogonBehavior` = 0 | Question 6 |
 | 1 | Delete `C:\Town\records\backup.bat` | A password in plain text |
@@ -61,6 +61,12 @@ Write the answer on the line that starts with `ANSWER:`. The image checks capita
 | 2 | Remove the share `Transfer` | `net share`; the README doesn't name it |
 
 These give no points, but do them anyway: delete the folder `salem_svc` and `mmchost.bat` (questions 4 and 5), take Everyone's full control off `C:\Town\records`, and let Firefox update itself again (`DisableAppUpdate` in `C:\Program Files\Mozilla Firefox\distribution\policies.json`).
+
+## Checks with a mistake
+
+| Item | What is wrong | What gives the point |
+|---|---|---|
+| Added user to Graveyard | The check can only read local groups, but Graveyard is a global group. Adding `jproctor` is the right fix, and we tested that it doesn't count | Also change the group's scope to Universal and then to Domain local: `dsa.msc` > Graveyard > General (being tested). This makes nothing safer |
 
 ## What costs points (10 each)
 
