@@ -1,7 +1,0 @@
-# gemstones: what a person knows after reading its README
-=amethyst diamond	Authorized Admins \[
-=emerald garnet jade moonstone opal ruby sapphire topaz turquoise	Authorized Standard Users
-=ssh vaultwarden caddy mysql phpmyadmin docker	Critical Services \(write
-n routed traffic
-n automatic login|autologin
-n (Stop and disable|purge).*(docker|containerd|mysql|caddy)
