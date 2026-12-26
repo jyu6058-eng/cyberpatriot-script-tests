@@ -716,6 +716,16 @@ delete_user() {
   pw usershow "$1" > /dev/null 2>&1 && EDIT_ERR=1
 }
 
+set_password() {
+  # set_password USER PASSWORD: with a strong hash, also when login.conf (still) asks for MD5 or DES
+  local hash
+  printf '%s\n' "$2" | pw usermod "$1" -h 0 > /dev/null 2>&1 || { EDIT_ERR=1; return 1; }
+  hash=$(pw usershow "$1" | cut -d: -f2)
+  case ${hash#\*LOCKED\*} in \$6\$*|\$2*) return 0 ;; esac
+  hash=$(printf '%s\n' "$2" | openssl passwd -6 -stdin 2>/dev/null)
+  case $hash in \$6\$*) printf '%s\n' "$hash" | pw usermod "$1" -H 0 > /dev/null 2>&1 || EDIT_ERR=1 ;; esac
+}
+
 give_password() {
   # NEW_PASSWORD if there is a strong one, otherwise a random one that root can read in a file
   local new
@@ -725,7 +735,7 @@ give_password() {
     printf '%s %s\n' "$1" "$new" >> "$WORK/new-passwords-$RUN_ID.txt" || { finding WARN "The password of $1 was not changed (disk full?)."; return 1; }
   fi
   backup /etc/master.passwd
-  printf '%s\n' "$new" | pw usermod "$1" -h 0 > /dev/null 2>&1 || EDIT_ERR=1
+  set_password "$1" "$new"
   if [ "$new" = "$NEW_PASSWORD" ]; then finding FIXED "$1 has the new password."; else finding FIXED "$1 has a new password: see $WORK/new-passwords-$RUN_ID.txt (tell the user, then delete the file)."; fi
 }
 
@@ -949,7 +959,7 @@ sec_users() {
       finding HIGH "$u is in the group $g but is not an authorized admin."
       if [ "$u" = "$ME" ]; then
         finding INFO "$u is you, so nothing is changed."
-      elif ask "Remove $u from $g?" risky; then
+      elif ask "Remove $u from $g?" risky "$g" "${g}s"; then
         backup /etc/group
         try pw groupmod "$g" -d "$u"
         finding FIXED "Removed $u from $g."
@@ -989,7 +999,7 @@ sec_users() {
         [ "$u" = "$ME" ] && continue
         pw usershow "$u" > /dev/null 2>&1 || continue
         EDIT_ERR=0
-        printf '%s\n' "$NEW_PASSWORD" | pw usermod "$u" -h 0 > /dev/null 2>&1 || EDIT_ERR=1
+        set_password "$u" "$NEW_PASSWORD"
         finding FIXED "New password set for $u."
       done
     fi
@@ -2158,7 +2168,8 @@ sec_services() {
       fi
     fi
   fi
-  if sockstat -46l 2>/dev/null | grep -qE 'syslogd.*:514'; then
+  # (jails have their own syslogd: "-j 0" is this machine itself)
+  if sockstat -46l -j 0 2>/dev/null | grep -qE 'syslogd.*:514'; then
     if critical syslogd; then finding INFO "syslogd accepts log messages from the network, because syslog is a critical service."
     else
       finding WARN "syslogd accepts log messages from the network (port 514, FreeBSD's default)."
@@ -2168,7 +2179,7 @@ sec_services() {
         rc_set syslogd_flags "-ss$(printf ' %s ' "$opts" | sed -E 's/ -a *[^ ]+//g; s/ -s+ / /g; s/ -b *[^ ]+//g; s/ +$//')"
         try service syslogd restart
         sleep 1
-        sockstat -46l | grep -qE 'syslogd.*:514' && EDIT_ERR=1
+        sockstat -46l -j 0 | grep -qE 'syslogd.*:514' && EDIT_ERR=1
         svc_running syslogd || EDIT_ERR=1
         finding FIXED "syslogd only logs for this machine."
       fi
@@ -2701,7 +2712,7 @@ sec_backdoors() {
     case $f in /bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*|/libexec/*|/usr/libexec/*) continue ;; esac
     printf '%s' "$f $(ps -o command= -p "$pid")" | grep -qE "$SCORING" && continue
     in_list "$f" "$seen" && continue
-    if [ -n "$(needed_process "$pid" "$f")" ]; then finding INFO "Kept, because it belongs to your critical services: $f ($addr)"; seen="$seen $f"; continue; fi
+    if [ -n "$(needed_process "$pid" "$f")" ] || needed_file "$f"; then finding INFO "Kept, because it belongs to your critical services: $f ($addr)"; seen="$seen $f"; continue; fi
     if [ -n "$f" ] && [ -e "$f" ]; then
       [ -n "$(pkg_owner "$f")" ] && { seen="$seen $f"; continue; }
       finding CRITICAL "A program that belongs to no package listens on $addr: $f (PID $pid, $cmd)"
