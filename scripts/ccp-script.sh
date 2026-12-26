@@ -8554,7 +8554,7 @@ sec_backdoors() {
   mapfile -t java_dirs < <(ls -d /var/lib/tomcat*/webapps /opt/*tomcat*/webapps /usr/local/*tomcat*/webapps 2>/dev/null)
   while IFS= read -r ws; do
     [[ -n "$ws" ]] || continue
-    finding CRITICAL "Possible webshell (it runs commands of visitors): $ws"
+    finding CRITICAL "Possible webshell: $ws (it runs commands of visitors)"
     if ask_yes_no "Delete possible webshell $ws (backed up first)?" destructive; then
       backup_file "$ws"
       rm -f "$ws" && finding FIXED "Removed $ws."
