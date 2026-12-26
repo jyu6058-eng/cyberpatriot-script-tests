@@ -733,18 +733,22 @@ start_later() {
 }
 
 log_loop() {
-  # Filebeat reads /var/log/syslog and sends it to Logstash. If Logstash prints what it gets, that lands in the syslog again: it never ends, and the disk gets full
-  local f=/etc/rsyslog.d/00-ccp-logstash.conf conf
+  # Filebeat reads the system log and sends it to Logstash. What Logstash writes itself (for example an error with the whole message in it,
+  # for each message that Elasticsearch refuses) lands in the system log, and is sent again: gigabytes in minutes, until the disk is full
+  local f=/etc/rsyslog.d/00-ccp-logstash.conf
   [[ -f /etc/filebeat/modules.d/system.yml || -n "$(grep -lsE '^[^#]*/var/log/(syslog|messages|\*)' /etc/filebeat/filebeat.yml /etc/filebeat/inputs.d/*.yml)" ]] || return 0
+  grep -qsE '^[[:space:]]*(output\.logstash|output:[[:space:]]*$)' /etc/filebeat/filebeat.yml && [[ -d /etc/logstash ]] || return 0
   [[ ! -f "$f" ]] || return 0
-  conf="$(grep -lsE '^[^#]*\bstdout\b[[:space:]]*(\{|=>)' /etc/logstash/conf.d/*.conf /etc/logstash/conf.d/*/*.conf /usr/share/logstash/pipeline/*.conf | head -n 1)"
-  [[ -n "$conf" ]] || return 0
-  finding HIGH "Logstash prints every message ($conf: stdout), and Filebeat sends the system log to it: each message comes back into the log, and the disk gets full."
-  if ask_yes_no "Leave the output of Logstash out of the system log ($f)? Logstash itself stays as it is"; then
+  finding HIGH "Filebeat sends the system log to Logstash, and Logstash writes its own messages into the system log: they go around in a circle, and the disk gets full."
+  if ask_yes_no "Leave the messages of Logstash and Filebeat out of /var/log/syslog ($f)? They stay in the journal and in /var/log/logstash"; then
     record_created_file "$f"
-    printf '# Written by ccp-script.sh: Filebeat sends this log to Logstash, so what Logstash prints must not come back into it\n:programname, isequal, "logstash" stop\n' > "$f" || EDIT_ERR=1
-    if ! command -v rsyslogd >/dev/null 2>&1 || rsyslogd -N1 >/dev/null 2>&1; then unit_active rsyslog && restart_or_rollback rsyslog "$f"; finding FIXED "The output of Logstash does not come back into the system log."
-    else rm -f "$f"; finding WARN "rsyslog did not accept the rule, so it is gone again. Take the line 'stdout' out of $conf if Logstash may be changed."; fi
+    printf '# Written by ccp-script.sh: Filebeat sends this log to Logstash, so their own messages must not come back into it\n:programname, isequal, "logstash" stop\n:programname, isequal, "filebeat" stop\n' > "$f" || EDIT_ERR=1
+    if ! command -v rsyslogd >/dev/null 2>&1 || rsyslogd -N1 >/dev/null 2>&1; then
+      unit_active rsyslog && restart_or_rollback rsyslog "$f"
+      finding FIXED "The messages of Logstash and Filebeat do not come back into the system log."
+    else
+      rm -f "$f"; finding WARN "rsyslog did not accept the rule, so it is gone again. Switch the module off if the disk gets full: filebeat modules disable system"
+    fi
   fi
 }
 

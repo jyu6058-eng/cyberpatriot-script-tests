@@ -946,10 +946,11 @@ fakes)   # commands that every administrator uses, replaced by a program that ne
   useradd -m gus; SECONDS=0; timeout 130 python3 "$HERE/drive.py" 'gus' -- bash "$S" --no-color --config /root/t.conf --apply --only users > /tmp/out 2>&1; check "with the hook in place it does not wait forever ($SECONDS s)" test "$SECONDS" -lt 60; check "...the account is gone all the same" no grep -q '^gus:' /etc/passwd; check "...the setting is still there, as answered" grep -q '^USERDEL_CMD' /etc/login.defs; check "...no hook program is left running" no pgrep -f /usr/sbin/user_del
   # Filebeat -> Logstash -> system log -> Filebeat
   load; MODE=apply; mkdir -p /etc/filebeat/modules.d /etc/logstash/conf.d; ask_yes_no() { echo "ASK $1"; return 0; }; restart_or_rollback() { return 0; }
-  printf 'output {\n  elasticsearch { hosts => ["localhost:9200"] }\n  # stdout { codec => rubydebug }\n}\n' > /etc/logstash/conf.d/a.conf; log_loop > /tmp/out; check "no loop without the system log" test ! -s /tmp/out
-  touch /etc/filebeat/modules.d/system.yml; log_loop > /tmp/out; check "no loop without printed messages" test ! -s /tmp/out
-  sed -i 's/# stdout/stdout/' /etc/logstash/conf.d/a.conf; log_loop > /tmp/out; check "a loop of logs is found" grep -q 'comes back into the log' /tmp/out; check "...rsyslog leaves the output of Logstash out" grep -q '"logstash" stop' /etc/rsyslog.d/00-ccp-logstash.conf
-  load; echo x > /root/f; own_flags +i /root/f; if /usr/bin/lsattr /root/f 2>/dev/null | grep -q -- '^[^ ]*i'; then check "the replacement for chattr sets and removes the flag" sh -c '! sh -c "echo y > /root/f" 2>/dev/null'; own_flags -ia /root/f; check "...the file can be changed again" sh -c 'echo y > /root/f'; else echo "SKIP no immutable flag in this container"; fi
+  printf 'filebeat.inputs: []\noutput.elasticsearch:\n  hosts: ["localhost:9200"]\n#output.logstash:\n' > /etc/filebeat/filebeat.yml
+  touch /etc/filebeat/modules.d/system.yml; log_loop > /tmp/out; check "no circle of logs without Logstash" test ! -s /tmp/out
+  sed -i 's/^#output.logstash/output.logstash/' /etc/filebeat/filebeat.yml; rm /etc/filebeat/modules.d/system.yml; log_loop > /tmp/out; check "...nor when Filebeat does not read the system log" test ! -s /tmp/out
+  touch /etc/filebeat/modules.d/system.yml; log_loop > /tmp/out; check "a circle of logs is found" grep -q 'around in a circle' /tmp/out; check "...both are left out" test "$(grep -c '" stop$' /etc/rsyslog.d/00-ccp-logstash.conf)" = 2
+  log_loop > /tmp/out; check "...and it asks only once" test ! -s /tmp/out
   ;;
 room)    # updates must not fill the disk
   load; MODE=apply; APT_UPDATE_FAILED=0

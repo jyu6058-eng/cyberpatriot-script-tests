@@ -35,5 +35,5 @@ case "$step" in
   ;;
 3)
   for i in $(seq 24); do sleep 15; [ "$(systemctl is-system-running 2>/dev/null)" != starting ] && [ "$i" -ge 16 ] && break; done
-  { df -h; du -xsm /var/cache/apt /var/lib/snapd /var/lib/elasticsearch /var/log /root/cp-super /var/lib/apt /usr /boot /home; ls -la /var/cache/apt/archives | tail -15; } > $O/disk.txt 2>&1; report 3-restart; state 3-restart; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
+  { df -h; du -xsm /var/cache/apt /var/lib/snapd /var/lib/elasticsearch /var/log /root/cp-super /var/lib/apt /usr /boot /home; ls -la /var/cache/apt/archives | tail -15; } > $O/disk.txt 2>&1; report 3-restart; state 3-restart; for k in 1 2 3 4; do say "$((k * 5)) min later: $(df -m / | awk 'NR == 2 {print $4 " MB free, " $5}'), system log $(stat -c %s /var/log/syslog 2>/dev/null) bytes, failed: $(systemctl --failed --plain --no-legend | awk '{print $1}' | xargs)"; [ $k = 4 ] || sleep 300; done; report 4-later; state 4-later; echo 4 > "$D/step"; say "ALL DONE"; sync; systemctl poweroff || poweroff -f ;;
 esac
