@@ -696,6 +696,7 @@ holes() {  # what the first scored run on LolMeBSD showed: each problem next to 
   printf 'vip:\\\n\t:times.allow=Al0500-0700:\\\n\t:tc=default:\n' >> /etc/login.conf; sed -i '' 's/passwd_format=sha512/passwd_format=md5/' /etc/login.conf; cap_mkdb /etc/login.conf; pw usermod bob -L vip; pw groupmod operator -m bob
   # web shells in a jail
   { echo '<?php'; for f in exec shell_exec system passthru popen proc_open; do echo "function r_$f(\$cmd) { if (function_exists('$f')) { \$o = $f(\$cmd); return \$o; } }"; done; i=0; while [ $i -lt 90 ]; do i=$((i + 1)); echo "// some text that makes the page as long as a real one, line $i"; done; echo 'if (isset($_GET["feature"])) { $cmd = $_POST["cmd"]; echo json_encode(r_exec($cmd)); } ?>'; } > $W/tool.php
+  { printf '<?php\nPhar::mapPhar("tool.phar");\n__HALT_COMPILER(); ?>\n'; cat $W/tool.php; } > $W/lib/packed.phar   # a packed program: PHP stops at that line
   printf '<?php\n$cmd = $_REQUEST["c"];\n$out = shell_exec($cmd);\necho $out;\n' > $W/small.php; echo '<?php echo htmlspecialchars($_GET["q"]); $db->exec("DELETE FROM t WHERE id=" . (int) $_POST["id"]);' > $W/lib/form.php; echo '<?php echo exec("uptime"); ?>' > $W/lib/uptime.php
   # a jail that somebody else than "jail" starts, with a syslogd of its own; the one of this machine is off
   printf '#!/bin/sh\n# PROVIDE: ezjail\n. /etc/rc.subr\nname=ezjail\nrcvar=ezjail_enable\nload_rc_config $name\nstart_cmd=:\nstop_cmd=:\nstatus_cmd=false\nrun_rc_command $1\n' > /usr/local/etc/rc.d/ezjail; chmod 755 /usr/local/etc/rc.d/ezjail; sysrc ezjail_enable=YES syslogd_enable=NO > /dev/null; service syslogd onestop > /dev/null 2>&1
@@ -714,7 +715,7 @@ holes() {  # what the first scored run on LolMeBSD showed: each problem next to 
   check "the jail does not see disks and memory" no grep -qE "^add path '(ada|kmem)" /etc/devfs.rules; check "...but its terminals" grep -q "^add path 'pts" /etc/devfs.rules
   check "the ordinary login class" test -z "$(pw usershow bob | cut -d: -f5 | grep -v default)"; check "new password: a strong hash although login.conf said MD5" sh -c 'grep "^bob:" /etc/master.passwd | grep -qF ":\$6\$"'
   h=$(grep '^bob:' /etc/master.passwd | cut -d: -f2); check "...and it is the right password" test "$(printf '%s\n' 'TestStrong!2026#9' | openssl passwd -6 -salt "$(echo "$h" | cut -d'$' -f3)" -stdin)" = "$h"
-  check "web shells in the jail are gone" no sh -c "ls $W/tool.php || ls $W/small.php"; check "...normal pages are not" ls $W/lib/form.php $W/lib/uptime.php; check "...or named" no out 'web shell.*(form|uptime)'
+  check "web shells in the jail are gone" no sh -c "ls $W/tool.php || ls $W/small.php"; check "...normal pages are not" ls $W/lib/form.php $W/lib/uptime.php $W/lib/packed.phar; check "...or named" no out 'web shell.*(form|uptime|packed)'
   check "ezjail runs" no out '(WARN|\?).*ezjail'; check "...and is said to start the jails" out 'INFO.*jails are started by ezjail'; check "the syslogd of a jail is not this machine's" no out 'accepts log messages from the network'
   check "nothing went wrong" no out 'NOT \(fully\)'; grep 'NOT (fully)' "$OUT"
   # the question about a group shows what the README says about the group, not only about the person

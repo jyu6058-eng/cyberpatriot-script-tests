@@ -7474,6 +7474,8 @@ web_shells() {
           w = substr(s, RSTART, RLENGTH); gsub(/[^a-z_]/, "", w); if (!(w in seen)) { seen[w] = 1; ways++ }; s = substr(s, RSTART + RLENGTH) } }
       /getRuntime\(\)[ \t]*\.[ \t]*exec|ProcessBuilder/ { java = 1 }
       /getParameter|getHeader|getInputStream/ { ask = 1 }
+      # PHP stops here. What follows is the content of a packed program (.phar), not a page
+      /__HALT_COMPILER[ \t]*\(\)[ \t]*;/ && !/^[ \t]*(\/\/|#|\*|\/\*)/ { exit }
       END { exit !(hit || (input && ways && bytes < 3000) || (input && ways >= 4) || (java && ask)) }' "$ws_f" && printf '%s\n' "$ws_f"
   done
 }
