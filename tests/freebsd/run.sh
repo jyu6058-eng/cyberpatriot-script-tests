@@ -3,7 +3,7 @@
 # Needs KVM, qemu-system-x86_64, qemu-img, genisoimage and the internet. Everything lies in $W (default: ~/bsd).
 set -uo pipefail
 REL=${1:?}; shift; REPO=$(cd "$(dirname "$0")/../.." && pwd); W=${W:-$HOME/bsd}; mkdir -p "$W/out"; cd "$W" || exit 1
-GROUPS_=("$@"); [ ${#GROUPS_[@]} -gt 0 ] || GROUPS_=(users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails)
+GROUPS_=("$@"); [ ${#GROUPS_[@]} -gt 0 ] || GROUPS_=(users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails holes)
 f=FreeBSD-$REL-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2.xz; u=https://download.freebsd.org/releases/VM-IMAGES/$REL-RELEASE/amd64/Latest
 curl -sSf --retry 3 -o d.xz "$u/$f" && [ "$(curl -sSf "$u/CHECKSUM.SHA256" | grep -F "($f)" | awk '{print $NF}')" = "$(sha256sum d.xz | cut -d' ' -f1)" ] || { echo "download or checksum failed"; exit 1; }
 xz -d < d.xz > disk.qcow2; rm d.xz; qemu-img resize -q disk.qcow2 24G

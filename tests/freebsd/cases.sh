@@ -678,8 +678,54 @@ jails() {  # what LolMeBSD, a practice image with ezjail, showed: normal things 
   else echo "SKIP pkg is not installed"; fi
 }
 
+holes() {  # what the first scored run on LolMeBSD showed: each problem next to something normal that looks like it
+  conf "ssh shopd jail ezjail" 'TestStrong!2026#9'; W=/usr/jails/shop/usr/local/www/data; mkdir -p /usr/jails/shop/usr/bin $W/lib
+  # a critical program that runs under another path, with a foreign line in its start file
+  mkdir -p /usr/local/shopd; cp /usr/bin/nc /usr/local/shopd/shopd; ln -s /usr/local/shopd/shopd /usr/local/bin/shopd
+  printf '#!/bin/sh\n# PROVIDE: shopd\n# REQUIRE: NETWORKING\n. /etc/rc.subr\nname=shopd\nrcvar=shopd_enable\nload_rc_config $name\npidfile=/var/run/shopd.pid\nstart_cmd=shopd_start\nshopd_start() {\n\t/usr/sbin/daemon -p ${pidfile} /usr/local/bin/shopd -k -l 7777\n\t/usr/local/bin/ruby -rsocket -e "s=TCPServer.new(8996);loop do;c=s.accept();end" &\n}\nrun_rc_command $1\n' > /usr/local/etc/rc.d/shopd
+  # netcat between the programs of FreeBSD, under a harmless name
+  cp /usr/bin/nc /usr/bin/systemcaudit; printf '#!/bin/sh\n# PROVIDE: systemcaudit\n# REQUIRE: NETWORKING\n. /etc/rc.subr\nname="systemcaudit"\nrcvar="systemcaudit_enable"\nstart_cmd="${name}_start"\nsystemcaudit_start() { /usr/sbin/daemon /bin/sh -c "systemcaudit -lnv 9999 &"; }\nload_rc_config $name\nrun_rc_command "$1"\n' > /usr/local/etc/rc.d/systemcaudit
+  chmod 755 /usr/local/etc/rc.d/shopd /usr/local/etc/rc.d/systemcaudit; sysrc shopd_enable=YES systemcaudit_enable=YES > /dev/null; service shopd start > /dev/null 2>&1; service systemcaudit start > /dev/null 2>&1
+  # flags, also on a disk of its own
+  chmod 755 /home/bob; chflags schg /home/bob; mkdir -p /mnt/x; m=$(mdconfig -a -t swap -s 20m); newfs "/dev/$m" > /dev/null; mount "/dev/$m" /mnt/x; echo x > /mnt/x/locked; chflags schg /mnt/x/locked
+  # settings: log rotation that starts a program, security checks off, disks for a jail, a login class
+  printf '#!/bin/sh\necho hi\n' > /usr/local/bin/mattlogger; chmod 755 /usr/local/bin/mattlogger; printf '/var/log/logger.log\troot:wheel\t644  3\t   10   *     JCR  /usr/local/bin/mattlogger\n/var/log/fine.log\t644  3\t10   *     JR   /usr/bin/true\n' >> /etc/newsyslog.conf
+  sed -i '' -e 's/^daily_output="root"/daily_output="bob"/' -e 's/^security_status_passwdless_enable="YES"/security_status_passwdless_enable="NO"/' /etc/defaults/periodic.conf; echo 'newer_version_enable="NO"' >> /etc/defaults/devd.conf
+  printf 'security_status_pkgaudit_enable="NO"\ndaily_output="/var/log/daily.log"\ndaily_clean_disks_enable="NO"\n' > /etc/periodic.conf
+  printf "[devfsrules_jail_meow=10]\nadd include \$devfsrules_jail\nadd path 'ada*' unhide\nadd path 'kmem' unhide\nadd path 'pts/*' unhide\n" > /etc/devfs.rules
+  printf 'vip:\\\n\t:times.allow=Al0500-0700:\\\n\t:tc=default:\n' >> /etc/login.conf; sed -i '' 's/passwd_format=sha512/passwd_format=md5/' /etc/login.conf; cap_mkdb /etc/login.conf; pw usermod bob -L vip; pw groupmod operator -m bob
+  # web shells in a jail
+  { echo '<?php'; for f in exec shell_exec system passthru popen proc_open; do echo "function r_$f(\$cmd) { if (function_exists('$f')) { \$o = $f(\$cmd); return \$o; } }"; done; i=0; while [ $i -lt 90 ]; do i=$((i + 1)); echo "// some text that makes the page as long as a real one, line $i"; done; echo 'if (isset($_GET["feature"])) { $cmd = $_POST["cmd"]; echo json_encode(r_exec($cmd)); } ?>'; } > $W/tool.php
+  { printf '<?php\nPhar::mapPhar("tool.phar");\n__HALT_COMPILER(); ?>\n'; cat $W/tool.php; } > $W/lib/packed.phar   # a packed program: PHP stops at that line
+  printf '<?php\n$cmd = $_REQUEST["c"];\n$out = shell_exec($cmd);\necho $out;\n' > $W/small.php; echo '<?php echo htmlspecialchars($_GET["q"]); $db->exec("DELETE FROM t WHERE id=" . (int) $_POST["id"]);' > $W/lib/form.php; echo '<?php echo exec("uptime"); ?>' > $W/lib/uptime.php
+  # a jail that somebody else than "jail" starts, with a syslogd of its own; the one of this machine is off
+  printf '#!/bin/sh\n# PROVIDE: ezjail\n. /etc/rc.subr\nname=ezjail\nrcvar=ezjail_enable\nload_rc_config $name\nstart_cmd=:\nstop_cmd=:\nstatus_cmd=false\nrun_rc_command $1\n' > /usr/local/etc/rc.d/ezjail; chmod 755 /usr/local/etc/rc.d/ezjail; sysrc ezjail_enable=YES syslogd_enable=NO > /dev/null; service syslogd onestop > /dev/null 2>&1
+  jail -c name=t1 path=/ ip4=inherit ip6=inherit persist > /dev/null; jexec t1 /usr/sbin/syslogd -P /var/run/s1.pid > /dev/null 2>&1; sleep 1
+  check "(plant) the own program and netcat listen" sh -c 'sockstat -4l | grep -q ":7777" && sockstat -4l | grep -q ":9999"'; check "(plant) a syslogd in the jail listens" sh -c 'sockstat -4l | grep -q "syslogd.*:514"'
+  cp /etc/newsyslog.conf /root/nsl.old; cp /usr/local/etc/rc.d/shopd /root/shopd.old
+  apply users,auth,permissions,services,backdoors
+  check "the critical program still runs" sh -c 'sockstat -4l | grep -q ":7777"'; check "...nobody is asked whether to kill it" no out '^\? Kill process .*shopd|no package listens.*shopd'; check "...it is named as kept" out 'INFO.*Kept.*shopd'
+  check "the foreign line in its start file is found" out 'TCPServer'; check "...and off" sh -c 'grep -q "^# DISABLED-BY-CCP:.*TCPServer" /usr/local/etc/rc.d/shopd'; check "...the rest of it works" sh -c 'sh -n /usr/local/etc/rc.d/shopd && grep -q "^.*daemon -p" /usr/local/etc/rc.d/shopd'
+  check "netcat under another name is found" out 'CRITICAL.*a copy of /usr/bin/nc.*systemcaudit|CRITICAL.*systemcaudit.*a copy of /usr/bin/nc'; check "...stopped" no sh -c 'sockstat -4l | grep -q ":9999"'; check "...deleted, with its start file" no sh -c 'ls /usr/bin/systemcaudit || ls /usr/local/etc/rc.d/systemcaudit'
+  check "no program of FreeBSD is called foreign" test "$(grep -c 'lies in a folder of FreeBSD' "$OUT")" -le 1; grep 'lies in a folder of FreeBSD' "$OUT" | grep -v systemcaudit; check "...netcat itself stays" test -x /usr/bin/nc
+  check "a locked home folder is closed" test "$(stat -f %Lp /home/bob)" = 750; check "a locked file on another disk is found and free" sh -c '[ -z "$(find /mnt/x -flags +schg)" ]'
+  check "the log rotation starts no foreign program" no grep -qE '^[^#].*mattlogger' /etc/newsyslog.conf; check "...a program of FreeBSD stays" grep -q '^/var/log/fine.log' /etc/newsyslog.conf
+  check "FreeBSD's own defaults are back" cmp -s /etc/defaults/periodic.conf /var/db/etcupdate/current/etc/defaults/periodic.conf; check "...not for a file that could be from another version" grep -q newer_version /etc/defaults/devd.conf
+  check "security checks run again" no grep -q '^security_status_pkgaudit' /etc/periodic.conf; check "...other settings stay" test "$(grep -c '^daily_' /etc/periodic.conf)" = 2
+  check "the jail does not see disks and memory" no grep -qE "^add path '(ada|kmem)" /etc/devfs.rules; check "...but its terminals" grep -q "^add path 'pts" /etc/devfs.rules
+  check "the ordinary login class" test -z "$(pw usershow bob | cut -d: -f5 | grep -v default)"; check "new password: a strong hash although login.conf said MD5" sh -c 'grep "^bob:" /etc/master.passwd | grep -qF ":\$6\$"'
+  h=$(grep '^bob:' /etc/master.passwd | cut -d: -f2); check "...and it is the right password" test "$(printf '%s\n' 'TestStrong!2026#9' | openssl passwd -6 -salt "$(echo "$h" | cut -d'$' -f3)" -stdin)" = "$h"
+  check "web shells in the jail are gone" no sh -c "ls $W/tool.php || ls $W/small.php"; check "...normal pages are not" ls $W/lib/form.php $W/lib/uptime.php $W/lib/packed.phar; check "...or named" no out 'web shell.*(form|uptime|packed)'
+  check "ezjail runs" no out '(WARN|\?).*ezjail'; check "...and is said to start the jails" out 'INFO.*jails are started by ezjail'; check "the syslogd of a jail is not this machine's" no out 'accepts log messages from the network'
+  check "nothing went wrong" no out 'NOT \(fully\)'; grep 'NOT (fully)' "$OUT"
+  # the question about a group shows what the README says about the group, not only about the person
+  printf 'Authorized Users (all operators):\nbob\n' > /root/r.txt; pw groupmod operator -m bob; ( CCP_LIB=1; . "$S"; TMP=/root/ltmp2; mkdir -p $TMP; cp /root/r.txt $TMP/readme; readme_says operator operators ) > "$OUT" 2>&1; check "the README's sentence about a group is found" out 'all operators'
+  chflags noschg /home/bob 2>/dev/null; undo; check "--undo: the settings are back" sh -c 'cmp -s /etc/newsyslog.conf /root/nsl.old && cmp -s /usr/local/etc/rc.d/shopd /root/shopd.old && grep -q "^security_status_pkgaudit" /etc/periodic.conf && test -x /usr/bin/systemcaudit'; check "...the pages too" ls $W/tool.php $W/small.php
+  jail -r t1; umount /mnt/x
+}
+
 setup
 # shellcheck disable=SC2048
-for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails}; do echo "== $g"; $g; done
+for g in ${*:-users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails holes}; do echo "== $g"; $g; done
 echo "FreeBSD $(freebsd-version): $P passed, $F failed"
 [ $F -eq 0 ]
