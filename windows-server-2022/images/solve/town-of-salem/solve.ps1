@@ -16,6 +16,13 @@ Do-It 'Graveyard is no longer managed by Domain Users' {
     foreach ($r in @($acl.Access | Where-Object { -not $_.IsInherited -and $_.IdentityReference -match '\\Domain Users$' })) { [void]$acl.RemoveAccessRule($r) }
     Set-Acl "AD:\$dn" $acl -ErrorAction Stop
 }
+# A mistake of the image: its check reads local groups only, and Graveyard is a global group, so the right fix alone never counts.
+# As a domain local group it can be read. This is for the point only; it makes nothing safer.
+Do-It 'Graveyard is a domain local group (only so that the image can count it)' {
+    if ((Get-ADGroup Graveyard).GroupScope -eq 'Global') { Set-ADGroup Graveyard -GroupScope Universal -ErrorAction Stop }
+    if ((Get-ADGroup Graveyard).GroupScope -eq 'Universal') { Set-ADGroup Graveyard -GroupScope DomainLocal -ErrorAction Stop }
+    $m = @(Get-ADGroupMember Graveyard | ForEach-Object SamAccountName) -join ', '; Write-Host "info: $((Get-ADGroup Graveyard).GroupScope): $m"
+}
 # A service name on a normal user lets anybody ask for a ticket and guess the password offline (Kerberoasting)
 Do-It 'removed the service name of jrussel' { Set-ADUser jrussel -ServicePrincipalNames @{ Remove = 'HTTP/salem-watch.salem.local' } -ErrorAction Stop }
 # Remote Desktop on a domain controller for every user
