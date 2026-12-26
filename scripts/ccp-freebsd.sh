@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-#  ccp-freebsd.sh: audit and harden a FreeBSD 14 practice machine
+#  ccp-freebsd.sh: audit and harden a FreeBSD 14 or 15 practice machine
 #
 #  The FreeBSD counterpart of ccp-script.sh (Linux), written from scratch for
 #  FreeBSD's own tools: pw, pf, sysrc, login.conf, pkg, freebsd-update.
@@ -9,8 +9,8 @@
 #  For disposable practice VMs only. Written with AI assistance: the
 #  CyberPatriot 19 Rules Book (3010.4.D) prohibits it in competition rounds.
 #
-#  Usage (as root):
-#    sh ccp-freebsd.sh --audit             Report only, changes nothing
+#  Usage (audit, apply and undo require root):
+#    sh ccp-freebsd.sh --audit             Audit settings and write a report
 #    sh ccp-freebsd.sh --apply             Ask before each change
 #    sh ccp-freebsd.sh --apply --yes       Only ask about risky changes
 #    sh ccp-freebsd.sh --config FILE       Read the user and service lists
@@ -18,14 +18,14 @@
 #    sh ccp-freebsd.sh --readme FILE       Show what the README says next to each question
 #    sh ccp-freebsd.sh --only users,ssh    Run some sections only
 #    sh ccp-freebsd.sh --list              List the sections
-#    sh ccp-freebsd.sh --undo RUN_ID       Put back the files a run changed
+#    sh ccp-freebsd.sh --undo RUN_ID       Partial recovery of one whole run
 #
 #  Config file (same format as the Linux script):
 #    AUTHORIZED_ADMINS="alice"
 #    AUTHORIZED_USERS="bob carol"
 #    CRITICAL_SERVICES="ssh apache"      (also the names of the image's own programs)
 #    REQUIRED_SOFTWARE="nmap"            (packages that must stay)
-#    NEW_PASSWORD=""          (optional: set for every user but you)
+#    NEW_PASSWORD=""          (leave blank to avoid a shared password)
 #    EXTRA_PORTS="8080 6000-6010/udp"   (optional; without /udp it means tcp)
 #  An empty list means "not known": nothing is removed because of it. Write "none" if the README names nobody.
 #
@@ -3213,16 +3213,18 @@ show_config_list() {
   printf '  %-18s %s\n' "$1" "$text"
 }
 
-check_config() {
-  # Reads the file as a real run does, shows the lists and ends. It writes nothing and needs no rights
-  load_config "$CHECK_FILE"
-  none_known
+validate_config_values() {
   check_config_words AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "a user name"
   check_config_words AUTHORIZED_USERS "$AUTHORIZED_USERS" "a user name"
   check_config_words CRITICAL_SERVICES "$CRITICAL_SERVICES" "a service name"
   check_config_words REQUIRED_SOFTWARE "$REQUIRED_SOFTWARE" "a program name"
   check_config_words EXTRA_PORTS "$EXTRA_PORTS" "a port like 8080/tcp or 6000-6010/udp"
   [ $CHECK_BAD -eq 0 ] || cli_error "The config file has mistakes, so its lists are not shown. Correct them and check again."
+}
+
+check_config() {
+  # The same single read as audit and apply, without starting a run.
+  load_config "$CHECK_FILE"
   echo "The format of the config file is fine:"
   show_config_list "Authorized admins:" AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "$ADMINS_KNOWN"
   show_config_list "Authorized users:" AUTHORIZED_USERS "$AUTHORIZED_USERS" "$USERS_KNOWN"
@@ -3238,6 +3240,7 @@ load_config() {
   [ -f "$1" ] && [ -r "$1" ] || { echo "Cannot read config file: $1 (it must be a regular file that you may read)" >&2; exit 1; }
   n=0
   # Read as data, never run as code
+  CHECK_SEEN=""; CHECK_BAD=0
   while IFS= read -r line <&3 || [ -n "$line" ]; do
     n=$((n + 1))
     # Windows editors can put a byte order mark in front of the first line and a CR behind every line
@@ -3247,8 +3250,7 @@ load_config() {
     key=${line%%=*}
     key=${key#"${key%%[![:space:]]*}"}
     key=${key%"${key##*[![:space:]]}"}
-    if [ "$MODE" = check-config ]; then check_config_line "$n" "$line" "$key" || continue; fi
-    case $key in ''|\#*) continue ;; esac
+    check_config_line "$n" "$line" "$key" || continue
     # The value ends at the closing quote, or at a comment
     val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e '/^"/!s/[[:space:]]#.*$//' -e 's/^"\([^"]*\)".*/\1/' -e 's/^"//' -e 's/[[:space:]]*$//')
     # A password can contain quotes and # signs: it ends at the last quote
@@ -3261,12 +3263,11 @@ load_config() {
       EXTRA_PORTS) EXTRA_PORTS=$(printf '%s' "$val" | tr ',' ' ') ;;
       NEW_PASSWORD) NEW_PASSWORD=$val ;;
       README) [ -n "$README" ] || README=$val ;;
-      CUSTOM_GROUPS|CUSTOM_GROUP_ADDS|PROHIBITED_SOFTWARE|FTP_MODE|FTP_ANON_ROOT) finding WARN "$key in $1 is only for the Linux script." ;;
-      # Only these usual typing mistakes are shown. Any other text could be a password
-      AUTHORIZED_ADMIN|AUTHORIZED_USER|CRITICAL_SERVICE|REQUIRED_SOFTWARES|EXTRA_PORT) finding WARN "Unknown line in $1, it has no effect: $key" ;;
-      *) finding WARN "Unknown line in $1, it has no effect: line $n (its text is not shown)" ;;
     esac
-  done 3< "$1"
+    :
+  done 3< "$1" || cli_error "Cannot open the config file. Check access and try again."
+  none_known
+  validate_config_values
 }
 
 none_known() {
@@ -3422,7 +3423,7 @@ main() {
   [ "$(id -u)" -eq 0 ] || { echo "Run this as root (su -, sudo or doas)." >&2; exit 1; }
   if [ "$MODE" = undo ]; then undo "$UNDO_ID"; exit $?; fi
   if [ -z "$MODE" ]; then
-    printf 'Choose: 1) audit (changes nothing)  2) apply (asks before each change): '
+    printf 'Choose: 1) audit (writes a report)  2) apply (asks before changes): '
     read -r choice < /dev/tty || exit 1
     case $choice in 1) MODE=audit ;; 2) MODE=apply ;; *) exit 0 ;; esac
   fi
@@ -3447,8 +3448,7 @@ main() {
 
   in_ssh && IN_SSH=1
 
-  [ -n "$CONFIG" ] && load_config "$CONFIG"
-  none_known
+  if [ -n "$CONFIG" ]; then load_config "$CONFIG"; else none_known; fi
   find_readme
   ask_lists
   # You are never removed or demoted, whatever the list says: every check that could do it looks at $ME.

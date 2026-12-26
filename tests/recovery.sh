@@ -71,8 +71,8 @@ esac
 if [ "$os" = linux ]; then run_undo "$RUN_ID"; else undo "$RUN_ID"; fi
 FIXTURE
 for os in linux bsd; do
-  if [[ $os == linux ]]; then engine=bash; path=$root/scripts/ccp-script.sh
-  else engine=sh; path=$root/scripts/ccp-freebsd.sh; fi
+  if [[ $os == linux ]]; then engine='bash'; path=$root/scripts/ccp-script.sh
+  else engine='sh'; path=$root/scripts/ccp-freebsd.sh; fi
   cases=(normal missing redirected wrong-type unknown bad-record bad-copy bad-index)
   if [[ $os == linux ]]; then cases+=(companion-gshadow companion-subuid companion-subgid); fi
   for scenario in "${cases[@]}"; do

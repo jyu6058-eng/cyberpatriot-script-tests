@@ -127,7 +127,7 @@ users)
   conf ssh 'TestStrong!2026#9'
   useradd -m -u 70000 -s /bin/bash ghost 2>/dev/null
   useradd -r -u 64055 -s /usr/sbin/nologin libvirt-qemu 2>/dev/null
-  useradd -M -o -u 0 -g 0 a.b; useradd -m -s /bin/bash axb; echo "AUTHORIZED_USERS=\"bob axb\"" >> /root/t.conf
+  useradd -M -o -u 0 -g 0 a.b; useradd -m -s /bin/bash axb; sed -i 's/^AUTHORIZED_USERS=.*/AUTHORIZED_USERS="bob axb"/' /root/t.conf
   useradd -M -o -u "$(id -u alice)" -s /bin/bash evil; usermod -g sudo bob
   sed -i -E 's/(pam_unix\.so.*)yescrypt/\1md5/' /etc/pam.d/common-password
   setsid su alice -c 'sleep 300' >/dev/null 2>&1 & sleep 1

@@ -18,7 +18,7 @@
 #    sudo bash ccp-script.sh --readme PATH|URL  Use local README or URL
 #    sudo bash ccp-script.sh --config FILE      Load scenario config file
 #    sudo bash ccp-script.sh --only users,ssh   Run selected sections only
-#    sudo bash ccp-script.sh --undo RUN_ID      Restore backups from a run
+#    sudo bash ccp-script.sh --undo RUN_ID      Partial recovery of one whole run
 #    sudo bash ccp-script.sh --no-color         Disable colored output
 #    bash ccp-script.sh --check-config FILE     Check a config file, nothing else
 #    bash ccp-script.sh --list                  List all 17 sections
@@ -306,7 +306,7 @@ setup_colors() {
 init_workdir() {
   # Two runs can start in the same second: the second one must not take over the folder of the first, or nothing could be undone
   local n=1 id="$RUN_ID"
-  mkdir -p -m 700 "$WORK_DIR/backups" || exit 1
+  (umask 077; mkdir -p "$WORK_DIR/backups") || exit 1
   chmod 700 "$WORK_DIR" "$WORK_DIR/backups" || exit 1
   until mkdir "$BACKUP_DIR" 2>/dev/null; do
     [[ -d "$BACKUP_DIR" ]] || { echo "Cannot create $BACKUP_DIR." >&2; exit 1; }
@@ -1599,6 +1599,19 @@ keep_by_readme() {
   return 1
 }
 
+# Split generated keyword lists on whitespace only. A literal wildcard in a
+# README, service name or rule must never select files in the current folder.
+readme_keywords() {
+  local action="$1" text="$2" words=()
+  shift 2
+  IFS=$' \t\n' read -r -d '' -a words < <(printf '%s\0' "$text")
+  case "$action" in
+    keep) keep_by_readme "$@" "${words[@]}" ;;
+    check) readme_about "$@" "${words[@]}" ;;
+    *) return 1 ;;
+  esac
+}
+
 filter_by_readme() {
   # filter_by_readme ARRAY [write]: takes the files out that the README needs. RISK=destructive if it mentions one of the others.
   # "write": it is about the right to write, so the sentence has to speak about that
@@ -1617,7 +1630,8 @@ filter_by_readme() {
       fi
       keep_list+=("$f"); continue
     fi
-    keep_by_readme "$f" $([[ "$base" == *[[:space:]]* ]] || echo "$base") && continue
+    [[ "$base" == *[[:space:]]* ]] && base=""
+    keep_by_readme "$f" ${base:+"$base"} && continue
     [[ -n "$RISK" ]] && risk=destructive
     keep_list+=("$f")
   done
@@ -2927,9 +2941,7 @@ show_config_list() {
   printf '  %-18s %s\n' "$1" "$text"
 }
 
-check_config() {
-  # Reads the file as a real run does, shows the lists and ends. It writes nothing and needs no rights
-  load_config_file "$CHECK_FILE"
+validate_config_values() {
   check_config_words AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "a user name"
   check_config_words AUTHORIZED_USERS "$AUTHORIZED_USERS" "a user name"
   check_config_words CRITICAL_SERVICES "$CRITICAL_SERVICES" "a service name"
@@ -2937,6 +2949,11 @@ check_config() {
   check_config_words EXTRA_PORTS "$EXTRA_PORTS" "a port like 8080/tcp or 6000:6010/udp"
   [[ "${AUTHORIZED_ADMINS,,}" != none ]] || config_problem "AUTHORIZED_ADMINS: Linux would treat none as a login. Enter verified names or leave the list empty."
   [[ $CHECK_BAD -eq 0 ]] || cli_error "The config file has mistakes, so its lists are not shown. Correct them and check again."
+}
+
+check_config() {
+  # The same single read as audit and apply, without starting a run.
+  load_config_file "$CHECK_FILE"
   echo "The format of the config file is fine:"
   show_config_list "Authorized admins:" AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" 0
   show_config_list "Authorized users:" AUTHORIZED_USERS "$AUTHORIZED_USERS" "$README_USERS_NONE"
@@ -2955,6 +2972,7 @@ load_config_file() {
   fi
   # Parse safe KEY=VALUE lines only (never source untrusted shell code)
   local key val raw line n=0
+  CHECK_SEEN="" CHECK_BAD=0
   while IFS= read -r line || [[ -n "$line" ]]; do   # also a last line without a newline
     n=$((n + 1))
     # Windows editors can put a byte order mark in front of the first line and a CR behind every line
@@ -2964,8 +2982,7 @@ load_config_file() {
     [[ "$line" == *=* ]] && val="${line#*=}"
     key=${key#"${key%%[![:space:]]*}"}
     key=${key%"${key##*[![:space:]]}"}
-    if [[ "$MODE" == check-config ]]; then check_config_line "$n" "$line" "$key" || continue; fi
-    [[ -z "$key" || "$key" == \#* ]] && continue
+    check_config_line "$n" "$line" "$key" || continue
     raw="$val"
     # The value ends at the closing quote, or at a comment
     val="$(printf '%s' "$val" | tr -d '\r' | sed -E 's/^[[:space:]]+//; /^"/!s/[[:space:]]#.*$//; s/^"([^"]*)".*/\1/; s/^"//; s/[[:space:]]+$//')"
@@ -2987,7 +3004,9 @@ load_config_file() {
       EXTRA_PORTS)         EXTRA_PORTS="$(normalize_list "$val")"
                            if [[ "${EXTRA_PORTS,,}" == none ]]; then EXTRA_PORTS=""; fi ;;
     esac
-  done < "$cfg"
+    :  # Leave a successful loop status even for a nonempty final list.
+  done < "$cfg" || cli_error "Cannot open the config file. Check access and try again."
+  validate_config_values
   README_LOADED=1
 }
 
@@ -4539,7 +4558,8 @@ sec_sudoers() {
         finding HIGH "Unexpected sudoers rule in $f: $line"
         if [[ ! "$line" =~ ALL[[:space:]]*$ ]]; then
           mb="$(sed -E 's/^[^=]*=//; s/\([^)]*\)//g; s/[A-Z]+://g' <<< "$line" | tr ',' '\n' | awk '{n = split($1, a, "/"); print a[n]}' | xargs)"
-          readme_about $([[ "$who" == %* ]] && echo "${who#%}") $mb
+          if [[ "$who" == %* ]]; then readme_keywords check "$mb" "${who#%}"
+          else readme_keywords check "$mb"; fi
           case $? in
             0) finding WARN "Kept this rule, the README says: $README_SAYS"; continue ;;
             2) finding WARN "The README mentions it: $README_SAYS" ;;
@@ -4564,11 +4584,11 @@ sec_sudoers() {
 
   # What sudo itself says. This also shows groups with the same number as "sudo", and members by primary group
   if [[ -n "$AUTHORIZED_ADMINS" ]] && visudo -c >/dev/null 2>&1; then
-    local su_name su_uid su_shell su_rules su_min su_stock no_sudo=""
+    local su_name su_uid su_rules su_min su_stock no_sudo=""
     # Mint lets everybody refresh the package list: rules of unchanged packaged files are no finding
     su_stock="$(for f in /etc/sudoers.d/*; do is_stock_conffile "$f" && grep -oE '/usr/[A-Za-z0-9/._-]+' "$f"; done 2>/dev/null | sort -u | sed 's/[.]/\\./g' | paste -sd'|')"
     su_min="$(awk '/^[[:space:]]*UID_MIN[[:space:]]+/ {print $2; exit}' /etc/login.defs 2>/dev/null)"
-    while IFS=: read -r su_name _ su_uid _ _ _ su_shell; do
+    while IFS=: read -r su_name _ su_uid _; do
       [[ "$su_uid" == 0 || "$su_name" =~ $SCORING_REGEX ]] && continue
       su_rules="$(LC_ALL=C sudo -l -U "$su_name" 2>/dev/null | sed -nE 's/^[[:space:]]+(\(.*)/\1/p')"
       [[ -n "$su_stock" ]] && su_rules="$(grep -vE -- "($su_stock)" <<< "$su_rules")"
@@ -5104,7 +5124,7 @@ closed_ports() {
 
 ssh_extra_ports() {
   # The README says "SSH (port 22)", and SSH also listens somewhere else
-  local want port f files=() bad=0 mine="${SSH_CONNECTION:-}"
+  local want port f files=() port_failed=0 mine="${SSH_CONNECTION:-}"
   mine="${mine##* }"   # the port of the connection this script runs through
   want="$(grep -oiE '\b(open)?sshd?\b[^.;|0-9]{0,25}\bports?[: ]+[0-9]+' <<< "$README_TEXT" | grep -oE '[0-9]+$' | sort -u)"
   [[ "$want" =~ ^[0-9]+$ ]] || return 0
@@ -5125,12 +5145,12 @@ ssh_extra_ports() {
       done
       systemctl daemon-reload >/dev/null 2>&1
       if sshd_test; then
-        unit_active ssh.socket && { systemctl restart ssh.socket >/dev/null 2>&1 || bad=1; }
+        unit_active ssh.socket && { systemctl restart ssh.socket >/dev/null 2>&1 || port_failed=1; }
         if unit_active ssh; then systemctl restart ssh >/dev/null 2>&1; elif unit_active sshd; then systemctl restart sshd >/dev/null 2>&1; fi
         sleep 1
-        grep -qE ":$want\$" < <(ss -tlnH | awk '{print $4}') || bad=1
-      else bad=1; fi
-      if (( bad == 1 )); then
+        grep -qE ":$want\$" < <(ss -tlnH | awk '{print $4}') || port_failed=1
+      else port_failed=1; fi
+      if (( port_failed == 1 )); then
         for f in "${files[@]}"; do restore_backup "$f"; done
         systemctl daemon-reload >/dev/null 2>&1; unit_active ssh.socket && systemctl restart ssh.socket >/dev/null 2>&1; systemctl restart ssh >/dev/null 2>&1
         finding WARN "SSH did not work with only port $want, so its files are as they were before."; return 1
@@ -5265,7 +5285,7 @@ sec_firewall() {
       [[ -n "$shut" ]] || continue
       shut_all+=" $shut${p:+ ($p)},"
       shut_words="${shut%/*} $p ${p%d} $(getent services "$shut" | awk '{$2 = ""; print}')"
-      readme_about $(tr ' ' '\n' <<< "$shut_words" | grep -E '...|^[0-9]{2}$' | sort -u)
+      readme_keywords check "$(tr ' ' '\n' <<< "$shut_words" | grep -E '...|^[0-9]{2}$' | sort -u)"
       [[ $? -eq 1 ]] && continue
       finding WARN "The firewall would close port $shut ($p), and the README says: $README_SAYS"
       fw_risk="destructive"
@@ -5686,7 +5706,7 @@ sec_services() {
         finding HIGH "Non-critical $tier service (${kw%% *}) enabled/active:$active_units"
       fi
       # Only real names: "web" or "mail" in the README can mean another program
-      readme_about $(tr ' ' '\n' <<< "$kw" | grep -vxE 'web|https?|mail|smtp|sql|db|database|dns|dhcp|proxy|fileshare|print|printer|imap|pop3|named|bind|talk|salt|mc|es|elastic|puppet|ftp')
+      readme_keywords check "$(tr ' ' '\n' <<< "$kw" | grep -vxE 'web|https?|mail|smtp|sql|db|database|dns|dhcp|proxy|fileshare|print|printer|imap|pop3|named|bind|talk|salt|mc|es|elastic|puppet|ftp')"
       u=$?
       [[ $u -eq 0 && "$tier" == "bad" ]] && u=2
       case $u in
@@ -5720,7 +5740,7 @@ sec_services() {
       done
       if [[ -n "$bad_pkgs" ]]; then
         finding HIGH "Non-critical $tier service package(s) installed:$bad_pkgs"
-        keep_by_readme $(tr ' ' '\n' <<< "$kw $bad_pkgs" | grep -vxE 'web|https?|mail|smtp|sql|db|database|dns|dhcp|proxy|fileshare|print|printer|imap|pop3|named|bind|talk|salt|mc|es|elastic|puppet|ftp') && continue
+        readme_keywords keep "$(tr ' ' '\n' <<< "$kw $bad_pkgs" | grep -vxE 'web|https?|mail|smtp|sql|db|database|dns|dhcp|proxy|fileshare|print|printer|imap|pop3|named|bind|talk|salt|mc|es|elastic|puppet|ftp')" && continue
         if [[ $unknown -eq 0 || "$tier" == "bad" ]] && ask_yes_no "Safely purge:$bad_pkgs ?" destructive; then
           remove_packages $bad_pkgs
         fi
@@ -5924,7 +5944,7 @@ sec_containers() {
   check_env_files
   # Services that live in containers: their settings lie in folders of this computer that are mounted into the container
   command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1 || return 0
-  local names=() c f src line n new hits files="" compose proj port what before
+  local names=() c f src line n new hits config_paths="" compose proj port what before
   mapfile -t names < <(docker ps --format '{{.Names}}')
   (( ${#names[@]} > 0 )) || return 0
   finding INFO "${#names[@]} container(s) run here. This script changes only their settings files on this computer, never anything inside of a container."
@@ -5958,11 +5978,11 @@ sec_containers() {
       fi
     done < <(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}} {{.HostIp}}:{{.HostPort}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null | sort -u | awk '!s[$1]++')
     # Weak settings in its files
-    files=""
+    config_paths=""
     while IFS= read -r src; do
       [[ -n "$src" && ! "$src" =~ ^/(|proc|sys|dev|run|var/run|etc|usr|lib|bin|sbin|boot|root|home|var|tmp)(/?$|/run/) && ! "$src" =~ $SCORING_REGEX ]] || continue
-      if [[ -f "$src" ]]; then files+="$src"$'\n'
-      elif [[ -d "$src" ]]; then files+="$(find "$src" -maxdepth 4 -type f -size -200k \( -name '*.conf' -o -name '*.cnf' -o -name '*.cf' -o -name '*.ini' -o -name sshd_config \) 2>/dev/null | head -n 80)"$'\n'; fi
+      if [[ -f "$src" ]]; then config_paths+="$src"$'\n'
+      elif [[ -d "$src" ]]; then config_paths+="$(find "$src" -maxdepth 4 -type f -size -200k \( -name '*.conf' -o -name '*.cnf' -o -name '*.cf' -o -name '*.ini' -o -name sshd_config \) 2>/dev/null | head -n 80)"$'\n'; fi
     done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
     before=()
     while IFS= read -r f; do
@@ -5976,7 +5996,7 @@ sec_containers() {
         while IFS=$'\t' read -r n new; do N="$n" L="$new" awk 'NR == ENVIRON["N"] {print ENVIRON["L"]; next} {print}' "$f" > "$WORK_DIR/.cl" && cat "$WORK_DIR/.cl" > "$f" || EDIT_ERR=1; done <<< "$hits"
         rm -f "$WORK_DIR/.cl"; before+=("$f")
       fi
-    done <<< "$(sort -u <<< "$files" | grep .)"
+    done <<< "$(sort -u <<< "$config_paths" | grep .)"
     if (( ${#before[@]} > 0 )); then
       docker restart -t 20 "$c" >/dev/null 2>&1 </dev/null
       if container_ok "$c"; then finding FIXED "'$c' runs with the safer settings (${before[*]})."
@@ -6044,7 +6064,7 @@ sec_apps() {
         if [[ "$am" == autoindex ]] && readme_wants_list /; then finding WARN "Apache goes on showing lists of files, the README says: $README_SAYS"; continue; fi
         [[ -e "/etc/apache2/mods-enabled/$am.load" ]] && command -v a2dismod >/dev/null 2>&1 || continue
         if [[ "$am" == userdir ]] && ls -d /home/*/public_html >/dev/null 2>&1; then
-          finding WARN "Apache offers the web pages of users (/~name/): $(ls -d /home/*/public_html | xargs)"
+          finding WARN "Apache offers the web pages of users (/~name/): $(printf '%s ' /home/*/public_html)"
           ask_yes_no "Switch these user pages off (n if your README needs them)?" destructive || continue
         fi
         record_link "/etc/apache2/mods-enabled/$am.load"; record_link "/etc/apache2/mods-enabled/$am.conf"
@@ -8095,11 +8115,11 @@ sec_backdoors() {
   done
 
   # 3c. Drop-ins that start a foreign program or load a foreign library into a service
-  local dunit dprogs dhits dline dprog ltarget
+  local dunit dprogs=() dhits dline dprog ltarget
   for hookf in {/etc,/run,/usr/local/lib,/usr/lib}/systemd/{system,user}/*.d/*.conf; do
     [[ -f "$hookf" && ! -L "$hookf" && ! "$hookf" =~ $SCORING_REGEX ]] && not_owned "$hookf" || continue
     dunit="$(basename "$(dirname "$hookf")")"; dunit="${dunit%.d}"
-    dprogs="" dhits=""
+    dprogs=() dhits=""
     while IFS= read -r dline; do
       [[ -n "$dline" ]] || continue
       dprog="$(foreign_programs "${dline#*=}" | xargs)"
@@ -8110,12 +8130,12 @@ sec_backdoors() {
         continue
       fi
       if [[ -n "$dprog" || "$dline" =~ LD_(PRELOAD|AUDIT|LIBRARY_PATH) ]] || grep -qE "$re_susp" <<< "$dline"; then
-        dhits+="$dline"$'\n'; dprogs+=" $dprog"
+        dhits+="$dline"$'\n'; dprogs+=("$dprog")
       fi
     done < <(grep -nE '^[[:space:]]*(Exec[A-Za-z]*=.|Environment=.*LD_(PRELOAD|AUDIT|LIBRARY_PATH))' "$hookf")
     [[ -n "$dhits" ]] || continue
     finding CRITICAL "An addition to $dunit starts something foreign or changes its libraries ($hookf): $(cut -d: -f2- <<< "$dhits" | tr '\n' ';')"
-    keep_by_readme $dprogs $(for dprog in $dprogs; do basename "$dprog"; done) && continue
+    keep_by_readme "${dprogs[@]}" "${dprogs[@]##*/}" && continue
     if ask_yes_no "Comment out these line(s) in $hookf?" destructive; then
       comment_hits "$hookf" "$dhits" || EDIT_ERR=1
       clear_empty_exec "$hookf"
@@ -8129,7 +8149,7 @@ sec_backdoors() {
         fi
       fi
       finding FIXED "Commented out the additions to $dunit in $hookf."
-      for dprog in $dprogs; do
+      for dprog in "${dprogs[@]}"; do
         ask_yes_no "Remove $dprog too, and stop it if it runs (backed up first)?" destructive || continue
         detach_program "$dprog"
         backup_file "$dprog"
@@ -8189,7 +8209,7 @@ sec_backdoors() {
   done
 
   # 3d. Folders whose files the system runs or loads by itself: what belongs to no package?
-  local hdir hshow
+  local hshow
   while IFS= read -r hookf; do
     [[ -f "$hookf" && ! -L "$hookf" && ! "$hookf" =~ $SCORING_REGEX ]] || continue
     if ! not_owned "$hookf"; then
@@ -8199,7 +8219,7 @@ sec_backdoors() {
     hshow="$(grep -aEv '^[[:space:]]*(#|;|$)' "$hookf" 2>/dev/null | head -n3 | cut -c1-160 | tr '\n' ';' | tr -cd '[:print:]')"
     if [[ "$hookf" == */@(site|user)customize.py ]] || grep -qaE "$re_susp" "$hookf" || [[ -n "$(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf")" ]]; then
       finding CRITICAL "The system runs this by itself, it belongs to no package and starts something foreign or suspicious: $hookf: $hshow"
-      keep_by_readme "$hookf" "${hookf##*/}" $(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf" | head -n 5) && continue
+      readme_keywords keep "$(foreign_programs "$(grep -aEv '^[[:space:]]*#' "$hookf" | head -n 60)" | grep -vxF -- "$hookf" | head -n 5)" "$hookf" "${hookf##*/}" && continue
       if ask_yes_no "Remove $hookf (backed up first)?" destructive; then
         backup_file "$hookf"
         rm -f -- "$hookf" && finding FIXED "Removed $hookf."
@@ -8207,7 +8227,7 @@ sec_backdoors() {
     elif [[ "$hookf" == */polkit-1/* ]] && grep -qE 'Result\.YES|^Result(Any|Inactive|Active)=yes' "$hookf"; then
       finding CRITICAL "This rule gives rights of root without a password (polkit): $hookf: $hshow"
       keep_by_readme "$hookf" polkit && continue
-      readme_about $(grep -oE 'user *== *"[^"]+"|isInGroup\("[^"]+"|Identity=.*' "$hookf" | grep -oE '[a-z_][a-z0-9_-]{2,}' | grep -vxE 'user|unix-(user|group)|isInGroup|sudo|adm')
+      readme_keywords check "$(grep -oE 'user *== *"[^"]+"|isInGroup\("[^"]+"|Identity=.*' "$hookf" | grep -oE '[a-z_][a-z0-9_-]{2,}' | grep -vxE 'user|unix-(user|group)|isInGroup|sudo|adm')"
       [[ -n "$README_SAYS" ]] && finding WARN "The README names the people of this rule, but look whether it gives them this right: $README_SAYS"
       if ask_yes_no "Take away the rule $hookf (backed up first; n if the README gives these people this right)?" destructive; then
         backup_file "$hookf"
@@ -8349,7 +8369,10 @@ sec_backdoors() {
           not_owned "$_cand" && not_owned "$(readlink -f "$_cand")" || continue
           in_list "$_cand" "$handled_bscripts" && continue
           [[ "$_pf" == *.service ]] && is_critical_service "${_pf##*/}" && { finding INFO "The critical service ${_pf##*/} runs $_cand, which belongs to no package."; continue; }
-          readme_about "$_cand" "${_cand##*/}" $([[ "$_pf" == *.service ]] && sed -E 's/\.service$//' <<< "${_pf##*/}")
+          if [[ "$_pf" == *.service ]]; then
+            local unit_file="${_pf##*/}"
+            readme_about "$_cand" "${_cand##*/}" "${unit_file%.service}"
+          else readme_about "$_cand" "${_cand##*/}"; fi
           case $? in
             0) finding WARN "Kept '$_cand', started by $_pf, the README says: $README_SAYS"; handled_bscripts+=" $_cand"; root_job_writable "$_cand" "$_pf"; continue ;;
             2) finding WARN "The README mentions '$_cand' or $_pf: $README_SAYS" ;;
@@ -8506,7 +8529,7 @@ sec_backdoors() {
     done
     if [[ $bad_host -eq 1 ]]; then
       finding HIGH "Non-standard /etc/hosts entry (possible hijack): $hline"
-      keep_by_readme $(sed 's/#.*//' <<< "$hline") $(sed 's/#.*//' <<< "$hline" | tr -s ' \t' '\n' | sed -nE 's/^([A-Za-z][A-Za-z0-9-]*)\..*/\1/p') && continue
+      readme_keywords keep "${hline%%#*} $(tr -s ' \t' '\n' <<< "${hline%%#*}" | sed -nE 's/^([A-Za-z][A-Za-z0-9-]*)\..*/\1/p')" && continue
       if ask_yes_no "Comment out this /etc/hosts line?" destructive; then
         if comment_exact /etc/hosts "$hline"; then
           finding FIXED "Commented out /etc/hosts line."
@@ -10117,10 +10140,11 @@ run_sections() {
 interactive_menu() {
   echo ""
   echo "${C_BLD}${C_CYN}ccp-script.sh v${SCRIPT_VERSION}${C_RST}"
-  echo "  1) Audit only (read-only scan, changes NOTHING)"
-  echo "  2) Apply hardening (backs up every file, confirms risky actions)"
-  echo "  3) Run specific sections only"
-  echo "  4) Undo a previous run"
+  echo "  1) Audit only (writes a report and log)"
+  echo "  2) Apply hardening (review the audit and take a snapshot first)"
+  echo "  3) Choose sections (audit by default)"
+  echo "  4) Undo a whole previous run (partial recovery)"
+  if [[ -n "$ONLY_SECTIONS" ]]; then echo "  Sections for 1 or 2: $ONLY_SECTIONS"; fi
   echo "  5) Exit"
   local choice=""
   read -r -p "Choose [1-5]: " choice </dev/tty || exit 0
@@ -10128,6 +10152,7 @@ interactive_menu() {
     1) MODE="audit" ;;
     2) MODE="apply" ;;
     3)
+      [[ -z "$ONLY_SECTIONS" ]] || cli_error "Sections already set by --only. Choose 1 for audit or 2 for apply."
       echo "Available sections:"
       local entry id title _ chosen=""
       for entry in "${SECTIONS[@]}"; do
@@ -10137,11 +10162,18 @@ interactive_menu() {
       read -r -p "Enter comma-separated sections (e.g., users,passwords,ssh,backdoors): " chosen </dev/tty || exit 0
       # An empty list would mean every section further on
       [[ -n "${chosen//[[:space:]]/}" ]] || cli_error "No section chosen, so nothing was run."
-      ONLY_SECTIONS=""   # the list typed here replaces one given with --only
       add_sections "$chosen"
-      MODE="apply"
+      echo "Selected: $ONLY_SECTIONS"
+      read -r -p "Press Enter to audit, or type apply to change these sections: " choice </dev/tty || exit 0
+      case "${choice,,}" in
+        ''|audit) MODE="audit" ;;
+        apply) MODE="apply" ;;
+        *) cli_error "Unknown choice. No section was run." ;;
+      esac
       ;;
     4)
+      [[ $ASSUME_YES -eq 0 && -z "$CONFIG_FILE$README_ARG$ONLY_SECTIONS" ]] ||
+        cli_error "--undo cannot be used with --config, --readme, --yes or --only (try --help)"
       ls -1 "$WORK_DIR/backups" 2>/dev/null || echo "(no backups found)"
       read -r -p "Enter RUN_ID to undo: " UNDO_ID </dev/tty || exit 0
       run_undo "$UNDO_ID"

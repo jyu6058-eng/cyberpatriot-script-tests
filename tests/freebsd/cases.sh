@@ -395,6 +395,10 @@ review3() {
   audit permissions; check "stock files give no such alarm" no out 'Root uses this'
 
   printf 'EXTRA_PORTS="8080 5353/udp 6000-6010/tcp abc 99999"\n' > /root/q.conf
+  sh "$S" --check-config /root/q.conf > "$OUT" 2>&1
+  check "EXTRA_PORTS rejects the entire malformed list" test $? = 1
+  check "EXTRA_PORTS identifies the setting" out 'EXTRA_PORTS: one word'
+  printf 'EXTRA_PORTS="8080 5353/udp 6000-6010/tcp"\n' > /root/q.conf
   check "EXTRA_PORTS: bare ports and ranges" test "$(lib 'load_config /root/q.conf; for p in $EXTRA_PORTS; do norm_port "$p"; done | tr "\n" " "')" = '8080/tcp 5353/udp 6000:6010/tcp '
   { cat "$CONF"; echo; echo 'EXTRA_PORTS="8080 abc"'; } > /root/q2.conf; cp /root/q2.conf "$CONF"
   audit firewall; check "a wrong EXTRA_PORTS entry is reported" out "WARN.*'abc' is not a port"
@@ -572,7 +576,12 @@ yesall() {  # the same server, every question answered with yes
 lists() {  # "none", empty lists, people who need a repair and not a deletion
   pw useradd dana -o -u 0 -g 0 -m -s /bin/sh; pw useradd carol -m -s /usr/sbin/nologin; pw useradd eve -m -s /bin/sh -w none; pw useradd frank -m -s /bin/sh -e 1; pw useradd lurk -u 999 -G wheel -s /bin/sh
   printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS=""\nCRITICAL_SERVICES=""\nREQUIRED_SOFTWARES="x"\n' > "$CONF"; service rpcbind onestart > /dev/null
-  apply users,services; check "an empty list deletes nobody" id bob; check "...and stops no service" service rpcbind onestatus; check "a wrong line in the config is reported" out 'Unknown line.*REQUIRED_SOFTWARES'
+  apply users,services
+  check "a wrong line stops apply" test $? = 1
+  check "a wrong line is reported without printing its text" out 'Line 4: unknown setting name'
+  check "the unknown label is private" no out 'REQUIRED_SOFTWARES'
+  printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS=""\nCRITICAL_SERVICES=""\n' > "$CONF"
+  apply users,services; check "an empty list deletes nobody" id bob; check "...and stops no service" service rpcbind onestatus
   printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="none"\nCRITICAL_SERVICES="none"\n' > "$CONF"; audit users; check "none is not a name" no out 'user none|Create none'; check "none means that nobody else is authorized" out 'Unauthorized user: bob'
   printf 'AUTHORIZED_ADMINS="alice dana"\nAUTHORIZED_USERS="bob carol eve frank"\nCRITICAL_SERVICES="none"\nREQUIRED_SOFTWARE="none"\n' > "$CONF"; apply users,services
   check "postgres loses its shell when nobody uses PostgreSQL" no sh -c 'grep "^postgres:" /etc/passwd | grep -q "/bin/sh$"'; pw usermod postgres -s /bin/sh

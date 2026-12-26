@@ -35,9 +35,10 @@ BSD_LOAD='
 '
 linux() { bash -c "$LINUX_LOAD"' main "$@"' cli-options "$LINUX" "$@"; }
 bsd() { sh -c "$BSD_LOAD"' main "$@"' cli-options "$BSD" "$@"; }
-menu() { # menu CHOICE LIST   types these answers into the Linux menu
-  printf '%s\n' "$1" "$2" | bash -c "$LINUX_LOAD"'
+menu() { # menu CHOICE LIST [MODE]   types these answers into the Linux menu
+  printf '%s\n' "$1" "$2" "${3:-}" | bash -c "$LINUX_LOAD"'
     C_BLD="" C_CYN="" C_RST=""
+    ONLY_SECTIONS="${MENU_ONLY:-}"
     eval "$(declare -f interactive_menu | sed "s#< */dev/tty#<\&0#g")"
     interactive_menu
     reached' cli-options "$LINUX"
@@ -75,12 +76,12 @@ accepted() { # accepted STATE args...   the parser ends with STATE
 }
 menu_refused() { # menu_refused TEXT LIST
   local err rc
-  err="$(menu 3 "$2" 2>&1 >/dev/null)"; rc=$?
+  err="$(menu "${4:-3}" "$2" "${3:-}" 2>&1 >/dev/null)"; rc=$?
   report "menu refuses: '$2'" "status $rc, $err" is_refused "$rc" "$err" "$1"
 }
 menu_accepted() { # menu_accepted STATE LIST
   local err
-  err="$(menu 3 "$2" 2>&1 >/dev/null)"
+  err="$(menu 3 "$2" "${3:-}" 2>&1 >/dev/null)"
   report "menu accepts: '$2'" "$err" is_reached "$err" "$1"
 }
 
@@ -119,7 +120,7 @@ done
 refused '--only needs a value' --apply --only
 
 # Section lists
-for l in , ,users users,,ssh 'users, ,ssh' users,,; do refused 'has an empty name' --audit --only "$l"; done
+for l in ',' ',users' 'users,,ssh' 'users, ,ssh' 'users,,'; do refused 'has an empty name' --audit --only "$l"; done
 for l in nosuch users,nosuch nosuch,users 'users nosuch' '*' 'users,*' 'u*' '[u]sers' 'user?' ../users 'users|ssh'; do
   refused 'Unknown section: ' --audit --only "$l"
 done
@@ -165,7 +166,12 @@ menu_refused 'No section chosen' '  '
 menu_refused 'has an empty name' users,,ssh
 menu_refused 'Unknown section: nosuch' users,nosuch
 menu_refused 'Unknown section: ' '*'
-menu_accepted 'mode=apply only=[users ssh]' 'users, ssh'
+menu_accepted 'mode=audit only=[users ssh]' 'users, ssh'
+menu_accepted 'mode=audit only=[users ssh]' 'users, ssh' audit
+menu_accepted 'mode=apply only=[users ssh]' 'users, ssh' apply
+menu_refused 'Unknown choice' 'users,ssh' yes
+MENU_ONLY=users menu_refused 'Sections already set' 'ssh'
+MENU_ONLY=users menu_refused '--undo cannot be used with' "$ID" '' 4
 
 # Config files
 checked() { # checked TEXT args...   status 0 and TEXT, before any other step
@@ -184,11 +190,11 @@ hidden() { # hidden TEXT FILE   --check-config says something, but never TEXT
 }
 parsed() { # parsed SCRIPT FILE   what a normal run reads from FILE
   case "$1" in
-    linux) bash -c "$LINUX_LOAD"' load_config_file "$1"
-      printf "%s|" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$CRITICAL_SERVICES$README_SVC_NONE" "$REQUIRED_SOFTWARE" "$EXTRA_PORTS" "$NEW_PASSWORD"' cli-options "$LINUX" "$2" ;;
+    linux) bash -c "$LINUX_LOAD"' MODE="$2"; load_config_file "$1"
+      printf "%s|" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$CRITICAL_SERVICES$README_SVC_NONE" "$REQUIRED_SOFTWARE" "$EXTRA_PORTS" "$NEW_PASSWORD"' cli-options "$LINUX" "$2" "${3:-audit}" ;;
     bsd) sh -c "$BSD_LOAD"' finding() { printf "%s\n" "$*"; }
-      load_config "$1"; none_known
-      printf "%s|" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$CRITICAL_SERVICES$SERVICES_KNOWN" "$REQUIRED_SOFTWARE" "$EXTRA_PORTS" "$NEW_PASSWORD"' cli-options "$BSD" "$2" ;;
+      MODE="$2"; load_config "$1"
+      printf "%s|" "$AUTHORIZED_ADMINS" "$AUTHORIZED_USERS" "$CRITICAL_SERVICES$SERVICES_KNOWN" "$REQUIRED_SOFTWARE" "$EXTRA_PORTS" "$NEW_PASSWORD"' cli-options "$BSD" "$2" "${3:-audit}" ;;
   esac 2>&1 </dev/null
 }
 readme() { # readme SCRIPT README   the step that looks for the README, up to the point where it would be read
@@ -272,12 +278,21 @@ printf '  AUTHORIZED_USERS = "bob"\nEXTRA_PORTS="1/tcp 6000:6100/udp 65535"\n' >
 checked 'Authorized users:  bob' --check-config ports.conf
 checked 'Custom ports:      1/tcp 6000:6100/udp 65535' --check-config ports.conf
 
-# A normal run keeps the last of repeated settings, and does not show unknown lines either
+# Neither running mode may bypass the format check. Only the loader runs here.
 printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_ADMINS="dave"\nHunter2\nHunter2="x"\n' > twice.conf
+printf 'AUTHORIZED_ADMINS="alice"\nEXTRA_PORTS="70000/tcp"\nNEW_PASSWORD="Hunter2"\n' > invalid-port.conf
+printf 'AUTHORIZED_ADMINS="alice"\nAUTHORIZED_USERS="none bob"\nNEW_PASSWORD="Hunter2"\n' > mixed.conf
+printf 'AUTHORIZED_ADMINS="alice"\nNEW_PASSWORD="Hunter2\n' > quotation.conf
 for p in linux bsd; do
-  out="$(parsed "$p" twice.conf)"
-  report "$p: the last of two settings counts" "$out" test "${out##*$'\n'}" = 'dave||0||||'
-  report "$p: a normal run does not show an unknown line" "$out" is_hidden "$out" Hunter2
+  for mode in audit apply; do
+    for file in twice.conf invalid-port.conf mixed.conf quotation.conf; do
+      out="$(parsed "$p" "$file" "$mode")"; rc=$?
+      report "$p: $mode rejects $file" "$out" is_refused "$rc" "$out" "The config file has mistakes"
+      report "$p: $mode hides private values in $file" "$out" is_hidden "$out" Hunter2
+    done
+    out="$(parsed "$p" windows.conf "$mode")"; rc=$?
+    report "$p: $mode keeps the validated lists" "$out" test "$rc:${out%%8080*}" = '0:alice dave|bob|1||'
+  done
 done
 
 # The file is data
@@ -318,6 +333,33 @@ for o in '--config lf.conf' '--readme lf.conf' '--readme none' '--only users' --
   refused '--check-config cannot be used with' $o --check-config lf.conf
 done
 refused 'can be used only once' --check-config lf.conf --check-config template.conf
+
+# Both parsers must be able to read the copy distributed with the guide.
+sample="$ROOT/cp-practice-playbook/examples/practice.conf.example"
+checked 'Authorized admins: not known (empty)' --check-config "$sample"
+checked 'Authorized users:  not known (empty)' --check-config "$sample"
+checked 'Critical services: not known (empty)' --check-config "$sample"
+checked 'New password:      none given' --check-config "$sample"
+
+# Matching names in the current directory must not change README arguments.
+touch page1.txt || exit 1
+out="$(bash -c "$LINUX_LOAD"'
+  readme_about() { printf "<%s>" "$@"; return 2; }
+  keep_by_readme() { RISK=""; printf "<%s>" "$@"; return 1; }
+  readme_keywords check "* [u]sers ?sh" "web site"
+  printf "rc=%s" "$?"
+  readme_keywords keep "users
+    ?sh" "/opt/two words"
+  printf "rc=%s" "$?"
+' cli-options "$LINUX")"
+report "linux: README keywords are literal and preserve result codes" "$out" test "$out" = '<web site><*><[u]sers><?sh>rc=2</opt/two words><users><?sh>rc=1'
+out="$(bash -c "$LINUX_LOAD"'
+  keep_by_readme() { RISK=""; printf "<%s>" "$@"; [[ "$1" == "/a folder/page[1].txt" ]]; }
+  paths=("/a folder/page[1].txt" "/opt/two words.txt")
+  filter_by_readme paths
+  printf "remaining=<%s>" "${paths[@]}"
+' cli-options "$LINUX")"
+report "linux: protected paths with spaces and brackets" "$out" test "$out" = '</a folder/page[1].txt><page[1].txt></opt/two words.txt>remaining=</opt/two words.txt>'
 
 echo "$PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]
