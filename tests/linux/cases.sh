@@ -903,6 +903,20 @@ corners)  # small things that nobody looks at
   check "an unusual source of accounts is reported" out 'CRITICAL.*unusual source.*evil'; check "a foreign APT key is reported" out 'WARN.*APT trusts key files.*zz.gpg'; check "files in the web folder are reported" out 'WARN.*download this from the web server.*db.bak'
   bash "$S" --undo "$(last_run)" --no-color </dev/null >/dev/null; check "--undo restores them" sh -c 'ls /etc/nologin /etc/hosts.equiv /home/bob/.rhosts /usr/lib/systemd/system-sleep/z && test -L /home/bob/.bash_history && grep -q "^umask 000" /etc/profile && grep -q "^system" /etc/needrestart/conf.d/z.conf'
   ;;
+noweb)   # a computer without any web folder, and things that packages create themselves
+  conf "ssh postfix"; rm -rf /var/www /srv/www /etc/apache2/sites-enabled/* /etc/nginx/sites-enabled/*; mkdir /root/desk /etc/postfix; cd /root/desk || exit 1
+  echo mine > essay.bak; echo mine > 'notes.txt~'; echo '<?php phpinfo(); ?>' > info.php
+  # as the package cups does it: one program under two names
+  mkdir -p /usr/lib/cups/backend /usr/lib/cups/backend-available; printf '#!/bin/sh\necho print\n' > /usr/lib/cups/backend-available/dnssd; chmod 744 /usr/lib/cups/backend-available/dnssd; echo /usr/lib/cups/backend-available/dnssd >> /var/lib/dpkg/info/sudo.list
+  for f in dnssd mdns; do ln /usr/lib/cups/backend-available/dnssd /usr/lib/cups/backend/$f; done; printf '#!/bin/sh\nid\n' > /usr/lib/cups/backend/ipx; chmod 755 /usr/lib/cups/backend/ipx
+  printf '#!/bin/sh\n[ "$1" = -e ] && { echo "postconf: fatal: open /etc/postfix/main.cf: No such file or directory" >&2; exit 1; }\necho no\n' > /usr/sbin/postconf; chmod 755 /usr/sbin/postconf
+  mkdir -p /usr/lib/systemd/system; printf '[Service]\nExecStart=/bin/true\n' > /usr/lib/systemd/system/zz.service
+  run 'web folder|unpackaged file|Harden Postfix' --apply --only apps,backdoors
+  check "no web folder: the folder the script was started from stays as it is" ls /root/desk/essay.bak '/root/desk/notes.txt~' /root/desk/info.php; check "...and is not reported" no out 'essay.bak|download this from the web server'
+  check "a second name that cups gives its own program stays" ls /usr/lib/cups/backend/mdns /usr/lib/cups/backend/dnssd; check "...a foreign program beside it does not" no test -e /usr/lib/cups/backend/ipx
+  check "Postfix that was never set up: said so" out 'INFO.*Postfix is installed, but was never set up'; check "...and no failed change" no out 'NOT \(fully\) fixed.*Postfix'
+  check "a foreign unit is listed once" test "$(grep -c 'Custom (non-packaged) systemd unit.*/zz.service' /tmp/out)" = 1
+  ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
   printf 'services:\n  a:\n    image: x\n    privileged: true\n    cap_drop:\n      - ALL\n    cap_add: ["NET_ADMIN"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - ./data:/data\n' > /opt/bots/docker-compose.yml
