@@ -7832,7 +7832,7 @@ sec_backdoors() {
   check_files_immutable "System" /etc/crontab /etc/hosts
   build_owned_db
 
-  local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|\b(ba|da|z|k)?sh -i\b|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|chmod[[:space:]]+(-[a-z]+[[:space:]]+)*([0-7]*[0-7][2367]|[ugoa]*[oa][ugoa]*\+[rxst]*w[rwxst]*)[[:space:]]+/(etc|boot|usr|bin|sbin|lib|root)(/|[[:space:]]|$)|>>?[[:space:]]*/etc/(passwd|g?shadow|group|sudoers)|[[:space:]]-(l[nvpkeu]+|[nvpkeu]+l[nvpkeu]*)[[:space:]]+(-p[[:space:]]*)?[0-9]{2,5}([^0-9:.]|$)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
+  local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|\b(ba|da|z|k)?sh -i\b|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|chmod[[:space:]]+(-[A-Za-z]+[[:space:]]+)*([0-7]*[0-7][2367]|[ugoa]*[oa][ugoa]*\+[rxst]*w[rwxst]*)[[:space:]]+/(etc|boot|usr|bin|sbin|lib|root)(/|[[:space:]]|$)|>>?[[:space:]]*/etc/(passwd|g?shadow|group|sudoers)|[[:space:]]-(l[nvpkeu]+|[nvpkeu]+l[nvpkeu]*)[[:space:]]+(-p[[:space:]]*)?[0-9]{2,5}([^0-9:.]|$)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
 
   # 1. /etc/ld.so.preload
   if [[ -s /etc/ld.so.preload ]]; then
