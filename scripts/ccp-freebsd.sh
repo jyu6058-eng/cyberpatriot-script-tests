@@ -14,6 +14,7 @@
 #    sh ccp-freebsd.sh --apply             Ask before each change
 #    sh ccp-freebsd.sh --apply --yes       Only ask about risky changes
 #    sh ccp-freebsd.sh --config FILE       Read the user and service lists
+#    sh ccp-freebsd.sh --check-config FILE  Check a config file, nothing else (needs no root)
 #    sh ccp-freebsd.sh --readme FILE       Show what the README says next to each question
 #    sh ccp-freebsd.sh --only users,ssh    Run some sections only
 #    sh ccp-freebsd.sh --list              List the sections
@@ -259,9 +260,13 @@ in_list() {
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 stop_run() {
-  finding CRITICAL "$1 Stopping here; nothing else was changed."
+  finding CRITICAL "$1 Stopping before the next change. Check any earlier changes."
   echo "Undo what was done so far with: sh $0 --undo $RUN_ID" >&2
   exit 1
+}
+
+write_manifest() {
+  printf "$@" >> "$MANIFEST" || stop_run "Could not write $MANIFEST."
 }
 
 backup() {
@@ -272,7 +277,7 @@ backup() {
 note_mode() {
   # Remember mode, owner and flags before a chmod or chown (no copy of the content)
   grep -qF "MODE$TAB$1$TAB" "$MANIFEST" && return 0
-  printf 'MODE\t%s\t%s\n' "$1" "$(stat -f '%Mp%03Lp %u:%g' "$1")" >> "$MANIFEST" || stop_run "Could not write $MANIFEST."
+  write_manifest 'MODE\t%s\t%s\n' "$1" "$(stat -f '%Mp%03Lp %u:%g' "$1")"
 }
 
 copy_file() {
@@ -284,12 +289,12 @@ copy_file() {
   [ -e "$BK$real" ] && return 0
   mkdir -p "$BK$(dirname "$real")" 2>/dev/null || return 1
   if ! cp -p "$real" "$BK$real" 2>/dev/null; then rm -f "${BK:?}$real"; return 1; fi
-  printf 'FILE\t%s\n' "$real" >> "$MANIFEST"
+  write_manifest 'FILE\t%s\n' "$real"
 }
 
 created() {
   # Note a file this run is about to create, so that --undo removes it
-  if [ -e "$1" ]; then backup "$1"; else printf 'NEW\t%s\n' "$1" >> "$MANIFEST"; fi
+  if [ -e "$1" ]; then backup "$1"; else write_manifest 'NEW\t%s\n' "$1"; fi
 }
 
 unlock_file() {
@@ -1858,7 +1863,7 @@ sec_firewall() {
       return 0
     fi
     for p in $(sort -u "$TMP/pside"); do side_ports "$p" set > "$TMP/side"; grep 'CRITICAL' "$TMP/side"; done
-    if [ $pf_on -eq 1 ]; then printf 'PF\ton\n' >> "$MANIFEST"; else printf 'PF\toff\n' >> "$MANIFEST"; fi
+    if [ $pf_on -eq 1 ]; then write_manifest 'PF\ton\n'; else write_manifest 'PF\toff\n'; fi
     created "$pff"
     put "$TMP/pf" "$pff"
     chmod 644 "$pff"
@@ -2428,7 +2433,7 @@ EOF
         for k in net.inet.ip.forwarding net.inet6.ip6.forwarding; do
           sysctl -n $k > /dev/null 2>&1 || continue
           set_kv /etc/sysctl.conf $k = 0
-          printf 'SYSCTL\t%s\t%s\n' $k "$(sysctl -n $k)" >> "$MANIFEST"
+          write_manifest 'SYSCTL\t%s\t%s\n' $k "$(sysctl -n $k)"
           sysctl $k=0 > /dev/null 2>&1
           [ "$(sysctl -n $k)" = 0 ] || EDIT_ERR=1
         done
@@ -2481,7 +2486,7 @@ EOF
       hits=$(active_hits "^[[:space:]]*$(printf '%s' "$k" | sed 's/\./[.]/g')[[:space:]]*=" /etc/sysctl.conf.local)
       [ -n "$hits" ] && comment_hits /etc/sysctl.conf.local "$hits"
       set_kv /etc/sysctl.conf "$k" = "$v"
-      printf 'SYSCTL\t%s\t%s\n' "$k" "$(sysctl -n "$k")" >> "$MANIFEST"
+      write_manifest 'SYSCTL\t%s\t%s\n' "$k" "$(sysctl -n "$k")"
       sysctl "$k=$v" > /dev/null 2>&1
       cur=$(sysctl -n "$k")
       [ "$k" = kern.randompid ] && [ "$cur" -gt 1 ] && cur=1
@@ -3072,7 +3077,8 @@ sec_logging() {
 # Undo, configuration, main
 # -----------------------------------------------------------------------------
 undo() {
-  local accounts dir f kind what
+  local accounts dir f kind what incomplete
+  incomplete=0
   case $1 in ''|*/*|*..*) echo "Not a valid run ID: '$1'" >&2; exit 1 ;; esac
   dir=$WORK/backups/$1
   if [ ! -f "$dir/manifest" ]; then
@@ -3082,58 +3088,183 @@ undo() {
   fi
   accounts=0
   # Modes last: restoring a file also sets its mode
-  { grep -v '^MODE' "$dir/manifest"; grep '^MODE' "$dir/manifest"; } > "$dir/undo"
+  awk '/^MODE/ { mode[++n]=$0; next } { print } END { for (i=1; i<=n; i++) print mode[i] }' "$dir/manifest" > "$dir/undo" ||
+    { echo "Could not prepare the undo list. No changes made." >&2; return 1; }
   while IFS="$TAB" read -r kind f what <&3; do
     if [ "$kind" = PF ]; then
       continue                       # after all files are back, see below
     elif [ "$kind" = SYSCTL ]; then
-      sysctl "$f=$what" > /dev/null 2>&1 || echo "  NOT restored until a reboot: $f"
+      sysctl "$f=$what" > /dev/null 2>&1 || { incomplete=1; echo "  NOT restored until a reboot: $f"; }
     elif [ "$kind" = MODE ]; then
-      if [ -e "$f" ] && chown "${what#* }" "$f" && chmod "${what% *}" "$f"; then echo "  restored mode: $f"; else echo "  NOT restored (mode ${what% *}): $f"; fi
+      if [ -e "$f" ] && chown "${what#* }" "$f" && chmod "${what% *}" "$f"; then echo "  restored mode: $f"; else incomplete=1; echo "  NOT restored (mode ${what% *}): $f"; fi
     elif [ "$kind" = NEW ]; then
-      rm -f "$f" && echo "  removed: $f"
+      if rm -f "$f"; then echo "  removed: $f"; else incomplete=1; echo "  NOT removed: $f"; fi
+    elif [ "$kind" != FILE ]; then
+      incomplete=1; echo "  Unrecognized undo record. Check the manifest."
     elif [ ! -e "$dir$f" ]; then
+      incomplete=1
       echo "  NOT restored (the copy is missing): $f"
     else
       [ -d "$(dirname "$f")" ] || mkdir -p "$(dirname "$f")"
-      cp -p "$dir$f" "$f" && echo "  restored: $f"
+      if [ -L "$f" ] || [ -d "$f" ] || ! cp -p "$dir$f" "$f"; then
+        incomplete=1; echo "  NOT restored (check destination): $f"; continue
+      fi
+      echo "  restored: $f"
       case $f in */cron/tabs/*|*/cron.d/*) touch "$(dirname "$f")" ;; esac      # or cron would not notice
     fi
     case $kind:$f in FILE:/etc/master.passwd|FILE:/etc/passwd) accounts=1 ;; esac
   done 3< "$dir/undo"
   rm -f "$dir/undo"
-  [ $accounts -eq 1 ] && pwd_mkdb -p /etc/master.passwd     # rebuild the databases behind it
+  if [ $accounts -eq 1 ]; then pwd_mkdb -p /etc/master.passwd || { incomplete=1; echo "  Check the account databases."; }; fi
   cap_mkdb /etc/login.conf 2>/dev/null
   if grep -q "^PF${TAB}off" "$dir/manifest"; then
-    pfctl -d 2>/dev/null; echo "  pf is off again"
+    if pfctl -d 2>/dev/null; then echo "  pf is off again"; else incomplete=1; echo "  Check pf manually."; fi
   elif grep -q "^PF${TAB}on" "$dir/manifest"; then
-    pfctl -f "$(f=$(rc_val pf pf_rules); echo "${f:-/etc/pf.conf}")" 2>/dev/null && echo "  pf uses the old rules again"
+    if pfctl -f "$(f=$(rc_val pf pf_rules); echo "${f:-/etc/pf.conf}")" 2>/dev/null; then echo "  pf uses the old rules again"; else incomplete=1; echo "  Check pf manually."; fi
   fi
-  echo "Undo finished. Reboot, so that services start and stop as before."
+  if [ "$incomplete" -ne 0 ]; then
+    echo "Undo incomplete for $1. Review the failures and check access before rebooting." >&2
+  else
+    echo "Undo finished. Check access before rebooting to restore the previous services."
+  fi
   echo "Not undone: removed packages, installed updates, cleared file flags and at jobs."
+  return "$incomplete"
+}
+
+# --check-config FILE. ccp-script.sh has the same functions, so change both
+CHECK_FILE=""; CHECK_SEEN=""; CHECK_BAD=0
+BOM=$(printf '\357\273\277'); CR=$(printf '\r')
+
+config_problem() { printf '%s\n' "$1" >&2; CHECK_BAD=1; }
+
+check_config_line() {
+  # check_config_line NUMBER LINE KEY: status 1 if the line has nothing to read.
+  # Messages have the line number and never the text, which could be a password
+  local n key val rest
+  n=$1; key=$3
+  val=${2#"${2%%[![:space:]]*}"}
+  case $val in
+    ''|\#*) return 1 ;;
+    =*) config_problem "Line $n: no setting name before the ="; return 1 ;;
+    *=*) ;;
+    *) config_problem "Line $n: not in the form NAME=\"value\""; return 1 ;;
+  esac
+  case $key in
+    AUTHORIZED_ADMINS|AUTHORIZED_USERS|CRITICAL_SERVICES|REQUIRED_SOFTWARE|EXTRA_PORTS|NEW_PASSWORD|README) ;;
+    PROHIBITED_SOFTWARE|CUSTOM_GROUPS|CUSTOM_GROUP_ADDS|FTP_MODE|FTP_ANON_ROOT) ;;
+    *) config_problem "Line $n: unknown setting name"; return 1 ;;
+  esac
+  case " $CHECK_SEEN " in *" $key "*) config_problem "Line $n: $key is set more than once" ;; esac
+  CHECK_SEEN="$CHECK_SEEN $key"
+  val=${2#*=}
+  val=${val#"${val%%[![:space:]]*}"}
+  case $val in
+    \"*)
+      rest=${val#\"}
+      case $rest in *\"*) ;; *) config_problem "Line $n: the quote is not closed"; return 1 ;; esac
+      # The same closing quote as in load_config: the last one of a password, else the next one
+      if [ "$key" = NEW_PASSWORD ]; then
+        case $rest in *\"[[:space:]]*\#*\"*) config_problem "Line $n: ambiguous password comment. Put comments on a separate line."; return 1 ;; esac
+        rest=${rest##*\"}
+      else rest=${rest#*\"}; fi
+      # After it only a comment or a remark in brackets, as in the example of --help
+      case $rest in [[:space:]]*) rest=${rest#"${rest%%[![:space:]]*}"}; rest=" $rest" ;; esac
+      case $rest in ''|' '|' #'*|' ('*) ;; *) config_problem "Line $n: text after the closing quote"; return 1 ;; esac ;;
+    *)
+      rest=${val%%[[:space:]]\#*}
+      if [ "$key" = NEW_PASSWORD ] && [ "$rest" != "$val" ]; then
+        config_problem "Line $n: use quotes around the password or put comments on a separate line."; return 1
+      fi
+      case $key:$rest in
+        NEW_PASSWORD:*) ;;
+        *\"*) config_problem "Line $n: a quote inside a value without quotes"; return 1 ;;
+      esac ;;
+  esac
+  case $key in PROHIBITED_SOFTWARE|CUSTOM_GROUPS|CUSTOM_GROUP_ADDS|FTP_MODE|FTP_ANON_ROOT) ;; *) return 0 ;; esac
+  echo "Line $n: $key is only for the Linux script, it has no effect here."
+  return 1
+}
+
+check_config_words() {
+  # check_config_words SETTING LIST WHAT: the wrong word is not shown, a password can end up in the wrong line
+  local word
+  set -f
+  for word in $2; do
+    case $word in [Nn][Oo][Nn][Ee]) if [ "$word" != "$2" ]; then config_problem "$1: none cannot be combined with other entries"; break; fi ;; esac
+    case $1 in
+      AUTHORIZED_*) printf '%s' "$word" | grep -qE '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$' && continue ;;      # as in check_names
+      EXTRA_PORTS) [ -n "$(norm_port "$word")" ] && continue ;;
+      *) printf '%s' "$word" | grep -qE '^[A-Za-z0-9_][A-Za-z0-9_.+:@/-]*$' && continue ;;
+    esac
+    config_problem "$1: one word is not $3 (not shown here)"
+    break
+  done
+  set +f
+}
+
+show_config_list() {
+  # show_config_list LABEL SETTING LIST KNOWN: an empty list that is known means "none"
+  local text
+  text=$3
+  if [ -z "$(printf '%s' "$text" | tr -d ' ')" ]; then
+    if [ "$4" -eq 1 ]; then text="none (written in the file)"
+    else case " $CHECK_SEEN " in *" $2 "*) text="not known (empty)" ;; *) text="not known (not in the file)" ;; esac; fi
+  fi
+  printf '  %-18s %s\n' "$1" "$text"
+}
+
+check_config() {
+  # Reads the file as a real run does, shows the lists and ends. It writes nothing and needs no rights
+  load_config "$CHECK_FILE"
+  none_known
+  check_config_words AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "a user name"
+  check_config_words AUTHORIZED_USERS "$AUTHORIZED_USERS" "a user name"
+  check_config_words CRITICAL_SERVICES "$CRITICAL_SERVICES" "a service name"
+  check_config_words REQUIRED_SOFTWARE "$REQUIRED_SOFTWARE" "a program name"
+  check_config_words EXTRA_PORTS "$EXTRA_PORTS" "a port like 8080/tcp or 6000-6010/udp"
+  [ $CHECK_BAD -eq 0 ] || cli_error "The config file has mistakes, so its lists are not shown. Correct them and check again."
+  echo "The format of the config file is fine:"
+  show_config_list "Authorized admins:" AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "$ADMINS_KNOWN"
+  show_config_list "Authorized users:" AUTHORIZED_USERS "$AUTHORIZED_USERS" "$USERS_KNOWN"
+  show_config_list "Critical services:" CRITICAL_SERVICES "$CRITICAL_SERVICES" "$SERVICES_KNOWN"
+  printf '  %-18s %s\n' "Required software:" "${REQUIRED_SOFTWARE:-none given}" "Custom ports:" "${EXTRA_PORTS:-none given}" \
+    "New password:" "$([ -n "$NEW_PASSWORD" ] && echo 'given (not shown)' || echo 'none given')"
+  echo "Only the format was checked. Compare every list with your README before you use the file."
+  exit 0
 }
 
 load_config() {
-  local key line val
-  [ -r "$1" ] || { echo "Cannot read $1" >&2; exit 1; }
+  local key line val n
+  [ -f "$1" ] && [ -r "$1" ] || { echo "Cannot read config file: $1 (it must be a regular file that you may read)" >&2; exit 1; }
+  n=0
   # Read as data, never run as code
   while IFS= read -r line <&3 || [ -n "$line" ]; do
+    n=$((n + 1))
+    # Windows editors can put a byte order mark in front of the first line and a CR behind every line
+    [ $n -gt 1 ] || line=${line#"$BOM"}
+    line=${line%"$CR"}
     case $line in ''|\#*) continue ;; esac
-    key=$(printf '%s' "${line%%=*}" | tr -d '[:space:]')
+    key=${line%%=*}
+    key=${key#"${key%%[![:space:]]*}"}
+    key=${key%"${key##*[![:space:]]}"}
+    if [ "$MODE" = check-config ]; then check_config_line "$n" "$line" "$key" || continue; fi
+    case $key in ''|\#*) continue ;; esac
     # The value ends at the closing quote, or at a comment
     val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e '/^"/!s/[[:space:]]#.*$//' -e 's/^"\([^"]*\)".*/\1/' -e 's/^"//' -e 's/[[:space:]]*$//')
     # A password can contain quotes and # signs: it ends at the last quote
     [ "$key" = NEW_PASSWORD ] && val=$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"[^"]*$/\1/')
     case $key in
-      AUTHORIZED_ADMINS) AUTHORIZED_ADMINS=$(echo "$val" | tr ',' ' ') ;;
-      AUTHORIZED_USERS) AUTHORIZED_USERS=$(echo "$val" | tr ',' ' ') ;;
-      CRITICAL_SERVICES) CRITICAL_SERVICES=$(echo "$val" | tr ',' ' ') ;;
-      REQUIRED_SOFTWARE) REQUIRED_SOFTWARE=$(echo "$val" | tr ',' ' ') ;;
-      EXTRA_PORTS) EXTRA_PORTS=$(echo "$val" | tr ',' ' ') ;;
+      AUTHORIZED_ADMINS) AUTHORIZED_ADMINS=$(printf '%s' "$val" | tr ',' ' ') ;;
+      AUTHORIZED_USERS) AUTHORIZED_USERS=$(printf '%s' "$val" | tr ',' ' ') ;;
+      CRITICAL_SERVICES) CRITICAL_SERVICES=$(printf '%s' "$val" | tr ',' ' ') ;;
+      REQUIRED_SOFTWARE) REQUIRED_SOFTWARE=$(printf '%s' "$val" | tr ',' ' ') ;;
+      EXTRA_PORTS) EXTRA_PORTS=$(printf '%s' "$val" | tr ',' ' ') ;;
       NEW_PASSWORD) NEW_PASSWORD=$val ;;
       README) [ -n "$README" ] || README=$val ;;
       CUSTOM_GROUPS|CUSTOM_GROUP_ADDS|PROHIBITED_SOFTWARE|FTP_MODE|FTP_ANON_ROOT) finding WARN "$key in $1 is only for the Linux script." ;;
-      *) finding WARN "Unknown line in $1, it has no effect: $key" ;;
+      # Only these usual typing mistakes are shown. Any other text could be a password
+      AUTHORIZED_ADMIN|AUTHORIZED_USER|CRITICAL_SERVICE|REQUIRED_SOFTWARES|EXTRA_PORT) finding WARN "Unknown line in $1, it has no effect: $key" ;;
+      *) finding WARN "Unknown line in $1, it has no effect: line $n (its text is not shown)" ;;
     esac
   done 3< "$1"
 }
@@ -3222,33 +3353,79 @@ find_readme() {
   fi
 }
 
+# The option checks below exist in ccp-script.sh too, so change both. tests/cli-options.sh runs the same cases on each.
+cli_error() { printf '%s\n' "$1" >&2; exit 1; }
+
+need_value() {
+  # need_value OPTION [VALUE] stops if the value is missing, blank or another option
+  case ${2:-} in
+    -*) cli_error "$1 needs a value, not the option '$2' (try --help)" ;;
+    *[![:space:]]*) ;;
+    *) cli_error "$1 needs a value (try --help)" ;;
+  esac
+}
+
+set_mode() {
+  # A run is an audit, an apply or an undo. The last option must not win silently
+  [ -z "$MODE" ] || [ "$MODE" = "$1" ] || cli_error "--$MODE and --$1 cannot be used together (try --help)"
+  MODE=$1
+}
+
+add_sections() {
+  # add_sections LIST adds each name to ONLY once and stops at a name that SECTIONS does not have
+  local rest part name
+  rest=$1
+  rest=${rest%"${rest##*[![:space:]]}"}
+  rest=${rest%,},   # one comma at the end is fine, as in a list made with tr
+  set -f            # a * in the list must not become file names
+  while [ -n "$rest" ]; do
+    part=${rest%%,*}; rest=${rest#*,}
+    case $part in *[![:space:]]*) ;; *) cli_error "The section list '$1' has an empty name (see --list)" ;; esac
+    for name in $part; do
+      name=$(lower "$name")
+      in_list "$name" "$SECTIONS" || cli_error "Unknown section: $name (see --list)"
+      in_list "$name" "$ONLY" || ONLY="$ONLY${ONLY:+ }$name"
+    done
+  done
+  set +f
+}
+
 main() {
   local n
   while [ $# -gt 0 ]; do
-    case $1 in --config|--only|--undo|--readme) [ $# -ge 2 ] || { echo "$1 needs a value (try --help)" >&2; exit 1; } ;; esac
+    case $1 in --config|--check-config|--only|--undo|--readme) need_value "$@" ;; esac
     case $1 in
-      --audit) MODE=audit ;;
-      --apply) MODE=apply ;;
+      --audit) set_mode audit ;;
+      --apply) set_mode apply ;;
       --yes|-y) YES=1 ;;
-      --config) CONFIG=$2; shift ;;
-      --readme) README=$2; shift ;;
-      --only) ONLY=$(echo "$2" | tr ',' ' '); shift ;;
-      --undo) MODE=undo; UNDO_ID=$2; shift ;;
+      --config) [ -z "$CONFIG" ] || cli_error "--config can be used only once"; CONFIG=$2; shift ;;
+      --check-config)
+        [ -z "$CHECK_FILE" ] || cli_error "--check-config can be used only once (try --help)"
+        set_mode check-config; CHECK_FILE=$2; shift ;;
+      --readme) [ -z "$README" ] || cli_error "--readme can be used only once"; README=$2; shift ;;
+      --only) add_sections "$2"; shift ;;
+      --undo) [ -z "$UNDO_ID" ] || cli_error "--undo can be used only once"; set_mode undo; UNDO_ID=$2; shift ;;
       --list) echo "$SECTIONS" | tr ' ' '\n'; exit 0 ;;
-      --help|-h) sed -n '2,31p' "$0" | sed 's/^# \{0,2\}//'; exit 0 ;;
+      --help|-h) sed -n '2,32p' "$0" | sed 's/^# \{0,2\}//'; exit 0 ;;
       *) echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
     esac
     shift
   done
+  if [ "$MODE" = check-config ] || [ "$MODE" = undo ]; then
+    [ "$YES" -eq 0 ] && [ -z "$CONFIG$README$ONLY" ] ||
+      cli_error "--$MODE cannot be used with --config, --readme, --yes or --only (try --help)"
+    if [ "$MODE" = check-config ]; then check_config; fi
+    case $UNDO_ID in *[!0-9-]*) cli_error "Not a valid run ID. Use the ID printed by the run." ;; esac
+    printf '%s\n' "$UNDO_ID" | grep -Eq '^[0-9]{8}-[0-9]{6}(-[0-9]+)?$' || cli_error "Not a valid run ID. Use the ID printed by the run."
+  fi
   [ "$(uname -s)" = FreeBSD ] || { echo "This script is for FreeBSD. For Linux use ccp-script.sh." >&2; exit 1; }
   [ "$(id -u)" -eq 0 ] || { echo "Run this as root (su -, sudo or doas)." >&2; exit 1; }
-  if [ "$MODE" = undo ]; then undo "$UNDO_ID"; exit 0; fi
+  if [ "$MODE" = undo ]; then undo "$UNDO_ID"; exit $?; fi
   if [ -z "$MODE" ]; then
     printf 'Choose: 1) audit (changes nothing)  2) apply (asks before each change): '
     read -r choice < /dev/tty || exit 1
     case $choice in 1) MODE=audit ;; 2) MODE=apply ;; *) exit 0 ;; esac
   fi
-  for s in $ONLY; do in_list "$s" "$SECTIONS" || { echo "Unknown section: $s (see --list)" >&2; exit 1; }; done
 
   # Two runs can start in the same second: the second one must not take over the folder of the first, or nothing could be undone
   mkdir -p "$WORK/backups" || exit 1
@@ -3262,7 +3439,7 @@ main() {
     echo "Less than 100 MB free in $WORK: too little for backups. Free some space first." >&2
     exit 1
   fi
-  : > "$MANIFEST"; : > "$REPORT"
+  : > "$MANIFEST" && : > "$REPORT" || exit 1
   TMP=$(mktemp -d /tmp/ccp.XXXXXX) || exit 1
   trap 'rm -rf "$TMP"' EXIT
   trap 'echo; echo "Stopped. To undo what was done: sh $0 --undo $RUN_ID"; exit 130' INT TERM

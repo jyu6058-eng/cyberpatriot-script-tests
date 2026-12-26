@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  cp-super-harden.sh — All-in-One CyberPatriot Linux Auditor & Hardener
+#  ccp-script.sh — All-in-One CyberPatriot Linux Auditor & Hardener
 #  Targets: Debian 11/12, Ubuntu 20.04/22.04/24.04, Linux Mint 20/21/22
 #  For disposable practice VMs only (do NOT use in official competition rounds).
 #  License: MIT (see ccp-script.LICENSE)
@@ -11,17 +11,18 @@
 #  teams, in every competition round. Use it for practice and study only.
 #
 #  Usage:
-#    sudo bash cp-super-harden.sh                    Interactive menu
-#    sudo bash cp-super-harden.sh --audit            Read-only scan (no edits)
-#    sudo bash cp-super-harden.sh --apply            Apply fixes (confirms risky)
-#    sudo bash cp-super-harden.sh --apply --yes      Apply with fewer prompts
-#    sudo bash cp-super-harden.sh --readme PATH|URL  Use local README or URL
-#    sudo bash cp-super-harden.sh --config FILE      Load scenario config file
-#    sudo bash cp-super-harden.sh --only users,ssh   Run selected sections only
-#    sudo bash cp-super-harden.sh --list             List all 17 sections
-#    sudo bash cp-super-harden.sh --undo RUN_ID      Restore backups from a run
-#    sudo bash cp-super-harden.sh --no-color         Disable colored output
-#    sudo bash cp-super-harden.sh --help             Show this help
+#    sudo bash ccp-script.sh                    Interactive menu
+#    sudo bash ccp-script.sh --audit            Read-only scan (no edits)
+#    sudo bash ccp-script.sh --apply            Apply fixes (confirms risky)
+#    sudo bash ccp-script.sh --apply --yes      Apply with fewer prompts
+#    sudo bash ccp-script.sh --readme PATH|URL  Use local README or URL
+#    sudo bash ccp-script.sh --config FILE      Load scenario config file
+#    sudo bash ccp-script.sh --only users,ssh   Run selected sections only
+#    sudo bash ccp-script.sh --undo RUN_ID      Restore backups from a run
+#    sudo bash ccp-script.sh --no-color         Disable colored output
+#    bash ccp-script.sh --check-config FILE     Check a config file, nothing else
+#    bash ccp-script.sh --list                  List all 17 sections
+#    bash ccp-script.sh --help                  Show this help
 #
 #  Reports & backups: /root/cp-super/
 # =============================================================================
@@ -305,17 +306,16 @@ setup_colors() {
 init_workdir() {
   # Two runs can start in the same second: the second one must not take over the folder of the first, or nothing could be undone
   local n=1 id="$RUN_ID"
-  mkdir -p "$WORK_DIR/backups"
+  mkdir -p -m 700 "$WORK_DIR/backups" || exit 1
+  chmod 700 "$WORK_DIR" "$WORK_DIR/backups" || exit 1
   until mkdir "$BACKUP_DIR" 2>/dev/null; do
     [[ -d "$BACKUP_DIR" ]] || { echo "Cannot create $BACKUP_DIR." >&2; exit 1; }
     n=$((n + 1)); RUN_ID="$id-$n"; BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
   done
   MANIFEST="$BACKUP_DIR/manifest.tsv"; LOG_FILE="$WORK_DIR/run-$RUN_ID.log"; REPORT_FILE="$WORK_DIR/findings-$RUN_ID.txt"
-  chmod 700 "$WORK_DIR" "$BACKUP_DIR"
-  : > "$LOG_FILE"
-  : > "$REPORT_FILE"
-  : > "$MANIFEST"
-  chmod 600 "$LOG_FILE" "$REPORT_FILE" "$MANIFEST"
+  chmod 700 "$BACKUP_DIR" || exit 1
+  : > "$LOG_FILE" && : > "$REPORT_FILE" && : > "$MANIFEST" || exit 1
+  chmod 600 "$LOG_FILE" "$REPORT_FILE" "$MANIFEST" || exit 1
 }
 
 _log() {
@@ -381,14 +381,23 @@ ask_yes_no() {
 # -----------------------------------------------------------------------------
 # Backup & Undo Engine
 # -----------------------------------------------------------------------------
+# Every undo record matters. Stop even for optional file removals if the
+# manifest fills up, or a later pass could mistake an unrecorded copy for a backup.
+write_manifest() {
+  printf "$@" >> "$MANIFEST" && return 0
+  echo "Cannot write $MANIFEST. Stopping before the next change. Review run $RUN_ID." >&2
+  ON_PURPOSE=1
+  exit 1
+}
+
 backup_file() {
   # Without a copy nothing may be changed, so a failed backup stops the run
   case "$1" in   # files that change together
-    /etc/group) try_backup /etc/gshadow ;;
-    /etc/passwd) try_backup /etc/subuid; try_backup /etc/subgid ;;
+    /etc/group) backup_file /etc/gshadow ;;
+    /etc/passwd) backup_file /etc/subuid; backup_file /etc/subgid ;;
   esac
   try_backup "$1" && return 0
-  finding CRITICAL "Could not back up $1 (disk full?). Stopping here; nothing else was changed."
+  finding CRITICAL "Could not back up $1. Stopping before the next change. Check any earlier changes."
   echo "  Undo what was done so far with: sudo bash $0 --undo $RUN_ID" >&2
   ON_PURPOSE=1
   exit 1
@@ -408,7 +417,7 @@ make_dirs() {
     parent="$d"
     while [[ ! -d "$parent" && "$parent" == /*/* ]]; do new=("$parent" "${new[@]}"); parent="$(dirname "$parent")"; done
     mkdir -p "$d" || { EDIT_ERR=1; continue; }
-    for parent in "${new[@]}"; do printf 'DIR\t%s\t-\t-\t-\n' "$parent" >> "$MANIFEST"; done
+    for parent in "${new[@]}"; do write_manifest 'DIR\t%s\t-\t-\t-\n' "$parent"; done
   done
 }
 
@@ -419,7 +428,7 @@ record_unit() {
   local en act
   en="$(systemctl is-enabled "$1" 2>/dev/null)"
   act="$(systemctl is-active "$1" 2>/dev/null)"
-  printf 'UNIT\t%s\t%s\t%s\t-\n' "$1" "${en:-none}" "${act:-none}" >> "$MANIFEST"
+  write_manifest 'UNIT\t%s\t%s\t%s\t-\n' "$1" "${en:-none}" "${act:-none}"
   # "disable" also deletes the link of a unit that lies somewhere else
   if [[ -L "/etc/systemd/system/$1" ]]; then record_link "/etc/systemd/system/$1"; fi
 }
@@ -427,9 +436,9 @@ record_unit() {
 record_link() {
   # Remember a symlink, or that there is none yet, before it is removed or made
   if [[ -L "$1" ]]; then
-    printf 'LINK\t%s\t%s\t-\t-\n' "$1" "$(readlink "$1")" >> "$MANIFEST"
+    write_manifest 'LINK\t%s\t%s\t-\t-\n' "$1" "$(readlink "$1")"
   elif [[ ! -e "$1" ]]; then
-    printf 'CREATED\t%s\t-\t-\t-\n' "$1" >> "$MANIFEST"
+    write_manifest 'CREATED\t%s\t-\t-\t-\n' "$1"
   fi
 }
 
@@ -470,7 +479,7 @@ record_mode() {
   [[ -e "$1" && "$1" != *[$'\t\n']* ]] || return 0
   grep -qF "MODE"$'\t'"$1"$'\t' "$MANIFEST" 2>/dev/null && return 0
   m="$(stat -Lc '%a	%u:%g' "$1")" || return 0
-  printf 'MODE\t%s\t-\t%s\n' "$1" "$m" >> "$MANIFEST"
+  write_manifest 'MODE\t%s\t-\t%s\n' "$1" "$m"
 }
 
 try_backup() {
@@ -493,9 +502,9 @@ try_backup() {
   mode="$(stat -c '%a' "$src" 2>/dev/null || echo '644')"
   owner="$(stat -c '%u:%g' "$src" 2>/dev/null || echo '0:0')"
   if [[ "$src" == *[$'\t\n']* ]]; then   # such names would break the manifest lines
-    printf 'FILE64\t%s\t%s\t%s\t%s\n' "$(printf '%s' "$src" | base64 -w0)" "$(printf '%s' "$dst" | base64 -w0)" "$mode" "$owner" >> "$MANIFEST" || return 1
+    write_manifest 'FILE64\t%s\t%s\t%s\t%s\n' "$(printf '%s' "$src" | base64 -w0)" "$(printf '%s' "$dst" | base64 -w0)" "$mode" "$owner"
   else
-    printf 'FILE\t%s\t%s\t%s\t%s\n' "$src" "$dst" "$mode" "$owner" >> "$MANIFEST" || return 1
+    write_manifest 'FILE\t%s\t%s\t%s\t%s\n' "$src" "$dst" "$mode" "$owner"
   fi
 }
 
@@ -519,7 +528,7 @@ record_created_file() {
     backup_file "$path"
     return 0
   fi
-  printf 'CREATED\t%s\t-\t-\t-\n' "$path" >> "$MANIFEST"
+  write_manifest 'CREATED\t%s\t-\t-\t-\n' "$path"
 }
 
 run_undo() {
@@ -538,10 +547,10 @@ run_undo() {
     exit 1
   fi
   echo "Restoring changes from run $target_id..."
-  local lines=()
-  while IFS= read -r line; do
+  local lines=() line incomplete=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
     lines+=("$line")
-  done < "$man"
+  done < "$man" || { echo "Could not read $man." >&2; exit 1; }
 
   local i kind src dst mode owner units=() smbd_was=0
   # smbd keeps its password database open: do not write it underneath a running server
@@ -560,27 +569,34 @@ run_undo() {
       if [[ -e "$src" ]] && chown "$owner" "$src" && chmod "$mode" "$src"; then
         echo "  Restored mode: $src ($mode)"
       else
+        incomplete=1
         echo "  NOT restored (mode $mode): $src"
       fi
       continue
     elif [[ "$kind" == "HOLD" ]]; then
-      apt-mark hold "$src" >/dev/null 2>&1 && echo "  Held again: $src"
+      if apt-mark hold "$src" >/dev/null 2>&1; then echo "  Held again: $src"
+      else incomplete=1; echo "  NOT restored (package hold): $src"; fi
       continue
     elif [[ "$kind" == "DIR" ]]; then
       rmdir "$src" 2>/dev/null && echo "  Removed empty directory: $src"
       continue
     elif [[ "$kind" == "LINK" ]]; then
       mkdir -p "$(dirname "$src")" 2>/dev/null
-      ln -sfn "$dst" "$src" && echo "  Restored link: $src"
+      if ln -sfnT "$dst" "$src"; then echo "  Restored link: $src"
+      else incomplete=1; echo "  NOT restored (link): $src"; fi
       continue
     elif [[ "$kind" == "UNIT" ]]; then
       units+=("${lines[$i]}")   # after the files: the unit file itself may have to come back first
       continue
     elif [[ "$kind" == "FILE" && ! -e "$dst" ]]; then
+      incomplete=1
       echo "  NOT restored (copy is missing): $src"
       continue
     fi
     if [[ "$kind" == "FILE" ]]; then
+      if [[ -L "$src" || ( -d "$src" && ! -d "$dst" ) ]]; then
+        incomplete=1; echo "  NOT restored (path changed type): $src"; continue
+      fi
       mkdir -p "$(dirname "$src")" 2>/dev/null
       if [[ -d "$dst" ]]; then
         # Also when the directory still exists, e.g. because it held a file of your own
@@ -588,19 +604,22 @@ run_undo() {
         cp -a "$dst/." "$src/" 2>/dev/null
       else
         cp -a "$dst" "$src" 2>/dev/null
-      fi || { echo "  NOT restored (could not write): $src"; continue; }
-      chown "$owner" "$src" 2>/dev/null
-      chmod "$mode" "$src" 2>/dev/null
-      echo "  Restored: $src (mode $mode)"
+      fi || { incomplete=1; echo "  NOT restored (could not write): $src"; continue; }
+      if chown "$owner" "$src" 2>/dev/null && chmod "$mode" "$src" 2>/dev/null; then
+        echo "  Restored: $src (mode $mode)"
+      else incomplete=1; echo "  Content restored, check owner and permissions: $src"; fi
     elif [[ "$kind" == "CREATED" ]] && [[ -e "$src" || -L "$src" ]]; then
-      rm -f "$src"
-      echo "  Removed created file: $src"
+      if rm -f "$src"; then echo "  Removed created file: $src"
+      else incomplete=1; echo "  NOT removed: $src"; fi
+    elif [[ "$kind" != CREATED ]]; then
+      incomplete=1; echo "  Unrecognized undo record. Check the manifest."
     fi
   done
   grep -q '/etc/dconf/' "$man" && [[ -d /etc/dconf/db/local.d ]] && command -v dconf >/dev/null 2>&1 && dconf update 2>/dev/null
   if grep -q $'^FILE\t/etc/ufw/' "$man" && command -v ufw >/dev/null 2>&1; then
-    if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf; then ufw reload >/dev/null 2>&1; else ufw --force disable >/dev/null 2>&1; fi
-    echo "  Firewall (UFW) is back to its earlier state."
+    if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf; then ufw reload >/dev/null 2>&1; else ufw --force disable >/dev/null 2>&1; fi &&
+      echo "  Firewall (UFW) reloaded its earlier state." ||
+      { incomplete=1; echo "  Check the firewall manually. UFW did not restore its earlier state."; }
   fi
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
     systemctl daemon-reload >/dev/null 2>&1
@@ -617,24 +636,31 @@ run_undo() {
       fi
       [[ "$was_en" == enabled* || "$was_act" == active ]] || continue
       if ! unit_exists "$u"; then
+        incomplete=1
         echo "  NOT restored (the service is gone, probably its package was removed): $u"
         continue
       fi
       [[ "$was_en" == enabled* ]] && systemctl enable "$u" >/dev/null 2>&1
       [[ "$was_act" == active ]] && systemctl start "$u" >/dev/null 2>&1
       if [[ "$was_act" == active ]] && ! unit_active "$u"; then
+        incomplete=1
         echo "  NOT running again: $u (see 'journalctl -u $u')"
       elif [[ "$was_en" == enabled* ]] && ! unit_enabled "$u"; then
+        incomplete=1
         echo "  NOT back: $u does not start at boot any more (its package was probably removed: install it again)"
       else
         echo "  Service is back as it was: $u ($was_en, $was_act)"
       fi
     done
   fi
-  echo "Undo complete for $target_id. Reboot, or reload affected services (e.g., ssh, ufw, sysctl)."
+  if (( incomplete )); then
+    echo "Undo incomplete for $target_id. Review the failures and check access before rebooting." >&2
+  else
+    echo "Undo complete for $target_id. Check access, then reload affected services or reboot."
+  fi
   echo "Not undone: removed packages, changed group membership of deleted users, file capabilities and ACLs,"
   echo "  killed programs, services the run started, changes inside databases (MySQL), removed snaps and flatpaks."
-  exit 0
+  exit "$incomplete"
 }
 
 # -----------------------------------------------------------------------------
@@ -2813,16 +2839,132 @@ fetch_readme_url() {
   return 1
 }
 
+# --check-config FILE. ccp-freebsd.sh has the same functions, so change both
+CHECK_FILE="" CHECK_SEEN="" CHECK_BAD=0
+
+config_problem() { printf '%s\n' "$1" >&2; CHECK_BAD=1; }
+
+check_config_line() {
+  # check_config_line NUMBER LINE KEY: status 1 if the line has nothing to read.
+  # Messages have the line number and never the text, which could be a password
+  local n="$1" key="$3" val rest
+  val="${2#"${2%%[![:space:]]*}"}"
+  case "$val" in
+    ''|\#*) return 1 ;;
+    =*) config_problem "Line $n: no setting name before the ="; return 1 ;;
+    *=*) ;;
+    *) config_problem "Line $n: not in the form NAME=\"value\""; return 1 ;;
+  esac
+  case "$key" in
+    AUTHORIZED_ADMINS|AUTHORIZED_USERS|CRITICAL_SERVICES|REQUIRED_SOFTWARE|EXTRA_PORTS|NEW_PASSWORD|README) ;;
+    PROHIBITED_SOFTWARE|CUSTOM_GROUPS|CUSTOM_GROUP_ADDS|FTP_MODE|FTP_ANON_ROOT) ;;
+    *) config_problem "Line $n: unknown setting name"; return 1 ;;
+  esac
+  case " $CHECK_SEEN " in *" $key "*) config_problem "Line $n: $key is set more than once" ;; esac
+  CHECK_SEEN="$CHECK_SEEN $key"
+  val="${2#*=}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  case "$val" in
+    \"*)
+      rest="${val#\"}"
+      case "$rest" in *\"*) ;; *) config_problem "Line $n: the quote is not closed"; return 1 ;; esac
+      # The same closing quote as in load_config_file: the last one of a password, else the next one
+      if [[ "$key" == NEW_PASSWORD ]]; then
+        if [[ "$rest" == *\"[[:space:]]*\#*\"* ]]; then
+          config_problem "Line $n: ambiguous password comment. Put comments on a separate line."; return 1
+        fi
+        rest="${rest##*\"}"
+      else rest="${rest#*\"}"; fi
+      # After it only a comment or a remark in brackets, as in the example of ccp-freebsd.sh --help
+      case "$rest" in [[:space:]]*) rest=" ${rest#"${rest%%[![:space:]]*}"}" ;; esac
+      case "$rest" in ''|' '|' #'*|' ('*) ;; *) config_problem "Line $n: text after the closing quote"; return 1 ;; esac ;;
+    *)
+      rest="${val%%[[:space:]]\#*}"
+      if [[ "$key" == NEW_PASSWORD && "$rest" != "$val" ]]; then
+        config_problem "Line $n: use quotes around the password or put comments on a separate line."; return 1
+      fi
+      if [[ "$key" != NEW_PASSWORD && "$rest" == *\"* ]]; then config_problem "Line $n: a quote inside a value without quotes"; return 1; fi ;;
+  esac
+  [[ "$key" == README ]] || return 0
+  echo "Line $n: README is only for the FreeBSD script, it has no effect here."
+  return 1
+}
+
+check_config_words() {
+  # check_config_words SETTING LIST WHAT: the wrong word is not shown, a password can end up in the wrong line
+  local word n ok low high re='^[A-Za-z0-9_][A-Za-z0-9_.+:@/-]*$'
+  case "$1" in
+    AUTHORIZED_*) re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\$?$' ;;   # as in confirm_scenario_inputs
+    EXTRA_PORTS)  re='^([0-9]{1,5}(/(tcp|udp))?|[0-9]{1,5}:[0-9]{1,5}/(tcp|udp)|[Nn][Oo][Nn][Ee])$' ;;
+  esac
+  set -f
+  for word in $2; do
+    ok=1
+    [[ "$word" =~ $re ]] || ok=0
+    if [[ "${word,,}" == none && "$word" != "$2" ]]; then
+      config_problem "$1: none cannot be combined with other entries"; break
+    fi
+    if [[ "$1" == EXTRA_PORTS && $ok -eq 1 ]]; then
+      for n in ${word//[!0-9]/ }; do (( 10#$n >= 1 && 10#$n <= 65535 )) || ok=0; done
+      if [[ "$word" == *:* ]]; then
+        low=${word%%:*}; high=${word#*:}; high=${high%%/*}
+        (( 10#$low <= 10#$high )) || ok=0
+      fi
+    fi
+    [[ $ok -eq 1 ]] || { config_problem "$1: one word is not $3 (not shown here)"; break; }
+  done
+  set +f
+}
+
+show_config_list() {
+  # show_config_list LABEL SETTING LIST NONE: NONE is 1 if the file says "none"
+  local text="$3"
+  if [[ -z "$text" ]]; then
+    if [[ "$4" -eq 1 ]]; then text="none (written in the file)"
+    elif [[ " $CHECK_SEEN " == *" $2 "* ]]; then text="not known (empty)"
+    else text="not known (not in the file)"; fi
+  fi
+  printf '  %-18s %s\n' "$1" "$text"
+}
+
+check_config() {
+  # Reads the file as a real run does, shows the lists and ends. It writes nothing and needs no rights
+  load_config_file "$CHECK_FILE"
+  check_config_words AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" "a user name"
+  check_config_words AUTHORIZED_USERS "$AUTHORIZED_USERS" "a user name"
+  check_config_words CRITICAL_SERVICES "$CRITICAL_SERVICES" "a service name"
+  check_config_words REQUIRED_SOFTWARE "$REQUIRED_SOFTWARE" "a program name"
+  check_config_words EXTRA_PORTS "$EXTRA_PORTS" "a port like 8080/tcp or 6000:6010/udp"
+  [[ "${AUTHORIZED_ADMINS,,}" != none ]] || config_problem "AUTHORIZED_ADMINS: Linux would treat none as a login. Enter verified names or leave the list empty."
+  [[ $CHECK_BAD -eq 0 ]] || cli_error "The config file has mistakes, so its lists are not shown. Correct them and check again."
+  echo "The format of the config file is fine:"
+  show_config_list "Authorized admins:" AUTHORIZED_ADMINS "$AUTHORIZED_ADMINS" 0
+  show_config_list "Authorized users:" AUTHORIZED_USERS "$AUTHORIZED_USERS" "$README_USERS_NONE"
+  show_config_list "Critical services:" CRITICAL_SERVICES "$CRITICAL_SERVICES" "$README_SVC_NONE"
+  printf '  %-18s %s\n' "Required software:" "${REQUIRED_SOFTWARE:-none given}" "Custom ports:" "${EXTRA_PORTS:-none given}" \
+    "New password:" "$([[ -n "$NEW_PASSWORD" ]] && echo 'given (not shown)' || echo 'none given')"
+  echo "Only the format was checked. Compare every list with your README before you use the file."
+  exit 0
+}
+
 load_config_file() {
   local cfg="$1"
-  if [[ ! -r "$cfg" ]]; then
-    echo "Cannot read config file: $cfg" >&2
+  if [[ ! -f "$cfg" || ! -r "$cfg" ]]; then
+    echo "Cannot read config file: $cfg (it must be a regular file that you may read)" >&2
     exit 1
   fi
   # Parse safe KEY=VALUE lines only (never source untrusted shell code)
-  local key val raw
-  while IFS='=' read -r key val || [[ -n "$key" ]]; do   # also a last line without a newline
-    key="$(echo "$key" | xargs 2>/dev/null || true)"
+  local key val raw line n=0
+  while IFS= read -r line || [[ -n "$line" ]]; do   # also a last line without a newline
+    n=$((n + 1))
+    # Windows editors can put a byte order mark in front of the first line and a CR behind every line
+    [[ $n -eq 1 ]] && line="${line#$'\xef\xbb\xbf'}"
+    line="${line%$'\r'}"
+    key="${line%%=*}" val=""
+    [[ "$line" == *=* ]] && val="${line#*=}"
+    key=${key#"${key%%[![:space:]]*}"}
+    key=${key%"${key##*[![:space:]]}"}
+    if [[ "$MODE" == check-config ]]; then check_config_line "$n" "$line" "$key" || continue; fi
     [[ -z "$key" || "$key" == \#* ]] && continue
     raw="$val"
     # The value ends at the closing quote, or at a comment
@@ -2831,10 +2973,10 @@ load_config_file() {
     [[ "$key" == "NEW_PASSWORD" ]] && val="$(printf '%s' "$raw" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"(.*)"[^"]*$/\1/')"
     case "$key" in
       AUTHORIZED_ADMINS)   AUTHORIZED_ADMINS="$(normalize_list "$val")" ;;
-      AUTHORIZED_USERS)    AUTHORIZED_USERS="$(normalize_list "$val")"
+      AUTHORIZED_USERS)    AUTHORIZED_USERS="$(normalize_list "$val")"; README_USERS_NONE=0
                            [[ "${AUTHORIZED_USERS,,}" == "none" ]] && { AUTHORIZED_USERS=""; README_USERS_NONE=1; } ;;
       REQUIRED_SOFTWARE)   REQUIRED_SOFTWARE="$(normalize_list "$val")" ;;
-      CRITICAL_SERVICES)   CRITICAL_SERVICES="$(normalize_list "$val")"
+      CRITICAL_SERVICES)   CRITICAL_SERVICES="$(normalize_list "$val")"; README_SVC_NONE=0
                            [[ "${CRITICAL_SERVICES,,}" == "none" ]] && { CRITICAL_SERVICES=""; README_SVC_NONE=1; } ;;
       PROHIBITED_SOFTWARE) PROHIBITED_SOFTWARE="$(normalize_list "$val")" ;;
       CUSTOM_GROUPS)       CUSTOM_GROUPS="$(normalize_list "$val")" ;;
@@ -2842,7 +2984,8 @@ load_config_file() {
       FTP_MODE)            FTP_MODE="$val" ;;
       FTP_ANON_ROOT)       FTP_ANON_ROOT="$val" ;;
       NEW_PASSWORD)        NEW_PASSWORD="$val" ;;
-      EXTRA_PORTS)         EXTRA_PORTS="$(normalize_list "$val")" ;;
+      EXTRA_PORTS)         EXTRA_PORTS="$(normalize_list "$val")"
+                           if [[ "${EXTRA_PORTS,,}" == none ]]; then EXTRA_PORTS=""; fi ;;
     esac
   done < "$cfg"
   README_LOADED=1
@@ -2922,7 +3065,7 @@ read_readme_link() {   # a link to a page on the internet
 
 discover_readme() {
   local target="$README_ARG"
-  if [[ -n "$target" && ! "$target" =~ ^https?:// && ! -r "$target" ]]; then
+  if [[ -n "$target" && ! "$target" =~ ^https?:// && ! ( -f "$target" && -r "$target" ) ]]; then
     echo "Cannot read this README: $target" >&2
     exit 1
   fi
@@ -3213,7 +3356,7 @@ sec_users() {
       finding CRITICAL "The account '$u' (UID $uid, shell ${xshell:-/bin/sh}) is not in /etc/passwd, but in /var/lib/extrausers/passwd, and it can sign in."
       keep_by_readme "$u" "$u" && continue
       if ask_yes_no "Give '$u' the shell nologin and lock its password there?" destructive; then
-        backup_file /var/lib/extrausers/passwd; try_backup /var/lib/extrausers/shadow
+        backup_file /var/lib/extrausers/passwd; backup_file /var/lib/extrausers/shadow
         awk -F: -v OFS=: -v u="$u" '$1 == u {$7 = "/usr/sbin/nologin"} {print}' /var/lib/extrausers/passwd > /tmp/.xu.$$ && cat /tmp/.xu.$$ > /var/lib/extrausers/passwd || EDIT_ERR=1
         [[ -f /var/lib/extrausers/shadow ]] && { awk -F: -v OFS=: -v u="$u" '$1 == u && $2 !~ /^[!*]/ {$2 = "!" $2} {print}' /var/lib/extrausers/shadow > /tmp/.xu.$$ && cat /tmp/.xu.$$ > /var/lib/extrausers/shadow || EDIT_ERR=1; }
         rm -f /tmp/.xu.$$
@@ -8868,7 +9011,7 @@ sec_updates() {
     done
     if ask_yes_no "Unhold these packages (apt-mark unhold)?" "$hold_ask"; then
       if apt-mark unhold $held >/dev/null 2>&1; then
-        for hp in $held; do printf 'HOLD\t%s\t-\t-\t-\n' "$hp" >> "$MANIFEST"; done
+        for hp in $held; do write_manifest 'HOLD\t%s\t-\t-\t-\n' "$hp"; done
         finding FIXED "Unheld: $held"
       fi
     fi
@@ -9148,7 +9291,7 @@ sec_apparmor() {
       if ask_yes_no "Re-enable and enforce disabled AppArmor profile(s)?"; then
         for dl in "${dis_links[@]}"; do
           base="$(basename "$dl")"
-          [[ -L "$dl" ]] && printf 'LINK\t%s\t%s\t-\t-\n' "$dl" "$(readlink "$dl")" >> "$MANIFEST"
+          [[ -L "$dl" ]] && write_manifest 'LINK\t%s\t%s\t-\t-\n' "$dl" "$(readlink "$dl")"
           rm -f "$dl"
           if command -v apparmor_parser >/dev/null 2>&1; then
             try apparmor_parser -r "/etc/apparmor.d/$base"
@@ -9973,7 +10116,7 @@ run_sections() {
 
 interactive_menu() {
   echo ""
-  echo "${C_BLD}${C_CYN}cp-super-harden.sh v${SCRIPT_VERSION}${C_RST}"
+  echo "${C_BLD}${C_CYN}ccp-script.sh v${SCRIPT_VERSION}${C_RST}"
   echo "  1) Audit only (read-only scan, changes NOTHING)"
   echo "  2) Apply hardening (backs up every file, confirms risky actions)"
   echo "  3) Run specific sections only"
@@ -9985,14 +10128,18 @@ interactive_menu() {
     1) MODE="audit" ;;
     2) MODE="apply" ;;
     3)
-      MODE="apply"
       echo "Available sections:"
-      local entry id title _
+      local entry id title _ chosen=""
       for entry in "${SECTIONS[@]}"; do
         IFS='|' read -r id title _ <<< "$entry"
         printf '  %-12s %s\n' "$id" "$title"
       done
-      read -r -p "Enter comma-separated sections (e.g., users,passwords,ssh,backdoors): " ONLY_SECTIONS </dev/tty || exit 0
+      read -r -p "Enter comma-separated sections (e.g., users,passwords,ssh,backdoors): " chosen </dev/tty || exit 0
+      # An empty list would mean every section further on
+      [[ -n "${chosen//[[:space:]]/}" ]] || cli_error "No section chosen, so nothing was run."
+      ONLY_SECTIONS=""   # the list typed here replaces one given with --only
+      add_sections "$chosen"
+      MODE="apply"
       ;;
     4)
       ls -1 "$WORK_DIR/backups" 2>/dev/null || echo "(no backups found)"
@@ -10008,11 +10155,48 @@ show_help() {
   exit 0
 }
 
+# The option checks below exist in ccp-freebsd.sh too, so change both. tests/cli-options.sh runs the same cases on each.
+cli_error() { printf '%s\n' "$1" >&2; exit 1; }
+
+need_value() {
+  # need_value OPTION [VALUE] stops if the value is missing, blank or another option
+  case "${2:-}" in
+    -*) cli_error "$1 needs a value, not the option '$2' (try --help)" ;;
+    *[![:space:]]*) ;;
+    *) cli_error "$1 needs a value (try --help)" ;;
+  esac
+}
+
+set_mode() {
+  # A run is an audit, an apply or an undo. The last option must not win silently
+  [[ -z "$MODE" || "$MODE" == "$1" ]] || cli_error "--$MODE and --$1 cannot be used together (try --help)"
+  MODE="$1"
+}
+
+add_sections() {
+  # add_sections LIST adds each name to ONLY_SECTIONS once and stops at a name that SECTIONS does not have
+  local rest="$1" known="" entry part name names
+  for entry in "${SECTIONS[@]}"; do known+=" ${entry%%|*}"; done
+  rest="${rest%"${rest##*[![:space:]]}"}"
+  rest="${rest%,},"   # one comma at the end is fine, as in a list made with tr
+  while [[ -n "$rest" ]]; do
+    part="${rest%%,*}"; rest="${rest#*,}"
+    names=()
+    IFS=$' \t\r\n' read -r -d '' -a names <<< "$part" || true   # unlike an unquoted $part this never expands a *
+    (( ${#names[@]} )) || cli_error "The section list '$1' has an empty name (see --list)"
+    for name in "${names[@]}"; do
+      name="${name,,}"
+      in_list "$name" "$known" || cli_error "Unknown section: $name (see --list)"
+      in_list "$name" "$ONLY_SECTIONS" || ONLY_SECTIONS+="${ONLY_SECTIONS:+ }$name"
+    done
+  done
+}
+
 # -----------------------------------------------------------------------------
 # Main Entrypoint
 # -----------------------------------------------------------------------------
 main() {
-  if [[ -n "${CCP_CONTINUE:-}" && $EUID -eq 0 && -O "$CCP_CONTINUE" && "$CCP_CONTINUE" == "$WORK_DIR"/continue-* ]]; then
+  if [[ $# -eq 0 && -n "${CCP_CONTINUE:-}" && $EUID -eq 0 && -O "$CCP_CONTINUE" && "$CCP_CONTINUE" == "$WORK_DIR"/continue-* ]]; then
     # shellcheck disable=SC1090
     source "$CCP_CONTINUE"; rm -f -- "$CCP_CONTINUE"; unset CCP_CONTINUE
     setup_colors
@@ -10022,19 +10206,19 @@ main() {
     return
   fi
   while [[ $# -gt 0 ]]; do
-    if [[ "$1" =~ ^--(readme|config|only|undo)$ && $# -lt 2 ]]; then
-      echo "$1 needs a value (try --help)" >&2
-      exit 1
-    fi
+    case "$1" in --readme|--config|--check-config|--only|--undo) need_value "$@" ;; esac
     case "$1" in
-      --audit)     MODE="audit"; shift ;;
-      --apply)     MODE="apply"; shift ;;
+      --audit)     set_mode audit; shift ;;
+      --apply)     set_mode apply; shift ;;
       --yes|-y)    ASSUME_YES=1; shift ;;
       --no-color)  NO_COLOR=1; shift ;;
-      --readme)    README_ARG="${2:-}"; shift 2 ;;
-      --config)    CONFIG_FILE="${2:-}"; shift 2 ;;
-      --only)      ONLY_SECTIONS="${2:-}"; shift 2 ;;
-      --undo)      MODE="undo"; UNDO_ID="${2:-}"; shift 2 ;;
+      --readme)    [[ -z "$README_ARG" ]] || cli_error "--readme can be used only once"; README_ARG="$2"; shift 2 ;;
+      --config)    [[ -z "$CONFIG_FILE" ]] || cli_error "--config can be used only once"; CONFIG_FILE="$2"; shift 2 ;;
+      --check-config)
+        [[ -z "$CHECK_FILE" ]] || cli_error "--check-config can be used only once (try --help)"
+        set_mode check-config; CHECK_FILE="$2"; shift 2 ;;
+      --only)      add_sections "$2"; shift 2 ;;
+      --undo)      [[ -z "$UNDO_ID" ]] || cli_error "--undo can be used only once"; set_mode undo; UNDO_ID="$2"; shift 2 ;;
       --list)
         for entry in "${SECTIONS[@]}"; do
           IFS='|' read -r id title _ <<< "$entry"
@@ -10046,6 +10230,13 @@ main() {
       *)           echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
     esac
   done
+
+  if [[ "$MODE" == check-config || "$MODE" == undo ]]; then
+    [[ $ASSUME_YES -eq 0 && -z "$CONFIG_FILE$README_ARG$ONLY_SECTIONS" ]] ||
+      cli_error "--$MODE cannot be used with --config, --readme, --yes or --only (try --help)"
+    if [[ "$MODE" == check-config ]]; then check_config; fi
+    [[ "$UNDO_ID" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]] || cli_error "Not a valid run ID. Use the ID printed by the run."
+  fi
 
   setup_colors
   detect_os
