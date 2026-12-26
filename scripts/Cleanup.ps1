@@ -24,23 +24,26 @@
   It never offers a scoring engine, the README, forensics questions, or the
   services Windows or a domain controller needs.
 
-  UNDO: everything goes into a CP-Cleanup-<time> folder on the Desktop, with an
-  UNDO.txt of ready-to-paste commands. Files are MOVED there, not deleted.
-  Two things cannot be undone: uninstalled software, and picked files that
-  Defender blocks as malware (they are deleted, because nobody can move them).
+  Backups are under %LOCALAPPDATA%\CP-Cleanup-<time>. Keep them private.
+  Inspect UNDO.txt before using individual commands, newest first.
+  Selected files move to the backup folder. No running program is killed to
+  force a file move. A restore refuses to overwrite a replacement file.
+  Uninstalled software cannot be undone. A file that cannot be moved (Defender
+  blocks it, or it is in use) is reported as FAILED and left where it is: it is
+  never deleted. Let Defender deal with it, or review it by hand.
 
 .USAGE
-  Elevated PowerShell:
-    Set-ExecutionPolicy -Scope Process Bypass -Force
+  Elevated 64-bit PowerShell:
     .\Cleanup.ps1                          # preview, changes nothing
-    .\Cleanup.ps1 -Apply                   # asks before each change
+    .\Cleanup.ps1 -Apply                   # confirm each selection
     .\Cleanup.ps1 -Apply -Keep iis,ftp,wireshark,'C:\Shares\Training'
     .\Cleanup.ps1 -Apply -Only tasks,startup
   -Keep         what the README says must stay. A word protects services (rdp, iis, ftp, ssh,
                 sql, print, dhcp, dns, snmp, winrm ...), programs, tasks and shares whose name
                 contains it. A path or file name (with \ or .) also protects files.
+                "netcat" or "nc" protects the netcat names looked for in System32 and SysWOW64.
                 "anonymous" keeps anonymous FTP login on: some READMEs require it.
-  -Only         run only these areas
+  -Only         run only these areas. Leave it out to run them all: an empty -Only is an error
   -ScanMinutes  stop the file search after this long (default 6)
   -Force        run on Windows 10/11 anyway
 
@@ -60,7 +63,13 @@ param(
 $ErrorActionPreference = 'Continue'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (Run as administrator).' -ForegroundColor Red; exit 1 }
-$osInfo = Get-CimInstance Win32_OperatingSystem
+# Windows shows a 32-bit program SysWOW64 when it asks for System32, so the lists would be wrong
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    Write-Host 'This is a 32-bit PowerShell on 64-bit Windows. Nothing was changed. Open the 64-bit "Windows PowerShell" (not the one marked x86) as administrator and run this again.' -ForegroundColor Red
+    exit 1
+}
+$osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+if ($osInfo.ProductType -notin 1,2,3) { throw 'Could not determine Windows role. Nothing changed.' }
 $isDC   = ([int]$osInfo.ProductType -eq 2)
 if ([int]$osInfo.ProductType -eq 1 -and -not $Force) {
     Write-Host "This Cleanup.ps1 is the Windows Server 2022 version. This computer is $($osInfo.Caption), a workstation. Add -Force to run it anyway." -ForegroundColor Red
@@ -70,15 +79,21 @@ if ([int]$osInfo.ProductType -eq 1 -and -not $Force) {
 $areas = 'software', 'files', 'startup', 'tasks', 'services', 'shares', 'hosts', 'firewall', 'web', 'ssh', 'ftp'
 $Keep  = @($Keep -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Only  = @($Only -split '[,;\s]+' | Where-Object { $_ })
-$wrong = @($Only | Where-Object { $_ -notin $areas })
-if ($wrong.Count) { Write-Host "Unknown -Only area: $($wrong -join ', '). Use: $($areas -join ', ')" -ForegroundColor Red; exit 1 }
+# What is wrong with -Only, or ''. Typed but empty (-Only '' or -Only ',') must never mean "run everything".
+function Get-OnlyError([bool]$given, [string[]]$list) {
+    $list = @($list | Where-Object { $_ })
+    if ($given -and $list.Count -eq 0) { return "-Only is empty, so nothing was run. Leave -Only out to run every area, or use: $($areas -join ', ')" }
+    $wrong = @($list | Where-Object { $_ -notin $areas })
+    if ($wrong.Count) { return "Unknown -Only area: $($wrong -join ', '). Use: $($areas -join ', ')" }
+    return ''
+}
+$onlyError = Get-OnlyError ($PSBoundParameters.ContainsKey('Only')) $Only
+if ($onlyError) { Write-Host $onlyError -ForegroundColor Red; exit 1 }
 function Want([string]$area) { return ($Only.Count -eq 0 -or $Only -contains $area) }
 
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
-$desktop = [Environment]::GetFolderPath('Desktop')
-if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = Join-Path $env:PUBLIC 'Desktop' }
-$backup   = Join-Path $desktop "CP-Cleanup-$stamp"
-$undoFile = Join-Path $backup 'UNDO.txt'
+$backup = $null
+$undoFile = $null
 $script:logFile = $null
 $script:done = 0; $script:failed = 0; $script:found = 0; $script:ranThings = $false
 
@@ -87,7 +102,7 @@ $script:done = 0; $script:failed = 0; $script:found = 0; $script:ranThings = $fa
 $engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
 $engineSvcRx = '(?i)^(CCS ?Client|CSSClient|aeacus|phocus|magistrate|cyberpatriot.*|scoring[ _-]?(engine|client|service|server)?)$'
 # Never offered: the README, forensics questions, scoring files, and what these scripts wrote
-$neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
+$neverRx = [regex]'(?i)\\CP-(Audit|Backup|Cleanup|new-passwords|account-recovery)|^C:\\cp(\.zip$|\\)|\\[^\\]*(readme|forensic|scoring ?report)[^\\]*$'
 $shellRx  = '(?i)(^|\\)(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil|nc|nc64|ncat)(\.exe)?$'
 $badDirRx = '(?i)\\(Temp|PerfLogs)\\|\\Users\\Public\\|\\ProgramData\\[^\\]+\.(exe|com|scr)|\\AppData\\(Local|LocalLow|Roaming)\\[^\\]+\.(exe|com|scr)'
 $scriptRx = '(?i)\.(bat|cmd|ps1|vbs|vbe|js|jse|hta|wsf|scr)("|\s|$)'
@@ -109,6 +124,33 @@ function Get-KeepWord([string[]]$texts, [string[]]$aliases = @()) {
         if ($aliases -contains $word -or @($texts | Where-Object { $_ -and $_ -match "(?i)$rx" }).Count) { $script:keepUsed[$word] = $true; if (-not $first) { $first = $word } }
     }
     return $first
+}
+# The -Keep path or file name (a word with \ or .) that protects this file, or nothing
+function Get-KeepPath([string]$path) {
+    $first = $null
+    foreach ($k in $Keep) { if ($k -match '[\\.]' -and $path.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $script:keepUsed[$k] = $true; if (-not $first) { $first = $k } } }
+    if (-not $first -and [IO.Path]::GetFileName($path) -match '^(nc|nc64|ncat|netcat)\.exe$') {
+        $first = Get-KeepWord @([IO.Path]::GetFileName($path)) @('nc','netcat')
+    }
+    return $first
+}
+# Reject redirected paths even if a parent folder was replaced after preview.
+function Test-PlainPath([string]$path) {
+    try {
+        $item = [IO.Path]::GetFullPath($path)
+        while ($item) {
+            if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $item = [IO.Path]::GetDirectoryName($item)
+        }
+        return $true
+    } catch { return $false }
+}
+function Save-ConfigBackup([string]$source, [string]$dest) {
+    if (-not (Test-PlainPath $source) -or -not (Test-PlainPath ([IO.Path]::GetDirectoryName($dest)))) { throw "Cannot safely back up $source. Stopping before editing it." }
+    [IO.File]::Copy($source, $dest, $false)
+    $before = (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash
+    $after = (Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash
+    if (-not $before -or $before -ne $after) { throw "Could not verify backup of $source. Stopping before editing it." }
 }
 function New-Entry([string]$text, [bool]$bad, $data) { return [pscustomobject]@{ Text = $text; Bad = $bad; Data = $data } }
 
@@ -159,7 +201,12 @@ function Do-It([string]$cpWhat, [scriptblock]$cpAction, [scriptblock]$cpCheck, [
     if ($cpOk) {
         $script:done++
         Say "    done: $cpWhat" 'Green'
-        if ($cpUndo) { Add-Content -LiteralPath $undoFile -Value "# $cpWhat", $cpUndo, '' -Encoding UTF8 }
+        if ($cpUndo) {
+            # Untrusted display names can contain a newline. Keep the label a comment.
+            $label = $cpWhat -replace '[\r\n]+',' '
+            try { Add-Content -LiteralPath $undoFile -Value "# $label", $cpUndo, '' -Encoding UTF8 -ErrorAction Stop }
+            catch { throw "STOP. The change was made but its undo command could not be written. Check the backup in $backup before continuing. Review this command: $cpUndo" }
+        }
     } else {
         $script:failed++
         Say "    FAILED: $cpWhat$(if ($cpError) { " - $cpError" })" 'Red'
@@ -205,23 +252,55 @@ function Add-Leftover([string]$cmd) {
 function Get-UserHiveSids { return @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object { $_.PSChildName }) }
 function ConvertTo-RegPath([string]$p) { return ($p -replace '^Registry::', '' -replace '^HKLM:\\', 'HKEY_LOCAL_MACHINE\') }
 function Get-RegData([string]$key, [string]$name) { $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue; if ($k) { return $k.GetValue($name, $null) }; return $null }
+# Makes a NEW backup folder and returns its path. Any folder that is already there is left alone. Creating UNDO.txt with CreateNew
+# works for one run only, so two runs in the same second can never share a folder.
+function New-BackupFolder([string]$base) {
+    for ($n = 1; $n -le 50; $n++) {
+        $to = if ($n -eq 1) { $base } else { "$base-$n" }
+        if (Test-Path -LiteralPath $to) { continue }
+        $claim = Join-Path $to 'UNDO.txt'
+        try {
+            New-Item -ItemType Directory -Path $to -ErrorAction Stop | Out-Null
+            if (-not (Test-PlainPath $to)) { throw 'Unsafe backup path' }
+            ([IO.File]::Open($claim, [IO.FileMode]::CreateNew)).Dispose()
+            return $to
+        } catch { if (-not (Test-Path -LiteralPath $to) -or -not (Test-Path -LiteralPath $claim)) { throw "Could not make the backup folder $to, so nothing was changed: $($_.Exception.Message)" } }
+    }
+    throw "Could not find a free name for the backup folder $base, so nothing was changed."
+}
 
 Say "CyberPatriot Cleanup.ps1  $(if ($Apply) { '(APPLY: asks before every change)' } else { '(PREVIEW: nothing will change)' })" 'Cyan'
 if ($Keep.Count) { Say "Protected by -Keep: $($Keep -join ', ')" } else { Say 'No -Keep list given. Example: -Keep iis,ftp,wireshark   (whatever the README says must stay)' 'Yellow' }
 if ($Apply) {
     if ("$(Read-Host 'Have you answered the FORENSICS QUESTIONS and taken a snapshot? This can move the evidence. [y/N]')" -notmatch '^\s*(y|yes)\s*$') { Say 'Stopped. Nothing was changed.' 'Yellow'; exit 0 }
-    New-Item -ItemType Directory -Path $backup -Force -ErrorAction Stop | Out-Null
+    $dir = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($dir -notmatch '^[A-Za-z]:\\' -or [IO.DriveInfo]::new($dir.Substring(0,1)).DriveType -ne 'Fixed' -or -not (Test-PlainPath $dir)) {
+        throw 'Local AppData is unavailable or redirected. No changes made.'
+    }
+    $backup = New-BackupFolder (Join-Path $dir "CP-Cleanup-$stamp")
+    $undoFile = Join-Path $backup 'UNDO.txt'
     $script:logFile = Join-Path $backup 'cleanup-log.txt'
-    Set-Content -LiteralPath $undoFile -Value '# Paste a command into an elevated PowerShell to undo that change.', '' -Encoding UTF8
+    Set-Content -LiteralPath $undoFile -Value '# Inspect each command before using it. Restore in reverse order.', '' -Encoding UTF8 -ErrorAction Stop
+    Say "Private backup location: $backup" 'Cyan'
 }
 
 # ---------------------------------------------------------------- software
 # A program's whole folder goes to the backup folder, so a wrong pick can be put back
 function Move-FolderToBackup([string]$path, [string]$what) {
-    if (-not (Test-Path "$backup\folders")) { New-Item -ItemType Directory "$backup\folders" -Force | Out-Null }
-    $to = Join-Path "$backup\folders" "$(Split-Path $path -Leaf) $(Get-Date -Format HHmmss)"
-    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$path\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Do-It $what { Move-Item -LiteralPath $path -Destination $to -Force -ErrorAction Stop } { -not (Test-Path -LiteralPath $path) } "Move-Item -LiteralPath $(Q $to) -Destination $(Q $path)"
+    if (-not (Test-PlainPath $path) -or (Get-KeepPath $path)) { Say "    SKIPPED protected or redirected folder: $path" 'Yellow'; return }
+    $prefix = $path.TrimEnd('\') + '\'
+    foreach ($protected in $Keep) {
+        if ($protected.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $script:keepUsed[$protected] = $true
+            Say "    SKIPPED folder containing a protected path: $path" 'Yellow'; return
+        }
+    }
+    $folder = Join-Path $backup 'folders'
+    [void][IO.Directory]::CreateDirectory($folder)
+    if (-not (Test-PlainPath $folder)) { throw 'Unsafe backup folder.' }
+    $name = Join-Path $folder "$(Split-Path $path -Leaf) $(Get-Date -Format HHmmss)"
+    $to = $name; for ($n = 2; Test-Path -LiteralPath $to; $n++) { $to = "$name-$n" }
+    Do-It $what { [IO.Directory]::Move($path,$to) } { [IO.Directory]::Exists($to) -and -not (Test-Path -LiteralPath $path) } "[IO.Directory]::Move($(Q $to), $(Q $path))"
 }
 function Get-Programs {
     $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
@@ -318,26 +397,47 @@ if (Want 'software') {
 }
 
 # ---------------------------------------------------------------- files
-$script:moved = 0; $script:fileNo = 0
+$script:moved = 0; $script:fileNo = 0; $script:movedTo = ''
+function Move-NoReplace([string]$from, [string]$to) { [IO.File]::Move($from, $to) }   # an error if $to exists: it never overwrites
 function Move-ToBackup([string]$path) {
+    $script:movedTo = ''   # set only after a real move, so a failed one never gets an undo command
     # Moved, not deleted: a wrong pick can be put back. The new name has no useful extension, so nothing runs by accident.
-    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $path })) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+    if (-not (Test-PlainPath $path) -or (Get-KeepPath $path) -or $path -match $engineRx -or $neverRx.IsMatch($path)) {
+        throw "NOT moved. Protected, missing or redirected path: $path"
+    }
     $dir = Join-Path $backup 'files'
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [void][IO.Directory]::CreateDirectory($dir)
+    if (-not (Test-PlainPath $dir)) { throw 'Unsafe backup folder.' }
     $script:fileNo++
     $dest = Join-Path $dir ('{0:0000}.removed' -f $script:fileNo)
     $info = New-Object IO.FileInfo $path
     $row = [pscustomobject]@{ MovedTo = $dest; OriginalPath = $path; Bytes = $info.Length; Modified = $info.LastWriteTime
                               SHA256 = $(if ($info.Length -lt 500MB) { (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash } else { 'skipped (large file)' }) }
-    try { Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop }
+    # Record the original path first so an interruption after Move cannot
+    # separate a numbered backup from its name. Only ever create a new file.
+    $receipt = "$dest.origin"
+    $record = [IO.File]::Open($receipt,'CreateNew','Write','None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($path)
+        $record.Write($bytes,0,$bytes.Length)
+        $record.Flush($true)
+    } finally { $record.Dispose() }
+    try { Move-NoReplace $path $dest }
     catch {
-        # Defender lets nobody copy or move a file it knows as malware, but the file can be deleted (Chocolate Factory: netcat)
-        if ($_.Exception.Message -notmatch 'virus|unwanted software') { throw }
-        Remove-Item -LiteralPath $path -Force -ErrorAction Stop; Set-Content -LiteralPath $dest -Value "Deleted, because Windows Defender blocks it as malware: $path" -Encoding UTF8; $row.SHA256 = 'deleted: Defender knows it as malware'
-        Say "    Defender blocks $path as malware, so it is deleted instead of moved" 'Yellow'
+        # Defender lets nobody move a file it knows as malware (Chocolate Factory: netcat). Never delete it instead: that has no undo.
+        $why = $_.Exception.GetBaseException().Message
+        if (-not (Test-Path -LiteralPath $dest) -or (Test-Path -LiteralPath $path)) {
+            Remove-Item -LiteralPath $receipt -ErrorAction SilentlyContinue
+        }
+        if ($why -match 'virus|unwanted software') { throw "Defender blocks this file. It was NOT moved and NOT deleted by this script. Look in Windows Security > Protection history, or review it by hand. ($why)" }
+        throw "NOT moved and NOT deleted. Review it by hand. ($why)"
     }
+    if (-not [IO.File]::Exists($dest)) { throw "Could not verify the move. Check the original and $dest." }
+    if (Test-Path -LiteralPath $path) { throw "the original could not be removed and is still there. A copy is in $dest" }
+    $script:movedTo = $dest
     $script:moved++
-    $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8
+    try { $row | Export-Csv -LiteralPath (Join-Path $backup 'moved-files.csv') -Append -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
+    catch { Say "    Could not update moved-files.csv. The original path is in $receipt." 'Yellow' }
 }
 # Turns found files into list entries. A folder with more than 25 matches becomes ONE entry, so a music collection is one pick
 # and a developer tool with thousands of archives is one line instead of thousands.
@@ -377,8 +477,35 @@ function Get-NoteProblem([string]$path) {
 function Remove-PickedFiles($picked) {
     foreach ($it in @($picked | Where-Object { $_ })) { foreach ($file in @($it.Data)) {   # @($null) would be one empty item
         $next = Join-Path (Join-Path $backup 'files') ('{0:0000}.removed' -f ($script:fileNo + 1))
-        Do-It "moved $file" { Move-ToBackup $file } { -not (Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath $next) } "Move-Item -LiteralPath $(Q $next) -Destination $(Q $file) -Force"
+        # The undo command refuses to overwrite a newer file in the old place
+        Do-It "moved $file" { Move-ToBackup $file } { $script:movedTo -eq $next -and -not (Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath $next) } "[IO.File]::Move($(Q $next), $(Q $file))"
     } }
+}
+# The file search skips C:\Windows, so a netcat copied straight into System32 or SysWOW64 would be missed. This looks for four exact
+# names directly in those two folders and nowhere below them. A name proves nothing, so these are always [?], never [!].
+function Get-WindowsNetcat([string]$winDir) {
+    if (-not $winDir) { return }
+    $link = [IO.FileAttributes]::ReparsePoint
+    foreach ($sub in 'System32', 'SysWOW64') {
+        $dir = Join-Path $winDir $sub
+        if (-not [IO.Directory]::Exists($dir)) { continue }   # 32-bit Windows has no SysWOW64
+        $isLink = $true
+        try { $isLink = ([IO.File]::GetAttributes($winDir) -band $link) -ne 0 -or ([IO.File]::GetAttributes($dir) -band $link) -ne 0 } catch { }
+        if ($isLink) { Say "    NOT checked for netcat: $dir is a link or cannot be read" 'Yellow'; continue }
+        foreach ($name in 'nc.exe', 'nc64.exe', 'ncat.exe', 'netcat.exe') {
+            try {
+                foreach ($f in [IO.Directory]::GetFiles($dir, $name)) {
+                    if ([IO.Path]::GetFileName($f) -ne $name) { continue }   # a short 8.3 name can match another file
+                    if ($f -match $engineRx -or $neverRx.IsMatch($f)) { continue }
+                    if (([IO.File]::GetAttributes($f) -band $link) -ne 0) { Say "    left alone: $f is a link" 'DarkGray'; continue }
+                    $word = Get-KeepPath $f
+                    if ($word) { Say "    keep: $f  (-Keep $word)" 'DarkGray'; continue }
+                    if (Test-Signed $f '(^|, )O=Microsoft Corporation(,|$)') { continue }
+                    [pscustomobject]@{ Path = $f; Size = (New-Object IO.FileInfo $f).Length; Bad = $false; Note = '   (netcat name in a Windows folder, no valid Microsoft signature: check the README, the forensics questions and what starts it before you pick it)' }
+                }
+            } catch { Say "    NOT checked: $dir\$name - $($_.Exception.Message)" 'Yellow' }
+        }
+    }
 }
 if (Want 'files') {
     Step "FILES: searching (stops after $ScanMinutes minutes)"
@@ -405,14 +532,13 @@ if (Want 'files') {
                 $scanned++
                 $name = [IO.Path]::GetFileName($f)
                 $kind = if ($toolRx.IsMatch($name)) { 'tool' } elseif ($credRx.IsMatch($name)) { 'cred' } elseif ($mediaRx.IsMatch($name)) { 'media' } elseif ($otherRx.IsMatch($name)) { 'other' } else { '' }
-                $found = ''; if ((-not $kind -or $kind -eq 'other') -and $noteRx.IsMatch($f)) { $found = Get-NoteProblem $f; if ($found) { $kind = 'other' } }
+                $problem = ''; if ((-not $kind -or $kind -eq 'other') -and $noteRx.IsMatch($f)) { $problem = Get-NoteProblem $f; if ($problem) { $kind = 'other' } }   # not $found: that is the counter for the last message
                 if (-not $kind -or $f -match $engineRx -or $neverRx.IsMatch($f)) { continue }
                 $quiet = $quietRx.IsMatch($f)
                 if ($kind -eq 'tool' -and $progRx.IsMatch($f)) { $inPrograms += $f; continue }
                 if ($quiet -and ($kind -eq 'other' -or ($kind -eq 'media' -and -not $songRx.IsMatch($name)))) { continue }
                 $note = if ($quiet) { '   (in a program folder: it may belong to a program)' } else { '' }
-                $word = $null
-                foreach ($k in $Keep) { if ($k -match '[\\.]' -and $f.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $word = $k; $script:keepUsed[$k] = $true } }
+                $word = Get-KeepPath $f
                 if ($word) { Say "    keep: $f  (-Keep $word)" 'DarkGray'; continue }
                 $size = (New-Object IO.FileInfo $f).Length
                 if ($name -match '^(?i)(sam|system|security)$' -and $size -lt 16KB) { continue }   # a registry hive is never this small
@@ -421,7 +547,7 @@ if (Want 'files') {
                               $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $ms); Note = $(if ($ms) { '   (genuine Microsoft Sysinternals tool: does the README allow it?)' } else { '' }) } }
                     'cred'  { $tools += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet); Note = "   (copied database, registry hive or login ticket)$note" } }
                     'media' { $media += [pscustomobject]@{ Path = $f; Size = $size; Bad = (-not $quiet -and $name -notmatch '(?i)\.(wav|ogg)$'); Note = $note } }   # programs ship .wav and .ogg sounds
-                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = ($found -like '*card*'); Note = $(if ($found) { "   ($found)" } else { '' }) } }
+                    'other' { $other += [pscustomobject]@{ Path = $f; Size = $size; Bad = ($problem -like '*card*'); Note = $(if ($problem) { "   ($problem)" } else { '' }) } }
                 }
             }
             if ($dir -eq 'C:\') { continue }
@@ -431,10 +557,13 @@ if (Want 'files') {
             }
         } catch { }   # access denied or path too long: skip that folder
     }
-    Say ("    checked {0:N0} files in {1:N0} seconds (inside C:\Windows only the Temp folder)" -f $scanned, $clock.Elapsed.TotalSeconds)
+    $winTools = @(Get-WindowsNetcat ([Environment]::GetFolderPath('Windows')))
+    Say ("    searched {0:N0} files in {1:N0} seconds. Inside C:\Windows: only the Temp folder, and four netcat names directly in System32 and SysWOW64" -f $scanned, $clock.Elapsed.TotalSeconds)
     if (-not $complete) { Say "    STOPPED EARLY: not every folder was searched. Run again with -Only files -ScanMinutes 20, or use Everything (voidtools)." 'Yellow' }
+    $keptWeb = 0
     foreach ($w in 'C:\inetpub', 'C:\xampp\htdocs', 'C:\wamp64\www', 'C:\nginx\html', 'C:\Apache24\htdocs' | Where-Object { Test-Path $_ }) {
         foreach ($f in Get-ChildItem $w -Recurse -File -Include *.php, *.asp, *.aspx, *.ashx, *.jsp -Force -ErrorAction SilentlyContinue) {
+            if ((Get-KeepPath $f.FullName) -or $f.FullName -match $engineRx -or $neverRx.IsMatch($f.FullName) -or -not (Test-PlainPath $f.FullName)) { $keptWeb++; continue }
             $txt = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
             if ($txt -match 'phpinfo\s*\(') { $tools += [pscustomobject]@{ Path = $f.FullName; Size = $f.Length; Bad = $true; Note = '   (phpinfo page)' } }
             elseif ($txt -match '(eval\s*\(|shell_exec|passthru|cmd\.exe|Process\.Start|ProcessStartInfo|WScript\.Shell)') {
@@ -443,8 +572,11 @@ if (Want 'files') {
             }
         }
     }
+    if ($keptWeb) { Say "    keep: $keptWeb web file(s) not checked, because -Keep protects them" 'DarkGray' }
     Say ''; Say '  Hacking tools, copied databases, web shells'
     Remove-PickedFiles (Pick @(Group-Files $tools) 'Remove')
+    Say ''; Say '  Netcat names directly in System32 and SysWOW64 (the name alone proves nothing: check each one)'
+    Remove-PickedFiles (Pick @(Group-Files $winTools) 'Remove')
     if ($inPrograms.Count) { Say '    Found in Program Files (uninstall the program instead of deleting its files):' 'Yellow'; foreach ($f in $inPrograms | Select-Object -First 15) { Say "         $f" 'Yellow' } }
     # Copied there by hand, so Settings > Apps does not know them (Chocolate Factory: the coin miner XMRig)
     $owned = @(Get-Programs | ForEach-Object { "$($_.Folder) $($_.Uninstall) $($_.Quiet)" })
@@ -500,6 +632,7 @@ if (Want 'startup') {
     }
     # PowerShell profiles run every time somebody opens PowerShell
     foreach ($f in @(Get-Item "$env:windir\System32\WindowsPowerShell\v1.0\*profile.ps1", "$env:windir\SysWOW64\WindowsPowerShell\v1.0\*profile.ps1", 'C:\Users\*\Documents\WindowsPowerShell\*profile.ps1', 'C:\Users\*\Documents\PowerShell\*profile.ps1' -Force -ErrorAction SilentlyContinue)) {
+        if ((Get-KeepPath $f.FullName) -or $f.FullName -match $engineRx -or $neverRx.IsMatch($f.FullName) -or -not (Test-PlainPath $f.FullName)) { continue }
         $txt = [string](Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue)
         $bad = $f.FullName -like "$env:windir\*" -or $txt -match '(?i)\b(iex|invoke-expression|start-process|downloadstring|downloadfile|new-localuser|add-localgroupmember|schtasks|register-scheduledtask|set-mppreference|add-mppreference|frombase64string|reg(\.exe)?\s+add|net1?(\.exe)?\s+(user|localgroup))\b|function\s+(global:)?(get|set|new|remove|stop|start)-'
         $list += New-Entry "PowerShell profile (runs whenever PowerShell opens): $($f.FullName)" $bad @{ Kind = 'file'; Path = $f.FullName; Cmd = $f.FullName; Show = $true }
@@ -513,7 +646,7 @@ if (Want 'startup') {
         $regKey = ConvertTo-RegPath $key; $r++
         $regFile = Join-Path $backup ("startup-$r.reg")
         reg.exe export $regKey $regFile /y 2>&1 | Out-Null
-        if (-not (Test-Path $regFile)) { Say "    SKIPPED $($it.Text): could not back up $regKey" 'Red'; $script:failed++; continue }
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $regFile -PathType Leaf) -or -not ([IO.FileInfo]$regFile).Length) { Say "    SKIPPED $($it.Text): could not back up $regKey" 'Red'; $script:failed++; continue }
         if ($e.Kind -eq 'winlogon') {
             Do-It "Winlogon $($e.Name) = $($e.Default)" { Set-ItemProperty -LiteralPath $wl -Name $e.Name -Value $e.Default -Type String -ErrorAction Stop } { (Get-RegData $wl $e.Name) -eq $e.Default } "Set-ItemProperty -LiteralPath $(Q $wl) -Name $($e.Name) -Value $(Q $e.Old) -Type String"
         } else {
@@ -562,7 +695,7 @@ if (Want 'tasks') {
         $t = $it.Data.Task; $x++; $before = $script:done
         $tn = $t.TaskName; $tp = $t.TaskPath
         $xml = Join-Path $backup "task-$x.xml"
-        try { Export-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Set-Content -LiteralPath $xml -Encoding Unicode } catch { Say "    SKIPPED ${tp}${tn}: could not back it up - $($_.Exception.Message)" 'Red'; $script:failed++; continue }
+        try { Export-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction Stop | Set-Content -LiteralPath $xml -Encoding Unicode -ErrorAction Stop; if (-not ([IO.FileInfo]$xml).Length) { throw 'Empty task backup' } } catch { Say "    SKIPPED ${tp}${tn}: could not back it up - $($_.Exception.Message)" 'Red'; $script:failed++; continue }
         Do-It "deleted task $tp$tn" { Stop-ScheduledTask -TaskName $tn -TaskPath $tp -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $tn -TaskPath $tp -Confirm:$false -ErrorAction Stop } `
               { -not (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $tn -and $_.TaskPath -eq $tp }) } "Register-ScheduledTask -TaskName $(Q $tn) -TaskPath $(Q $tp) -Xml (Get-Content -LiteralPath $(Q $xml) -Raw) -Force"
         if ($script:done -gt $before) { $script:ranThings = $true; Add-Leftover $it.Data.Cmd }
@@ -601,7 +734,7 @@ if (Want 'startup') {
 }
 if ($script:leftover.Count) {
     Step 'LEFTOVERS: the programs those startup entries and tasks were running'
-    Remove-PickedFiles (Pick @($script:leftover | Where-Object { (Test-Path -LiteralPath $_) -and -not (Get-KeepWord @($_)) } | ForEach-Object { New-Entry ("{0,9:N0} KB  {1}" -f ((New-Object IO.FileInfo $_).Length / 1KB), $_) $true $_ }) 'Remove')
+    Remove-PickedFiles (Pick @($script:leftover | Where-Object { (Test-Path -LiteralPath $_) -and -not (Get-KeepPath $_) -and -not (Get-KeepWord @($_)) } | ForEach-Object { New-Entry ("{0,9:N0} KB  {1}" -f ((New-Object IO.FileInfo $_).Length / 1KB), $_) $true $_ }) 'Remove')
 }
 
 # ---------------------------------------------------------------- services
@@ -753,7 +886,7 @@ if (Want 'hosts') {
     }
     if ($list.Count -gt 25) { $rest = @($list | Where-Object { -not $_.Bad }); $list = @($list | Where-Object { $_.Bad }); if ($rest.Count) { $list += New-Entry "ALL $($rest.Count) other entries, such as $($rest[0].Text)   (a long list is often a blocklist against ads, which is fine)" $false @($rest | ForEach-Object { $_.Data }) } }
     $picked = @(Pick $list 'Remove')
-    if ($picked.Count) { Copy-Item -LiteralPath $hostsFile -Destination (Join-Path $backup 'hosts') -Force }
+    if ($picked.Count) { Save-ConfigBackup $hostsFile (Join-Path $backup 'hosts') }
     foreach ($it in $picked) {
         $drop = @($it.Data); $short = ($it.Text -split '   ')[0]
         Do-It "removed from the hosts file: $short" {
@@ -901,7 +1034,7 @@ if (Want 'ssh') {
         if ($it.Data.Fix -eq 'key') {
             Do-It "removed the SSH key '$($it.Data.Label)'" { [IO.File]::WriteAllLines($f, [string[]]@(Get-Content -LiteralPath $f | Where-Object { $_ -ne $old })) } { @(Get-Content -LiteralPath $f | Where-Object { $_ -eq $old }).Count -eq 0 } "Add-Content -LiteralPath $(Q $f) -Value $(Q $old)"
         } elseif ($it.Data.Fix -eq 'banner') {
-            $keepB = Join-Path $backup 'ssh-banner-before.txt'; Copy-Item -LiteralPath $f -Destination $keepB -Force
+            $keepB = Join-Path $backup 'ssh-banner-before.txt'; Save-ConfigBackup $f $keepB
             Do-It "SSH welcome text: neutral text in $f" { [IO.File]::WriteAllLines($f, [string[]]('This computer is for authorized use only.', 'Activity may be monitored and recorded.')) } { "$(Get-Content -LiteralPath $f -Raw)" -like 'This computer is for authorized use only*' } "Copy-Item -LiteralPath $(Q $keepB) -Destination $(Q $f) -Force"
         } elseif ($it.Data.Fix -eq 'acl') {
             $was = (Get-Item -LiteralPath $f).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $safe = 'D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)'
@@ -940,7 +1073,7 @@ if (Want 'ftp') {
         }
         $picked = @(Pick $list 'Fix')
         $config = "$env:windir\System32\inetsrv\config\applicationHost.config"
-        if ($picked.Count) { Copy-Item -LiteralPath $config -Destination (Join-Path $backup 'applicationHost.config') -Force }
+        if ($picked.Count) { Save-ConfigBackup $config (Join-Path $backup 'applicationHost.config') }
         # Each undo reverses only its own setting. The copy of applicationHost.config is a last resort: it would also undo later IIS fixes.
         $load = 'Import-Module WebAdministration; '
         $sslNumber = @{ 'SslAllow' = 0; 'SslRequire' = 1; 'SslRequireCredentialsOnly' = 2; 'SslDeny' = 2 }
@@ -978,7 +1111,7 @@ if (Want 'ftp') {
                    try { [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false)) } finally { if ($on) { Start-Service filezilla-server -ErrorAction Stop; Start-Sleep -Seconds 3 } }
                    if ($on -and "$((Get-Service filezilla-server).Status)" -ne 'Running') { throw 'FileZilla Server does not run any more' } }
         foreach ($it in @(Pick $list 'Fix')) {
-            $f = $it.Data.File; $old = $it.Data.Old; $nw = $it.Data.New; $keepF = Join-Path $backup "filezilla-$(Get-Date -Format HHmmssfff)-$(Split-Path $f -Leaf)"; Copy-Item -LiteralPath $f -Destination $keepF -Force
+            $f = $it.Data.File; $old = $it.Data.Old; $nw = $it.Data.New; $keepF = Join-Path $backup "filezilla-$([guid]::NewGuid().ToString('N'))-$(Split-Path $f -Leaf)"; Save-ConfigBackup $f $keepF
             Do-It "FileZilla Server: $($it.Data.What)" {
                 $t = [IO.File]::ReadAllText($f); $t2 = $t.Replace($old, $nw); [void][xml]$t2
                 try { & $setFz $f $t2 } catch { $e = $_.Exception.Message; & $setFz $f $t; throw "old settings put back: $e" }
@@ -992,7 +1125,7 @@ Step 'Finish'
 if ($Apply) {
     Say "  $script:done change(s) made, $script:failed failed." 'Cyan'
     Say "  Log, backups and UNDO.txt: $backup" 'Cyan'
-    if ($script:moved) { Say "  $script:moved file(s) were moved to $backup\files, not deleted. When the score looks right, delete that folder." 'Yellow' }
+    if ($script:moved) { Say "  $script:moved file(s) moved to $backup\files. Keep each .origin file with the matching .removed file until recovery is no longer needed." 'Yellow' }
     if ($script:ranThings) { Say '  You removed a task or service that ran by itself. It may have switched settings back (firewall, Defender), so run Harden.ps1 once more.' 'Yellow' }
     Say '  Check the score report now. If points went DOWN, open UNDO.txt and undo the last changes.' 'Cyan'
 } else {

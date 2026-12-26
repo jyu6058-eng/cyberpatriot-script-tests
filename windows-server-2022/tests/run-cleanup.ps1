@@ -72,7 +72,7 @@ Set-Content out\cleanup-preview-asked.txt $global:CiAsked
 Save-State out\clean-1-preview.txt
 & $script -Apply -Keep $keep -ScanMinutes 5 6>&1 | Tee-Object -FilePath out\cleanup-apply.txt
 Save-State out\clean-2-apply.txt
-$undo = Get-ChildItem $desk -Filter 'CP-Cleanup-*' -Directory | Sort-Object Name | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
+$undo = Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('LocalApplicationData')) -Filter 'CP-Cleanup-*' -Directory | Sort-Object CreationTimeUtc | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
 $cmds = @(Get-Content -LiteralPath $undo -Encoding UTF8 | Where-Object { $_.Trim() -and $_ -notmatch '^#' })
 [array]::Reverse($cmds)   # newest change first
 $cmds | ForEach-Object { "> $_"; try { & ([scriptblock]::Create($_)) 2>&1 | Out-String } catch { "UNDO ERROR: $($_.Exception.Message)" } } | Tee-Object -FilePath out\cleanup-undo.txt

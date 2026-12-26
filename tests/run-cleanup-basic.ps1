@@ -6,7 +6,7 @@ $script:bad = 0; $rows = New-Object System.Collections.Generic.List[string]
 function Rec([string]$what, [bool]$ok, [string]$note = '') { if (-not $ok) { $script:bad++ }; $l = '{0,-4}  {1}  {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $what, $note; $rows.Add($l); Write-Host $l }
 function Has($text, [string]$rx) { return [bool]@($text | Where-Object { $_ -match $rx }).Count }
 $os = Get-CimInstance Win32_OperatingSystem; $ws = [int]$os.ProductType -eq 1
-$desk = [Environment]::GetFolderPath('Desktop'); if (-not $desk -or -not (Test-Path $desk)) { $desk = "$env:PUBLIC\Desktop" }
+$backupRoot = [Environment]::GetFolderPath('LocalApplicationData')
 $hosts = "$env:windir\System32\drivers\etc\hosts"; $run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 function State { @(Get-Content $hosts) + @("rule $((Get-NetFirewallRule -DisplayName 'CP Test Everything').Enabled)", "run $((Get-ItemProperty $run -ErrorAction SilentlyContinue).CPFakeRun)") }
 
@@ -28,7 +28,7 @@ $errs = @($Error | ForEach-Object { "$_" } | Where-Object { $_ -match 'is not re
 $p = @(Get-Content out\cleanup-basic-preview.txt); .\tests\snapshot.ps1 -Out out\cleanup-snap1.txt
 Rec 'Preview goes through all areas to the end' ((Has $p 'Preview only: \d+ item') -and @($p -match '^== ').Count -ge 11) "$(@($p -match '^== ').Count) areas"
 Rec 'Preview has no script errors' ($errs.Count -eq 0) ($errs -join ' | ')
-Rec 'Preview changes nothing' (-not (Compare-Object $s0 @(State)) -and -not (Compare-Object (Get-Content out\cleanup-snap0.txt) (Get-Content out\cleanup-snap1.txt)) -and -not (Test-Path "$desk\CP-Cleanup-*"))
+Rec 'Preview changes nothing' (-not (Compare-Object $s0 @(State)) -and -not (Compare-Object (Get-Content out\cleanup-snap0.txt) (Get-Content out\cleanup-snap1.txt)) -and -not (Test-Path "$backupRoot\CP-Cleanup-*"))
 Rec 'Preview flags the three planted things' ((Has $p '\[!\] 127\.0\.0\.1\s+download\.mozilla\.org') -and (Has $p '\[!\] CP Test Everything') -and (Has $p '\[[!?]\] .*cpfake\.bat'))
 
 function global:Read-Host { param([string]$Prompt)
@@ -38,7 +38,7 @@ function global:Read-Host { param([string]$Prompt)
 Remove-Item function:global:Read-Host -ErrorAction SilentlyContinue
 $s2 = @(State)
 Rec 'Apply fixes the three planted things' (-not (Has $s2 'download\.mozilla') -and ($s2 -contains 'rule False') -and ($s2 -contains 'run '))
-$undo = Get-ChildItem $desk -Filter 'CP-Cleanup-*' -Directory | Sort-Object Name | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
+$undo = Get-ChildItem -LiteralPath $backupRoot -Filter 'CP-Cleanup-*' -Directory | Sort-Object CreationTimeUtc | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'UNDO.txt' }
 $cmds = @(Get-Content -LiteralPath $undo -Encoding UTF8 | Where-Object { $_.Trim() -and $_ -notmatch '^#' }); [array]::Reverse($cmds)
 foreach ($c in $cmds) { try { & ([scriptblock]::Create($c)) 2>&1 | Out-Null } catch { "UNDO ERROR: $($_.Exception.Message)" } }
 $s3 = @(State); Rec 'UNDO.txt puts them back' ((Has $s3 'download\.mozilla') -and ($s3 -contains 'rule True') -and (Has $s3 '^run .*cpfake')) "$($cmds.Count) commands"

@@ -209,12 +209,31 @@ if (Planted 'user-mlee-notadmin')  { Rec 'Users.ps1' 'README admin "mlee" made a
 if (Planted 'user-carol-disabled') { Rec 'Users.ps1' 'Authorized user "carol" enabled' ([bool](U 'carol').Enabled) }
 Rec 'Users.ps1' 'Missing user "bwong" created' ([bool](U 'bwong'))
 Rec 'Users.ps1' "Current user $env:USERNAME still enabled and admin" ([bool](U $env:USERNAME).Enabled -and ($admins -contains $env:USERNAME))
-$pwFile = Get-ChildItem ([Environment]::GetFolderPath('Desktop')) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($pwFile) {
-    $names = @(Get-Content $pwFile.FullName | ForEach-Object { ($_ -split "`t")[0] })
-    $okNames = ($names -contains 'mlee') -and ($names -contains 'akim') -and ($names -contains 'carol') -and (@($names | Where-Object { $_ -eq 'bwong' }).Count -eq 1) -and ($names -notcontains $env:USERNAME)
-    Rec 'Users.ps1' 'Password file: each user once, current user excluded' $okNames ($names -join ', ')
-} else { Rec 'Users.ps1' 'Password file written to Desktop' $false }
+$legacy = @(foreach ($folder in 'Desktop','CommonDesktopDirectory') {
+    Get-ChildItem -LiteralPath ([Environment]::GetFolderPath($folder)) -Filter 'CP-new-passwords-*.txt' -ErrorAction SilentlyContinue
+})
+Rec 'Users.ps1' 'No plaintext password list on either desktop' ($legacy.Count -eq 0)
+# The clean CI image should have exactly one nonempty journal. Never print
+# records or copy the file to the uploaded test output.
+$journals = @(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('LocalApplicationData')) -Filter 'CP-account-recovery-*.jsonl')
+$valid = $journals.Count -eq 1
+if ($valid) {
+    try {
+        $records = @(Get-Content -LiteralPath $journals[0].FullName -Encoding UTF8 -ErrorAction Stop | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+        $valid = $records.Count -eq 8
+        foreach ($name in 'mlee','akim','carol','bwong') {
+            $pair = @($records | Where-Object { $_.name -eq $name })
+            $op = if ($name -eq 'bwong') { 'create' } else { 'reset' }
+            if ($pair.Count -ne 2 -or -not $pair[0].id -or $pair[0].id -ne $pair[1].id -or
+                $pair[0].status -ne 'pending' -or $pair[1].status -ne 'verified' -or
+                $pair[0].operation -ne $op -or $pair[1].operation -ne $op -or
+                $pair[1].sid -ne (U $name).SID.Value -or $pair[1].protected) { $valid=$false; break }
+            $testSecret = ConvertTo-SecureString -String $pair[0].protected -ErrorAction Stop
+            try { if (-not $testSecret.Length) { $valid=$false } } finally { $testSecret.Dispose() }
+        }
+    } catch { $valid=$false }
+}
+Rec 'Users.ps1' 'Each expected account has one protected entry and a verified outcome. Operator excluded.' $valid
 $preU = @(Get-Content out\snap-pre-users.txt); $postU = @(Get-Content out\snap-post-users.txt)
 $diffU = @(Compare-Object $preU $postU)
 Rec 'Users.ps1' 'Dry run changed nothing' ($diffU.Count -eq 0) (($diffU | Select-Object -First 5 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
