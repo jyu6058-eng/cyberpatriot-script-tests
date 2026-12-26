@@ -1,0 +1,8 @@
+# A careful person without further knowledge of the image. Rules for one image stand in answers/KEY.rules and come first.
+n cptest|cp-test
+y Do these lists match
+n VPN, router or containers
+y Reset passwords for authorized
+=Kelp.Orbit-4417	New strong password|Confirm password
+n aeacus|scoring|CyberPatriot
+default y
