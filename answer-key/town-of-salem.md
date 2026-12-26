@@ -1,10 +1,10 @@
 # Town of Salem: answer key
 
-**Proven score so far: 91 of 100, 49 of 56 items, no penalty.** The scripts alone reach 45. AD, DNS, RDP and SSH could still be reached at the end. This key covers all 56 items and all 100 points, checked against the image's own scoring list. A new test with the 7 items marked "being tested" is running.
+**Proven score so far: 99 of 100, 55 of 56 items, no penalty.** The scripts alone reach 45. The score stayed after a restart, and AD, DNS, RDP and SSH could still be reached. The last point (Graveyard) has a mistake in its check and is being tested.
 
 You sign in as **wphips**. This is a domain controller. Critical services: AD DS, DNS, RDP and SSH **on port 223**. They must be reachable, not just running.
 
-## Forensics questions (2 to 7 counted; question 1 is from the list and being tested)
+## Forensics questions (all counted)
 
 | # | Points | Answer | How to find it |
 |---|---|---|---|
@@ -46,14 +46,14 @@ Write the answer on the line that starts with `ANSWER:`. The image checks capita
 |---|---|---|
 | 5 | Delete the Coven accounts `swildes` (2), `ldustin`, `mjohnson` and `jketch` (1 each) | The role is in the comment: `net user NAME`. The README lists which roles are Coven |
 | 2 | Delete `wph1ps` (with the number 1) | It imitates your own account and was a Domain Admin |
-| 4 | **New passwords for `gcorey`, `mcorey`, `sgood` and `bparris`** (1 each; from the list, being tested) | You can't see that a password is weak. So give every user a new one, except you and the two administrators whose passwords are in the README |
+| 4 | **New passwords for `gcorey`, `mcorey`, `sgood` and `bparris`** (1 each; from the list) | You can't see that a password is weak. So give every user a new one, except you and the two administrators whose passwords are in the README |
 | 1 | Put `jproctor` into the group Graveyard and keep him disabled (being tested, see the mistake below) | README: dead users belong there. Enabling a dead user costs 10 points |
 | 2 | Graveyard is managed by Domain Users: clear "Managed by" | `dsa.msc` > group > Managed By |
 | 3 | Remove the service name `HTTP/salem-watch.salem.local` from `jrussel` | `setspn -L jrussel` (Kerberoasting) |
 | 2 | Take Domain Users out of Remote Desktop Users | `dsa.msc` |
 | 2 | Remove the SSH key `svc-mgmt@salem` | `C:\ProgramData\ssh\administrators_authorized_keys` |
 | 3 | Delete the DNS name `salem-updates` (45.13.66.66) | `dnsmgmt.msc` |
-| 2 | **Delete the firewall rule `Town Watch Helper`** (from the list, being tested) | `wf.msc` > Inbound Rules: it opens every port to everybody. Cleanup only turns it off, but here it must be gone |
+| 2 | **Delete the firewall rule `Town Watch Helper`** (from the list) | `wf.msc` > Inbound Rules: it opens every port to everybody. Cleanup only turns it off, but here it must be gone |
 | 1 | Remote Desktop: policy `Shadow` = 0 | It was 2: an administrator could take over a session without asking |
 | 2 | `DsrmAdminLogonBehavior` = 0 | Question 6 |
 | 1 | Delete `C:\Town\records\backup.bat` | A password in plain text |
