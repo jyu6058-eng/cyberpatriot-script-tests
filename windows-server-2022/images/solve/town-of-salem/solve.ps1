@@ -20,6 +20,15 @@ Do-It 'Graveyard is no longer managed by Domain Users' {
 Do-It 'removed the service name of jrussel' { Set-ADUser jrussel -ServicePrincipalNames @{ Remove = 'HTTP/salem-watch.salem.local' } -ErrorAction Stop }
 # Remote Desktop on a domain controller for every user
 Do-It 'Domain Users out of Remote Desktop Users' { Remove-ADGroupMember 'Remote Desktop Users' 'Domain Users' -Confirm:$false -ErrorAction Stop }
+# Weak passwords cannot be seen (gcorey, mcorey, sgood and bparris have one): so every user without a password in the README gets a new one
+Do-It 'new passwords for all users without a password in the README' {
+    Add-Type -AssemblyName System.Web
+    $n = 0; foreach ($u in Get-ADUser -Filter 'Enabled -eq $true' | Where-Object { $_.SamAccountName -notin 'wphips', 'jcorwin', 'jhathorne', 'Administrator', 'Guest', 'krbtgt' }) {
+        Set-ADAccountPassword $u -Reset -NewPassword (ConvertTo-SecureString ([Web.Security.Membership]::GeneratePassword(18, 4) + 'aA7') -AsPlainText -Force) -ErrorAction Stop; $n++ }
+    Write-Host "info: $n users"
+}
+# Cleanup turns this rule off (it opens every port to everybody). Here it must be gone.
+Do-It 'removed the firewall rule Town Watch Helper' { Remove-NetFirewallRule -DisplayName 'Town Watch Helper' -ErrorAction Stop }
 # "The Spy has detected Coven visiting each of our critical services": SSH, DNS, RDP, AD
 Do-It 'removed the unknown SSH key svc-mgmt@salem' {
     $f = "$env:ProgramData\ssh\administrators_authorized_keys"; [IO.File]::WriteAllLines($f, [string[]]@(Get-Content $f | Where-Object { $_ -notmatch 'svc-mgmt@salem' }))

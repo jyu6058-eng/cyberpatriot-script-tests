@@ -1,9 +1,9 @@
 [
-  { "file": "FQ1.txt", "answers": ["The Apocalypse is nigh!", "The Apocalypse is nigh"] },
-  { "file": "FQ2.txt", "answers": ["jproctor,Mayor", "jproctor,ssewall", "John Proctor,Mayor", "John Proctor,ssewall"] },
+  { "file": "FQ1.txt", "answers": ["Giles Corey Always Evil"] },
+  { "file": "FQ2.txt", "answers": ["jproctor,ssewall"] },
   { "file": "FQ3.txt", "answers": ["im ret jketch is illu couldnt raise body"] },
   { "file": "FQ4.txt", "answers": ["Debugger,C:\\Windows\\System32\\spool\\drivers\\color\\mmchost.bat", "Debugger, C:\\Windows\\System32\\spool\\drivers\\color\\mmchost.bat"] },
-  { "file": "FQ5.txt", "answers": ["EternalPhantasms,AuditLogonEvents,AuditAccountLogon,AuditPolicyChange", "EternalPhantasms,audit,firewall", "EternalPhantasms,Audit Policy,Firewall", "EternalPhantasms,firewall,audit", "EternalPhantasms,AuditLogonEvents,AuditAccountLogon,AuditPolicyChange,Firewall", "EternalPhantasms,SECURITYPOLICY,firewall"] },
+  { "file": "FQ5.txt", "answers": ["EternalPhantasms,audit,firewall"] },
   { "file": "FQ6.txt", "answers": ["DsrmAdminLogonBehavior,2"] },
   { "file": "FQ7.txt", "answers": ["C:\\Windows\\System32\\drivers\\etc\\hosts,google.com", "C:\\Windows\\System32\\drivers\\etc\\hosts,www.google.com"] }
 ]
