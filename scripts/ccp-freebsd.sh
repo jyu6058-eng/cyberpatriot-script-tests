@@ -2840,7 +2840,7 @@ sec_backdoors() {
     [ -n "$hits" ] && { finding WARN "Lines that FreeBSD does not have in $f (an alias can replace su or passwd):"; printf '%s\n' "$hits" | show; }
   done
   # Protected files: nobody can repair them until the flag is gone
-  hits=$(find -x / \( -flags +schg -o -flags +uchg -o -flags +sappnd -o -flags +uappnd \) 2>/dev/null | grep -vE "^(/lib/lib(c|crypt|rt|thr)\.so\.[0-9]+|/usr/lib32/lib(c|crypt|rt|thr)\.so\.[0-9]+|/libexec/ld-elf(32)?\.so\.1|/sbin/init|/usr/bin/(chpass|crontab|login|passwd|su|chfn|chsh|yp.*|opie.*)|/var/empty|/boot/kernel/.*|$WORK/.*)\$" | head -n 20)
+  hits=$(find -x / \( -flags +schg -o -flags +uchg -o -flags +sappnd -o -flags +uappnd \) 2>/dev/null | grep -vE "^(/lib/lib(c|crypt|rt|sys|thr)\.so\.[0-9]+|/usr/lib32/lib(c|crypt|rt|sys|thr)\.so\.[0-9]+|/libexec/ld-elf(32)?\.so\.1|/sbin/init|/usr/bin/(chpass|crontab|login|passwd|su|chfn|chsh|yp.*|opie.*)|/var/empty|/boot/kernel/.*|$WORK/.*)\$" | head -n 20)
   # (/var/empty and some libraries have this flag in every FreeBSD, also in the ones of jails)
   hits=$(printf '%s\n' "$hits" | while IFS= read -r f; do
     [ -n "$f" ] || continue

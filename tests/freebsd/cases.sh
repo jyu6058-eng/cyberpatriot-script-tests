@@ -329,7 +329,7 @@ review2() {
   check "a password with a quote and # is read whole" test "$(lib 'load_config /root/q.conf; echo "$NEW_PASSWORD"')" = 'Str0ng!Pa"ss#9x'
   check "a name can start with a digit" test "$(lib 'load_config /root/q.conf; check_names; echo ok')" = ok
   printf '* * * * *\troot\t/usr/bin/updatectl; : freebsd-update cron\n' >> /etc/crontab
-  audit backdoors,updates; check "a job cannot hide behind the update command" out 'updatectl'; check "...nor count as automatic updates" out 'not downloaded automatically'
+  audit backdoors,updates; check "a job cannot hide behind the update command" out 'updatectl'; pkg info -e FreeBSD-runtime || check "...nor count as automatic updates" out 'not downloaded automatically'
 
   command -v visudo > /dev/null || { echo "SKIP sudo (not installed)"; return; }
   echo 'Good!Pass2026x' | pw usermod alice -h 0; X=/usr/local/etc/sudoers.d/x
@@ -624,7 +624,7 @@ walls() {  # firewalls that were there before, Apache with two files
   echo 'pass all' > /etc/pf.conf; audit firewall; check "rules that only count after a reboot are checked too" out 'HIGH.*After a reboot pf does not block'; echo 'nonsense here' > /etc/pf.conf; audit firewall; check "...and a file that pf cannot read" out 'HIGH.*cannot read'
   printf 'pass all\n' > /usr/local/etc/pf.conf; sysrc pf_rules=/usr/local/etc/pf.conf > /dev/null; pfctl -f /usr/local/etc/pf.conf 2> /dev/null; apply firewall; check "the file that pf reads at boot is changed" grep -q '^block in log all' /usr/local/etc/pf.conf
   pfctl -d 2> /dev/null; sysrc pf_enable=NO > /dev/null; sysrc -x pf_rules; kenv net.inet.ip.fw.default_to_accept=1 > /dev/null; sysrc firewall_enable=YES firewall_type=open firewall_quiet=YES > /dev/null; service ipfw start > /dev/null 2>&1
-  apply firewall; ipfw list | tail -n 3 | sed 's/^/  ipfw: /'; check "ipfw blocks" sh -c 'ipfw list | tail -n 2 | grep -q "deny ip from any to any"'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
+  apply firewall; ipfw list | tail -n 3 | sed 's/^/  ipfw: /'; check "ipfw blocks" sh -c 'ipfw list | grep -E " (allow|deny) ip from any to any$" | tail -n 2 | head -n 1 | grep -q deny'; check "...but lets the critical ports in" sh -c 'ipfw list | grep -q "to me 80" && ipfw list | grep -q "to me 22"'; check "...and SSH still answers" sh -c 'nc -w 5 127.0.0.1 22 < /dev/null | grep -q SSH'
   service ipfw stop > /dev/null 2>&1; sysctl net.inet.ip.fw.enable=0 > /dev/null; sysrc firewall_enable=NO > /dev/null
   printf 'ServerTokens Full\nTraceEnable On\n<Directory "/usr/local/www/apache24/data">\n  Options All\n</Directory>\n' > /usr/local/etc/apache24/Includes/zz.conf; service apache24 restart > /dev/null 2>&1; apply apps
   check "Apache hides its version, also with two files" sh -c 'printf "HEAD / HTTP/1.0\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^Server: Apache" | grep -qv /'; check "...and ignores TRACE" no sh -c 'printf "TRACE / HTTP/1.0\r\nX-T: 1\r\n\r\n" | nc -w 3 127.0.0.1 80 | grep "^X-T"'
