@@ -10,7 +10,7 @@ These are community practice images, not official CyberPatriot images. We solved
 | [The New York Times](new-york-times.md) | 35 | **82** | 100 | Complete; the last items are not tested, Google Drive blocks the image |
 | [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
 | [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |
-| [Town of Salem](town-of-salem.md) | 45 | 45 | 100 | Complete; the full test is running |
+| [Town of Salem](town-of-salem.md) | 45 | **100** | 100 | Tested |
 
 Startup Central has no key yet.
 
