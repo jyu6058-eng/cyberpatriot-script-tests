@@ -1006,6 +1006,12 @@ gaps)   # more of Gemstones and Potato Kingdom: each problem next to something n
   for d in /opt/mail /srv/evil; do git init -q $d; cd $d || exit 1; git config user.email a@b; git config user.name a; printf 'privileged: no\nport: 1\n' > a.conf; echo x > same.conf; git add .; git commit -qm a; printf 'privileged: yes\nport: 1\n' > a.conf; done
   git config core.fsmonitor 'touch /tmp/ran; false'; cd /; check_git_folders > /tmp/out 2>&1
   check "changes since git are shown" sh -c 'grep -q "WARN.*1 file(s) of /opt/mail" /tmp/out && grep -q "^ *+privileged: yes" /tmp/out && ! grep -q same.conf /tmp/out'; check "a git folder that starts a program is reported" out 'HIGH.*git settings of /srv/evil'; check "...and nothing of it runs" no test -e /tmp/ran
+  git init -q /srv/box; cd /srv/box || exit 1; git config user.email a@b; git config user.name a; printf 'services:\n  db:\n    image: x\n' > docker-compose.yml; git add .; git commit -qm a; printf '    privileged: true\n' >> docker-compose.yml; cd /; sec_containers > /tmp/out 2>&1
+  check "git shows what others changed, not this script" out '^ *\+ *privileged: true'; check "...which then repairs it" grep -q 'privileged: false' /srv/box/docker-compose.yml
+  # APT ends without an error although it could not reinstall anything: after loading the lists it works
+  mkdir -p /fake; cp /usr/bin/chattr /root/chattr.real; printf '#!/bin/bash\necho no\n' > /usr/bin/chattr
+  printf '#!/bin/bash\ncase "$*" in\n  *update*) touch /tmp/lists ;;\n  *--reinstall*) if [ -e /tmp/lists ]; then cat /root/chattr.real > /usr/bin/chattr; else echo "Reinstallation of e2fsprogs is not possible, it cannot be downloaded."; fi ;;\nesac\nexit 0\n' > /fake/apt-get; chmod 755 /fake/apt-get
+  APT_UPDATED=0; PATH=/fake:$PATH check_own_tools > /tmp/out 2>&1; check "a replaced program is put back at the second try" out 'FIXED.*chattr is the original program again'; check "...it is the original" cmp -s /usr/bin/chattr /root/chattr.real
   ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
   conf "ssh docker"; mkdir -p /opt/bots /opt/shop /var/www/html/.x /usr/local/lib/python3.11/dist-packages/tool-1.dist-info /opt/api
