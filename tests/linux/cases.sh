@@ -1108,6 +1108,10 @@ readme)
   ;;
 unit)
   load; MODE=apply
+  a="$BACKUP_DIR" b="$RUN_ID"; echo keep >> "$MANIFEST"; init_workdir; check "a second run in the same second gets its own folder" test "$RUN_ID $BACKUP_DIR" = "$b-2 $a-2"; check "...its list and report too" test "$MANIFEST $REPORT_FILE" = "$a-2/manifest.tsv $WORK_DIR/findings-$b-2.txt"
+  check "...the list of the first one stays" grep -qx keep "$a/manifest.tsv"
+  echo old > /root/w; backup_file /root/w; echo new > /root/w; (bash "$S" --undo "$b-2" --no-color </dev/null) >/dev/null 2>&1; check "...the second one can be undone" grep -qx old /root/w
+  RUN_ID="$b" BACKUP_DIR="$a"; init_workdir; check "...a third one gets the next number" test "$RUN_ID" = "$b-3"
   # With pipefail, "program | grep -q" can say "no" although the text is there: write grep -q TEXT < <(program)
   check "no answer of the script depends on a pipe into grep -q" test "$(grep -vE '^[[:space:]]*#' "$S" | grep -cE '[^|][|][[:space:]]*grep -[a-zA-Z]*q')" = 0
   ufw() { cat /tmp/ufw; }
