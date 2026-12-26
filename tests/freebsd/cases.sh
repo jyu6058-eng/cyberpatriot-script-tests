@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests for scripts/ccp-freebsd.sh. Plants problems and changes users, PAM, sshd, pf and rc.conf,
-# so run it only as root in a disposable FreeBSD 14 VM:
+# so run it only as root in a disposable FreeBSD 14 or 15 VM (run.sh in this folder makes one for each group):
 #   CCP_TEST_VM=1 sh tests/freebsd/cases.sh [GROUP...]
 # The group "packages" needs sudo, doas, nmap and gnuchess (pkg install sudo doas nmap gnuchess),
 # the group "apps" needs sudo, bash, vsftpd, apache24 and samba422; "needs", "yesall", "corners" and "walls" need

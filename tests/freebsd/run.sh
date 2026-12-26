@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# run.sh RELEASE [GROUP...]: tests/freebsd/cases.sh on an official FreeBSD machine, every group in a fresh copy (needs KVM)
+# run.sh RELEASE [GROUP...]: cases.sh on an official FreeBSD machine (14.5 or 15.1), every group in a fresh copy.
+# Needs KVM, qemu-system-x86_64, qemu-img, genisoimage and the internet. Everything lies in $W (default: ~/bsd).
 set -uo pipefail
 REL=${1:?}; shift; REPO=$(cd "$(dirname "$0")/../.." && pwd); W=${W:-$HOME/bsd}; mkdir -p "$W/out"; cd "$W" || exit 1
 GROUPS_=("$@"); [ ${#GROUPS_[@]} -gt 0 ] || GROUPS_=(users auth permissions firewall ssh services kernel backdoors files packages safety review review2 review3 apps needs yesall lists corners proof walls jails)
@@ -27,10 +28,9 @@ for _ in $(seq 40); do kill -0 "$(cat prep.pid 2>/dev/null)" 2>/dev/null || brea
 group() {
   local g=$1 p=$2; qemu-img create -q -f qcow2 -b disk.qcow2 -F qcow2 "$g.qcow2"
   if boot "$g.qcow2" "$p" "$g"; then
-    tar -C "$REPO" -cf - "${SCRIPT_REL:-scripts/ccp-freebsd.sh}" tests/freebsd/cases.sh | S "$p" 'mkdir -p /root/w && tar -C /root/w -xf -'
-    timeout 1500 ssh -q -p "$p" -i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 root@127.0.0.1 "cd /root/w && CCP_TEST_VM=1 SCRIPT=/root/w/${SCRIPT_REL:-scripts/ccp-freebsd.sh} sh tests/freebsd/cases.sh $g" > "out/$g.txt" 2>&1 || echo "GROUP $g FAILED" >> "out/$g.txt"
+    tar -C "$REPO" -cf - scripts/ccp-freebsd.sh tests/freebsd/cases.sh | S "$p" 'mkdir -p /root/w && tar -C /root/w -xf -'
+    timeout 1500 ssh -q -p "$p" -i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 root@127.0.0.1 "cd /root/w && CCP_TEST_VM=1 sh tests/freebsd/cases.sh $g" > "out/$g.txt" 2>&1 || echo "GROUP $g FAILED" >> "out/$g.txt"
     S "$p" 'cat /root/t.out' > "out/$g.last" 2>/dev/null
-    [ "$g" != jails ] || S "$p" 'sh -s' < "$REPO/images/bsd/probe.sh" > out/probe.txt 2>&1
   else echo "GROUP $g did not start" > "out/$g.txt"; fi
   kill "$(cat "$g.pid")" 2>/dev/null; sleep 1; rm -f "$g.qcow2"
 }

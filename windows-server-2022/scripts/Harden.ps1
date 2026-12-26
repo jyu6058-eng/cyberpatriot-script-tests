@@ -537,7 +537,7 @@ if ($isDC) {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'RefusePasswordChange' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'FullSecureChannelProtection' 1   # Zerologon enforcement
     Set-Reg $L 'SubmitControl' 0                    # Server Operators may not schedule tasks
-    Remove-RegValue $L 'DsrmAdminLogonBehavior'     # the DSRM administrator logs on only in Directory Services Restore Mode
+    if ($null -ne (Get-Item $L).GetValue('DsrmAdminLogonBehavior', $null)) { Set-Reg $L 'DsrmAdminLogonBehavior' 0 }     # planted (Town of Salem): the DSRM administrator logs on only in Directory Services Restore Mode
     Remove-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'VulnerableChannelAllowList'   # re-opens Zerologon for whoever it lists (King Arthur's Castle: Everyone)
 }
 # Event log sizes (CIS): a small Security log rolls over and loses the evidence
@@ -643,6 +643,34 @@ $mpsStock = [ordered]@{
     'DisplayName' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23090'); 'Description' = @('String', '@%SystemRoot%\system32\FirewallAPI.dll,-23091')
 }
 $mpsRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\MpsSvc'
+function Get-KeySddl([string]$sub) {
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
+          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
+}
+# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
+function Invoke-AsSystem([string]$code) {
+    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
+    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
+    try {
+        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
+    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
+}
+$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
+# Planted trick (The New York Times): the firewall service's registry key closed to administrators and to the service itself, which then stops
+# with "Access is denied". On a clean Windows these keys take their permissions from the Services key above them.
+$svcNames = try { @([Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services').GetSubKeyNames()) } catch { @() }     # also lists a key that nobody may read
+foreach ($fk in 'MpsSvc', 'BFE', 'mpsdrv') {
+    $sub = "SYSTEM\CurrentControlSet\Services\$fk"
+    if ($svcNames -notcontains $fk) { continue }
+    if ((Get-KeySddl $sub) -match $readRx) { continue }
+    Run "the registry key of the firewall's service $fk was closed: permissions put back as in a clean Windows - REBOOT, then the firewall can start" {
+        Invoke-AsSystem "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$sub', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetAccessRuleProtection(`$false, `$false); `$k.SetAccessControl(`$a); `$k.Close()"
+        if ((Get-KeySddl $sub) -notmatch $readRx) { throw "the permissions did not change. In regedit: right-click the key $fk > Permissions > Advanced > Enable inheritance" }
+    }
+}
 if ([int]$osInfo.BuildNumber -eq 20348 -and (Test-Path -LiteralPath $mpsRoot)) {
     $bad = @()
     if ("$(Get-Raw $mpsRoot 'ImagePath')" -notmatch '^(?i)(%SystemRoot%|%windir%|C:\\Windows)\\system32\\svchost\.exe -k LocalServiceNoNetworkFirewall( -p)?\s*$') { $bad += 'ImagePath' }
@@ -794,6 +822,10 @@ Step 'AutoPlay, SmartScreen, attachments, Remote Assistance, IE ESC, WinRM, hard
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoAutoplayfornonVolume' 1
+# File Explorer keeps its protections: shell protocol protected mode (scored on System Hardening 9), DEP, and it stops when its memory is damaged. All three are "off switches", so 0 is the safe value.
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'PreXPSP2ShellProtocolBehavior' 0
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoDataExecutionPrevention' 0
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoHeapTerminationOnCorruption' 0
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 1
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' 'SaveZoneInformation' 2   # 2 = keep zone info ("Do not preserve zone information" = Disabled)
 Set-Reg 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' 'SaveZoneInformation' 2
@@ -844,6 +876,8 @@ Set-Reg $tsp 'fEncryptRPCTraffic' 1
 Set-Reg $tsp 'MinEncryptionLevel' 3      # High (policy copy, so a planted policy cannot lower it)
 Set-Reg $tsp 'UserAuthentication' 1      # NLA (policy copy)
 Set-Reg $tsp 'SecurityLayer' 2
+# Planted (Town of Salem): "Shadow" 2 or 4 lets an administrator control or watch somebody's session without asking
+foreach ($sk in $tsp, "$ts\WinStations\RDP-Tcp") { $sv = Get-Item -LiteralPath $sk -ErrorAction SilentlyContinue; if ($sv -and $sv.GetValue('Shadow', $null) -in 2, 4) { Set-Reg $sk 'Shadow' $(if ($sk -eq $tsp) { 0 } else { 1 }) } }
 if ($rdpOn) { Say '  Also decide who may use RDP: Remote Desktop Users group / "Allow log on through Remote Desktop Services".' 'Yellow' }
 
 # ------------------------------------------------------------------ 10. updates
@@ -925,22 +959,6 @@ Step 'Services that must not be off'
 $evKey = 'SYSTEM\CurrentControlSet\Services\EventLog'
 $evStock = @{ $evKey = 'D:PAI(A;;KR;;;AU)(A;CIIO;GR;;;AU)(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;;KA;;;BA)(A;CIIO;GA;;;BA)(A;CIIO;GR;;;SO)(A;;KR;;;SO)'
               "$evKey\Security" = 'D:PAI(A;CIIO;GA;;;SY)(A;;KA;;;SY)(A;CIIO;GA;;;BA)(A;;KA;;;BA)(A;;KR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)(A;CIIO;GR;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)' }
-function Get-KeySddl([string]$sub) {
-    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [Security.AccessControl.RegistryRights]::ReadPermissions); if (-not $k) { return '' }
-          $sd = $k.GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access'); $k.Close(); return $sd } catch { return '' }
-}
-# Runs a command as SYSTEM through a one-time scheduled task: the subkeys below belong to SYSTEM, so an administrator cannot change them
-function Invoke-AsSystem([string]$code) {
-    if ($meSid -eq 'S-1-5-18') { & ([scriptblock]::Create($code)); return }
-    $tn = "CP-Harden-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))"
-    try {
-        Register-ScheduledTask -TaskName $tn -Action $act -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
-        Start-ScheduledTask -TaskName $tn -ErrorAction Stop
-        for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $ti = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue; if ($i -gt 2 -and (Get-ScheduledTask -TaskName $tn).State -eq 'Ready' -and $ti.LastTaskResult -ne 267011) { break } }
-    } finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
-}
-$readRx = '\(A;[^;]*;(KR|KA|GR|GA|0x[0-9a-f]+);;;(AU|LS|WD|BU)\)'
 if ((Get-KeySddl $evKey) -notmatch $readRx -or (Get-KeySddl "$evKey\System") -notmatch $readRx) {
     Run 'the Event Log registry key was closed to the Event Log service: permissions put back as in a clean Server 2022' {
         Invoke-AsSystem (@($evKey, "$evKey\Security" | ForEach-Object { "`$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('$_', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); `$a = New-Object Security.AccessControl.RegistrySecurity; `$a.SetSecurityDescriptorSddlForm('$($evStock[$_])', 'Access'); `$k.SetAccessControl(`$a); `$k.Close()" }) -join "`r`n")
@@ -977,6 +995,18 @@ if (-not $KeepServices) {
         if ($sharedPrinters.Count) { Say "  Print Spooler kept: this DC shares $($sharedPrinters.Count) printer(s) ($(($sharedPrinters | ForEach-Object PSChildName) -join ', '))." 'Yellow' }
         else { $offList['Spooler'] = 'Print Spooler (domain controller, no shared printers)' }
     }
+    # DFS Namespace hands out \\domain\SYSVOL (Group Policy) and lists Remote Registry as a service it waits for. With Remote Registry
+    # disabled it would never start again (seen on Town of Salem and Beyond Journey's End), so it stops waiting for it first.
+    $dfsKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dfs'; $dfs = Get-Service Dfs -ErrorAction SilentlyContinue
+    if ($dfs -and $dfs.StartType -ne 'Disabled') {
+        $dfsWas = @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService') | Where-Object { $_ })
+        if ($dfsWas -contains 'RemoteRegistry') {
+            Run "DFS Namespace (Dfs) no longer waits for Remote Registry  (undo: sc.exe config Dfs depend= $($dfsWas -join '/'))" {
+                sc.exe config Dfs depend= (@($dfsWas | Where-Object { $_ -ne 'RemoteRegistry' }) -join '/') | Out-Null
+                if ($LASTEXITCODE -or @((Get-Item -LiteralPath $dfsKey).GetValue('DependOnService')) -contains 'RemoteRegistry') { $offList.Remove('RemoteRegistry'); throw "sc.exe exit $LASTEXITCODE - Remote Registry stays on, because DFS Namespace needs it" }
+            }
+        }
+    }
     foreach ($n in @($offList.Keys)) {
         $s = Get-Service $n -ErrorAction SilentlyContinue
         if (-not $s -or ($s.StartType -eq 'Disabled' -and $s.Status -eq 'Stopped')) { continue }
@@ -984,6 +1014,15 @@ if (-not $KeepServices) {
         Run "$($offList[$n]) ($n): $($s.Status)/$($s.StartType) -> Stopped/Disabled  (undo: Set-Service $n -StartupType Automatic; Start-Service $n)" {
             Stop-Service $n2 -Force -ErrorAction SilentlyContinue
             Set-Service $n2 -StartupType Disabled -ErrorAction Stop
+        }
+    }
+    if ($dfs -and $dfs.StartType -ne 'Disabled' -and -not $DryRun -and (Get-Service Dfs).Status -ne 'Running') {
+        Run 'DFS Namespace (Dfs) started' {
+            try { Start-Service Dfs -ErrorAction Stop }
+            catch {      # then it does need Remote Registry here: Group Policy matters more
+                sc.exe config Dfs depend= ($dfsWas -join '/') | Out-Null; Set-Service RemoteRegistry -StartupType Automatic -ErrorAction Stop; Start-Service RemoteRegistry, Dfs -ErrorAction Stop
+                Say '  Remote Registry is on again: DFS Namespace does not start without it.' 'Yellow'
+            }
         }
     }
 }
@@ -1053,6 +1092,13 @@ foreach ($pj in @(Get-Item 'C:\Users\*\AppData\Roaming\Mozilla\Firefox\Profiles\
         [IO.File]::WriteAllLines($pjf, [string[]]@(Get-Content -LiteralPath $pjf -Encoding UTF8 | Where-Object { $_ -notmatch $ffRx }), (New-Object Text.UTF8Encoding $false))
     }
 }
+# Planted (Town of Salem): a policy file that switches off Firefox's updates
+foreach ($pf in 'C:\Program Files\Mozilla Firefox\distribution\policies.json', 'C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json') {
+    if (-not (Test-Path -LiteralPath $pf)) { continue }
+    $pt = [IO.File]::ReadAllText($pf); $pn = [regex]::Replace($pt, '("(?:DisableAppUpdate|DisableSystemAddonUpdate|DisableSafeMode)"\s*:\s*)true', '${1}false', 'IgnoreCase')
+    if ($pn -ne $pt) { Run "Firefox updates itself again (they were off in $pf)" { Copy-Item -LiteralPath $pf (Join-Path $backup "firefox-policies-$(if ($pf -match 'x86') { 'x86' } else { 'x64' }).json") -Force -ErrorAction Stop; [IO.File]::WriteAllText($pf, $pn) } }
+}
+foreach ($fk in 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox') { $fv = Get-Item -LiteralPath $fk -ErrorAction SilentlyContinue; if ($fv -and $fv.GetValue('DisableAppUpdate', $null) -eq 1) { Set-Reg $fk 'DisableAppUpdate' 0 } }
 Say '  Firefox: check the other settings inside the browser (Settings > Privacy & Security).' 'DarkGray'
 
 # ------------------------------------------------------------------ 13. accounts

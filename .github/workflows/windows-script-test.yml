@@ -45,7 +45,8 @@ jobs:
         shell: powershell
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
-          .\tests\run-update.ps1
+          .\tests\update-open.ps1; $held = $LASTEXITCODE
+          .\tests\run-update.ps1; exit ($held + $LASTEXITCODE)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,6 +68,11 @@ jobs:
           "PowerShell $($PSVersionTable.PSVersion)  on  $((Get-CimInstance Win32_OperatingSystem).Caption)"
           whoami
           Get-LocalUser | Format-Table Name, Enabled, @{n='RID';e={$_.SID.Value.Split('-')[-1]}} -AutoSize
+
+      - name: Account rules of Users.ps1 and Harden.ps1, with stand-ins (changes nothing)
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          .\tests\account-safety.ps1
 
       - name: Install IIS, FTP, DNS and Telnet client (so those code paths run)
         run: |

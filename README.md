@@ -3,23 +3,39 @@
 Practice scripts for Windows, Linux and FreeBSD, and the tests that check them. **Practice only:** they were written
 with AI assistance, and the CyberPatriot 19 Rules Book (3010.4.D) does not allow such scripts in competition rounds.
 
-## Windows: which scripts?
+## What is in here
 
-| Computer | Use | What is in it |
+| Folder | What it is |
+|---|---|
+| [`scripts/`](scripts) | The scripts for Windows 10/11, Linux and FreeBSD |
+| [`windows-server-2022/`](windows-server-2022) | The Windows scripts for Server 2022, and [how to use them step by step](windows-server-2022/README.md) |
+| [`cp-practice-playbook/`](cp-practice-playbook) | A guide for an AI agent that finishes a practice image after the scripts |
+| [`answer-key/`](answer-key) | **Spoilers:** answers and scored items of five Server 2022 practice images |
+| [`checklist/`](checklist) | One page to print: what to check by hand on a Windows image |
+| `tests/`, `.github/` | Only for GitHub: they check the scripts after every change |
+
+**Windows scripts.** On Server 2022 use the ones in `windows-server-2022/scripts/`: there Audit, Harden and Users find and
+fix more. On Windows 10/11 use the ones in `scripts/`. Cleanup and Update are the same in both.
+
+| Script | What it does | Changes something? |
 |---|---|---|
-| Windows Server 2022 | [`windows-server-2022/scripts/`](windows-server-2022/scripts) | Audit, Cleanup, Harden, Users, Update. Finds and fixes the most. |
-| Windows 10 or 11, or another Windows Server | [`scripts/`](scripts) | Audit, Cleanup, Harden, Users, Update. More general. Cleanup is made for Server 2022; on Windows 10/11 add `-Force`. |
-| Either, if you want a menu | [`cp-windows/`](cp-windows) | Start `START-HERE.cmd`. On a server it can read the README for you and protects the services you confirm. Its own Audit, Users and Harden; no Cleanup or Update. |
+| `Audit.ps1` | Lists problems | Never |
+| `Harden.ps1` | Security settings: passwords, firewall, Defender and more | Yes. `-DryRun` only shows the changes |
+| `Cleanup.ps1` | Bad programs, files, startup items, services, shares, firewall rules | Only with `-Apply`, and asks first |
+| `Users.ps1` | Compares users and administrators with the README's list | Only with `-Apply`, and asks first |
+| `Update.ps1` | Firefox, Thunderbird and Windows updates | Only with `-Apply`, and asks first |
 
-Use one set per image: the scripts in them have the same names but are different.
+On Windows 10/11, `Cleanup.ps1` needs `-Force`, because it is made for Server 2022.
 
-[`cp-practice-playbook/`](cp-practice-playbook) is a guide for an AI agent that finishes a practice image after the scripts,
-with notes for Windows, Linux, FreeBSD, critical services and forensics questions.
+**Linux and FreeBSD scripts**
 
-The order, how to run them and the practice-image scores are in
-[`windows-server-2022/README.md`](windows-server-2022/README.md).
+| Script | What it does | Changes something? |
+|---|---|---|
+| `ccp-script.sh` | Checks and fixes Mint, Ubuntu and Debian | Only with `--apply`, and asks about risky changes |
+| `ccp-evidence.py` | Finds clues for forensics questions on Linux | Never |
+| `ccp-freebsd.sh` | Checks and fixes FreeBSD 14 | Only with `--apply`, and asks first |
 
-## Windows: the general scripts
+## How the general Windows scripts are tested
 
 Runs `scripts/Audit.ps1`, `scripts/Harden.ps1` and `scripts/Users.ps1` on a throwaway
 GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
@@ -32,6 +48,9 @@ GitHub Actions Windows Server 2022 VM (Windows PowerShell 5.1).
    and writes a pass/fail table to the job summary. Reports are uploaded as the `test-reports` artifact.
 4. `tests/undo.ps1` runs the `undo-registry.ps1` that Harden puts in its backup folder and checks that every
    registry value is what it was before.
+
+`tests/account-safety.ps1` checks the rules of `Users.ps1` and `Harden.ps1` about accounts with stand-ins for the Windows
+commands. Apart from a temporary file it changes nothing, so you can also run it on your own PC.
 
 The list file for `Users.ps1` can also hold `[group NAME]` sections: a local group and who must be in it.
 
@@ -56,7 +75,8 @@ README's critical services after `-Keep`:
 It is the same file as in `windows-server-2022/`. `tests/run-cleanup-basic.ps1` tests it here on Server 2022 and Windows 11.
 
 `tests/run-update.ps1` tests `Update.ps1` on Server 2022 and Windows 11 with old Firefox and Thunderbird versions. Of the
-Windows updates it installs only Defender's own, because the others need a restart.
+Windows updates it installs only Defender's own, because the others need a restart. `tests/update-open.ps1` checks offline
+when an open Firefox holds back an update: only the copy in its own folder, and Mozilla's background tasks are waited for.
 
 ## Linux: `scripts/ccp-script.sh`
 

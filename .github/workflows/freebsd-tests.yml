@@ -1,25 +1,25 @@
 name: FreeBSD tests
 on:
   push:
-    branches: [claude/bold-gates-pijqyj]
-    paths: ['scripts/ccp-freebsd.sh', 'tests/freebsd/**', 'images/bsd/**', '.github/workflows/freebsd-tests.yml']
+    branches: [main, claude/bold-gates-pijqyj]
+    paths: ['scripts/ccp-freebsd.sh', 'tests/freebsd/**', '.github/workflows/freebsd-tests.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   bsd:
-    name: FreeBSD ${{ matrix.rel }} ${{ matrix.script }}
+    name: FreeBSD ${{ matrix.rel }}
     strategy:
       fail-fast: false
       matrix:
         rel: ['14.5', '15.1']
-        script: [new]
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -q >/dev/null; sudo apt-get install -y -q qemu-system-x86 qemu-utils genisoimage >/dev/null; sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p
-          SCRIPT_REL=$([ ${{ matrix.script }} = old ] && echo images/bsd/old.sh || echo scripts/ccp-freebsd.sh) bash images/bsd/run.sh ${{ matrix.rel }} $(cat images/bsd/groups.txt 2>/dev/null)
+          bash tests/freebsd/run.sh ${{ matrix.rel }}
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'bsd-${{ matrix.rel }}-${{ matrix.script }}', path: ~/bsd/out }
+        with: { name: 'freebsd-${{ matrix.rel }}', path: ~/bsd/out }

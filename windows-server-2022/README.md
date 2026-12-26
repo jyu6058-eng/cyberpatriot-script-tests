@@ -18,7 +18,7 @@ Read the README on the image, answer the forensics questions and take a snapshot
 | 1 | `.\Audit.ps1` | Lists problems, changes nothing. `[!]` is probably bad, `[?]` means check the README. |
 | 2 | `.\Harden.ps1 -DryRun`, then `.\Harden.ps1` | Security settings. The first one only shows the changes. If the README names a password length, add for example `-MinPasswordLength 10`. |
 | 3 | restart | Harden asks for it. |
-| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, services, shares, hosts file, firewall, web sites, SSH, FTP. Asks before each change. Put the README's critical services after `-Keep`. |
+| 4 | `.\Cleanup.ps1 -Apply -Keep rdp,ssh` | Programs, files, startup items, tasks, WMI triggers, services, shares, hosts file, firewall, web sites, SSH, FTP, FileZilla. Asks before each change. Put the README's critical services after `-Keep`. |
 | 5 | `.\Update.ps1 -Apply -SkipWindows` | Newest Firefox and Thunderbird. |
 | 6 | `.\Harden.ps1 -SkipFeatures` | Again, because something Cleanup removed may have switched settings back. |
 | 7 | `.\Users.ps1 -ListFile users.txt`, then add `-Apply -ResetPasswords` | Users and administrators. Paste the README's lists into `users.txt` first. The first run only reports; `-ResetPasswords` gives everybody else a new password. |
@@ -32,10 +32,11 @@ Without forensics questions, and with a stand-in for a student who picks only th
 
 | Image | Before | After |
 |---|---|---|
-| System Hardening 9 | 0 | 46 (26 of 47 items) |
+| Chocolate Factory | 0 | 65 (21 of 30 items) |
+| System Hardening 9 | 0 | 52 (29 of 47 items) |
 | Town of Salem | 0 | 45 (28 of 56 items) |
 | Beyond Journey's End | 3 | 30 (19 of 52 items) |
-| The New York Times | 1 | 19 (17 of 50 items, with an older version of the scripts) |
+| The New York Times | 1 | 35 (20 of 50 items) |
 
 ## Tests
 
