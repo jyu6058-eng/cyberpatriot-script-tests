@@ -3223,6 +3223,7 @@ find_readme() {
 }
 
 main() {
+  local n
   while [ $# -gt 0 ]; do
     case $1 in --config|--only|--undo|--readme) [ $# -ge 2 ] || { echo "$1 needs a value (try --help)" >&2; exit 1; } ;; esac
     case $1 in

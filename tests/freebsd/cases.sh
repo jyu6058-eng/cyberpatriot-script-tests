@@ -201,6 +201,10 @@ safety() {
   check "last config line without a newline is read" out 'Critical services: +ssh'
   for o in --undo --config --only; do sh "$S" $o > /dev/null 2>&1; check "$o without a value stops" test $? = 1; done
   sh "$S" --undo ../../etc > /dev/null 2>&1; check "--undo refuses a path" test $? = 1
+  # Two runs in the same second: the first one keeps its list, or nothing could be undone
+  # shellcheck disable=SC1090,SC2034
+  ( CCP_LIB=1; . "$S"; mkdir -p "$BK"; echo keep > "$MANIFEST"; echo "$BK" > /root/first; ask_lists() { :; }; main --audit --config "$CONF" --only kernel ) > "$OUT" 2>&1
+  first=$(cat /root/first); check "a second run in the same second gets its own name" out "findings-${first##*/}-2[.]txt"; check "...the first one can still be undone" grep -qx keep "$first/manifest"; rm -rf "$first"
   # shellcheck disable=SC1090,SC2034
   ( CCP_LIB=1; . "$S"; MODE=apply; REPORT=/root/t.rep; RUN_ID=x; MANIFEST=/root/t.man; : > $MANIFEST; BK=/dev/null/no; TMP=/tmp; set_kv /etc/login.access ZZ = 1 ) > "$OUT" 2>&1
   check "no backup, no edit" no grep -q ZZ /etc/login.access

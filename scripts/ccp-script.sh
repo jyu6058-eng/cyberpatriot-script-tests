@@ -303,7 +303,14 @@ setup_colors() {
 }
 
 init_workdir() {
-  mkdir -p "$WORK_DIR" "$BACKUP_DIR"
+  # Two runs can start in the same second: the second one must not take over the folder of the first, or nothing could be undone
+  local n=1 id="$RUN_ID"
+  mkdir -p "$WORK_DIR/backups"
+  until mkdir "$BACKUP_DIR" 2>/dev/null; do
+    [[ -d "$BACKUP_DIR" ]] || { echo "Cannot create $BACKUP_DIR." >&2; exit 1; }
+    n=$((n + 1)); RUN_ID="$id-$n"; BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
+  done
+  MANIFEST="$BACKUP_DIR/manifest.tsv"; LOG_FILE="$WORK_DIR/run-$RUN_ID.log"; REPORT_FILE="$WORK_DIR/findings-$RUN_ID.txt"
   chmod 700 "$WORK_DIR" "$BACKUP_DIR"
   : > "$LOG_FILE"
   : > "$REPORT_FILE"
@@ -517,7 +524,7 @@ record_created_file() {
 
 run_undo() {
   local target_id="$1"
-  if [[ ! "$target_id" =~ ^[0-9]{8}-[0-9]{6}$ ]]; then
+  if [[ ! "$target_id" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]]; then
     echo "Not a valid run ID: '$target_id'. Available runs:" >&2
     ls -1 "$WORK_DIR/backups" 2>/dev/null >&2
     exit 1
