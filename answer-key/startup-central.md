@@ -1,6 +1,6 @@
 # Startup Central: answer key
 
-**Not scored yet: the first test is running.** This key covers all 46 items and all 100 points and comes from the image's own scoring list. Two questions (9 points) have a mistake in their check, so a normal solution stops at 91.
+**Not tested yet:** Google Drive blocks the image at the moment. This key covers all 46 items and all 100 points and comes from the image's own scoring list. Two questions (9 points) have a mistake in their check, so a normal solution stops at 91.
 
 You sign in as **Administrator**. The list of images says Server 2022, but this is **Windows Server 2025** and a domain controller. Critical services: MySQL, IIS and AD DS.
 
