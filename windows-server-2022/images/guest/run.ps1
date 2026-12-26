@@ -334,6 +334,7 @@ $steps = @(
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
+    @{ n = 'before';        a = { Run-Script 'before' 'solve\before.ps1' '' 12 } }        # read only: where the answers come from
     @{ n = 'forensics';     a = { Enter-Answers; Snap 'after-forensics' } }
     @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
     @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
@@ -366,6 +367,7 @@ if ($updMode -eq 'only') { $steps = @($steps | Where-Object { $_.n -in (@('snap-
 elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $updSteps }) }
 
 if (-not (Test-Path "$base\solve\forensics.json")) { $steps = @($steps | Where-Object { $_.n -ne 'forensics' }) }
+if (-not (Test-Path "$base\solve\before.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'before' }) }
 if (-not (Test-Path "$base\solve\solve.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'solve' }) }
 
 # Look only: collect what a player reads, change nothing, stop

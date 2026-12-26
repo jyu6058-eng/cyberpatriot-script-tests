@@ -110,6 +110,7 @@ jobs:
             drive_id: 1C1NOWtXT_qkRFRnK1tq9J9_iOC1WyY27
             size: 17424124571
             extra_scoring: ''
+            keep: iis,mysql,active directory
             archive_pw: QTl7t8qIGR
           # Windows images recommended in akshayrohatgi.com "How To Win CyberPatriot"
           - key: my-little-pony
