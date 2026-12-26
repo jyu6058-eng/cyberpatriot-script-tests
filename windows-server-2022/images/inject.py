@@ -47,6 +47,14 @@ def winpath(p):
     return 'C:\\' + os.path.relpath(p, MNT).replace('/', '\\')
 
 
+def fsize(p):
+    """Size of a file, or -1. On a compact Windows (Startup Central) the driver shows system files as links that lead nowhere."""
+    try:
+        return os.path.getsize(p)
+    except OSError:
+        return -1
+
+
 def tree(p, depth, indent='  ', maxn=60):
     try:
         names = sorted(os.listdir(p))
@@ -59,11 +67,7 @@ def tree(p, depth, indent='  ', maxn=60):
             if depth > 1:
                 tree(fp, depth - 1, indent + '  ', maxn)
         else:
-            try:
-                sz = os.path.getsize(fp)
-            except OSError:
-                sz = -1
-            say(f'{indent}{n}  ({sz} B)')
+            say(f'{indent}{n}  ({fsize(fp)} B)')
     if len(names) > maxn:
         say(f'{indent}... {len(names) - maxn} more')
 
@@ -253,7 +257,7 @@ for svc in ('EventLog', 'Schedule', 'Winmgmt', 'LanmanServer', 'RpcSs'):
     say(f"Tool health: service {svc} Start={val(h, n, 'Start') if n else 'MISSING'}")
 for exe in ('Windows/System32/cmd.exe', 'Windows/System32/WindowsPowerShell/v1.0/powershell.exe', 'Windows/System32/conhost.exe'):
     q = ci(exe)
-    say(f"Tool health: {exe}: {os.path.getsize(q) if q else 'MISSING'} bytes")
+    say(f"Tool health: {exe}: {(fsize(q) if fsize(q) >= 0 else 'compressed by Windows, not readable here,') if q else 'MISSING'} bytes")
 del h
 
 say('')
@@ -290,7 +294,7 @@ for root, dirs, files in os.walk(MNT):
             cands.append(os.path.join(root, f))
 say(f'\nScoring-related files ({len(cands)}):')
 for c in cands[:80]:
-    say(f'  {winpath(c)}  ({os.path.getsize(c)} B)')
+    say(f'  {winpath(c)}  ({fsize(c)} B)')
 
 # ------------------------------------------------------------------ README
 readme_text = ''
@@ -404,7 +408,7 @@ if main_user:
 sdir = os.path.join(OUT, 'score-shipped')
 os.makedirs(sdir, exist_ok=True)
 for i, c in enumerate(cands):
-    if re.search(r'(?i)\.(html?|txt|json)$', c) and os.path.getsize(c) < 5_000_000:
+    if re.search(r'(?i)\.(html?|txt|json)$', c) and 0 <= fsize(c) < 5_000_000:
         shutil.copy2(c, os.path.join(sdir, f'{i:02d}_{os.path.basename(c)}'))
 
 if SCORING_DAT:
