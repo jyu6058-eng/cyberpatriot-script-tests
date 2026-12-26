@@ -11,8 +11,7 @@ These are community practice images, not official CyberPatriot images. We solved
 | [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
 | [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |
 | [Town of Salem](town-of-salem.md) | 45 | **100** | 100 | Tested |
-
-Startup Central has no key yet.
+| [Startup Central](startup-central.md) (Server 2025) | not known | not known | 100 | Complete from the scoring list; not tested, Google Drive blocks the image |
 
 ## How to read a key
 

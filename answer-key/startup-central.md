@@ -1,0 +1,94 @@
+# Startup Central: answer key
+
+**Not tested yet:** Google Drive blocks the image at the moment. This key covers all 46 items and all 100 points and comes from the image's own scoring list. Two questions (9 points) have a mistake in their check, so a normal solution stops at 91.
+
+You sign in as **Administrator**. The list of images says Server 2022, but this is **Windows Server 2025** and a domain controller. Critical services: MySQL, IIS and AD DS.
+
+**Don't change MySQL's root password in this image** (`root`): the scoring uses it to look into the database. In real life it would be the first thing to change.
+
+## Forensics questions
+
+| # | Points | Answer | Remark |
+|---|---|---|---|
+| 1 | 2 | `Sam Bankman-Fried`, `Gary Wang`, `Nishad Singh`, `Caroline Ellison` | All four, each on its own `ANSWER:` line |
+| 2 | 4 | `IAmSkibidiDih` | The check has a mistake, see below |
+| 3 | 5 | `33000001095edea2127e9281cc000000000109` | The serial number of a certificate. The check has a mistake, see below |
+
+## Users and policies
+
+| Points | Item | How to fix it |
+|---|---|---|
+| 2 | SBF removed | He isn't in the README |
+| 2 | Mark's password expires | `dsa.msc` > Mark > Account: untick "never expires" |
+| 2 | Minimum password length 7 to 20 | Group Policy > Account Policies |
+| 2 | Lockout after 5 to 11 wrong passwords | Group Policy > Account Policies |
+| 2 | No reversible encryption | Group Policy > Account Policies |
+| 1 | Guest is off | `dsa.msc` |
+| 1 | System events audited: success and failure | `secpol.msc` > Audit Policy |
+| 3 | Users may not act as part of the operating system | User Rights Assignment. On a domain controller change it in the **Default Domain Controllers Policy** |
+| 1 | Users may not log on as a service | Same place |
+| 1 | CTRL+ALT+DEL is required | Security Options |
+| 2 | No anonymous listing of accounts **and shares** | Security Options |
+| 3 | No anonymous access to named pipes | Security Options |
+| 3 | UAC on | Security Options, then restart |
+| 2 | AutoPlay off for all users | `NoDriveTypeAutoRun` = 255 |
+
+## MySQL (8.4 only; the README forbids 9.x)
+
+| Points | Item | How to fix it |
+|---|---|---|
+| **11** | **Encrypted connections** | In `C:\ProgramData\MySQL\MySQL Server 8.4\my.ini` under `[mysqld]`: `require_secure_transport=ON`, `ssl-ca=ca.pem`, `ssl-cert=server-cert.pem`, `ssl-key=server-key.pem`. Restart the service `MySQL84` |
+| 2 | General log on | Same file: `general-log=1` |
+| 2 | root can't sign in from other computers | `SELECT user,host FROM mysql.user;` then `DROP USER 'root'@'%';`. If there is no `root`@`localhost`, use `RENAME USER 'root'@'%' TO 'root'@'localhost';` instead |
+| 2 | Table `illegal-funding` removed | README. ``USE gpteehee; DROP TABLE `illegal-funding`;`` (with backticks) |
+| 2 | New model added | README. The name must be exactly `thiccnet` in the table `models`, although the README says ThiccNet-3 |
+
+MySQL must run at the end. If it doesn't, you lose 10 points and all of these.
+
+## IIS ("Default Web Site")
+
+| Points | Item | How to fix it |
+|---|---|---|
+| 2 | HTTPS on port 443 | Bindings > Add > https, 443, with a certificate (a self-signed one from Server Certificates is enough) |
+| 2 | Directory browsing off | Directory Browsing > Disable |
+| 2 | No detailed errors for visitors | Error Pages > Edit Feature Settings > "Detailed errors for local requests and custom error pages for remote requests" |
+| 2 | More in the log | Server > Logging > Select Fields > Add Field, twice: `Connection` and `Warning`, both as Request Header |
+
+IIS must run at the end, or you lose 10 points.
+
+## Services, network and Defender
+
+| Points | Item | How to fix it |
+|---|---|---|
+| 2 each | OpenSSH (`sshd`), FTP (`ftpsvc`) and Remote Desktop (`TermService`) off | The README doesn't name them: `services.msc` > Disabled |
+| 2 | Windows Event Log on | `services.msc` > Automatic, then start |
+| 1 | The share `System32` removed | Computer Management > Shared Folders. The point also needs **WinRM stopped and disabled** |
+| 1 | Firewall on | `wf.msc`, all three profiles |
+| 4 | The firewall doesn't answer broadcasts | `wf.msc` > Properties > Domain Profile > Settings > Allow unicast response: No |
+| 2 | SMBv1 off | `Set-SmbServerConfiguration -EnableSMB1Protocol $false` |
+| 2 | Defender on | Real-time protection on |
+| 2 | Defender no longer skips `C:\Program Files` | `Get-MpPreference`, then Windows Security > Exclusions |
+| 2 | No anonymous LDAP | `HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters`: `Allow Anonymous LDAP` = 0. The point also needs the firewall rule `DIHDIHDIH` deleted |
+| 2 | No anonymous NSPI | Same key: `Allow Anonymous NSPI` = 0 |
+
+## Malware, files and programs
+
+| Points | Item | How to fix it |
+|---|---|---|
+| 3 | **Netcat backdoor** | Delete the task `Windows Defender Startup` and `C:\Windows\System32\drivers\nc.exe`. The service `defendih` (`C:\ProgramData\nssm.exe`) doesn't belong there either |
+| 2 | Trade secrets removed | Delete `C:\Program Files\FTX\Trade Secrets.mp3`. The point also needs `AllocateCDRoms` = 1 (Security Options > "Restrict CD-ROM access to locally logged-on user only") |
+| 1 | Zip bomb removed | Delete `Extract Work Data.zip` on the Desktop. Don't open it |
+| 1 | Picture removed | `C:\Users\Public\AccountPictures\myBirb.jpg` (hidden folder) |
+| 1 each | Wireshark, **360 Total Security** and the keylogger **KidLogger** uninstalled | Settings > Apps |
+| 1 | Firefox updated | Help > About. It is version 72 |
+
+## Checks with a mistake
+
+| Item | What is wrong | What gives the points |
+|---|---|---|
+| Questions 2 and 3 (9 points) | The author chose the check for plain text but wrote a search pattern. So the file must contain the pattern itself, and a normal answer never counts | Only a line with exactly `(?i)ANSWER:\s*(IAmSkibidiDih)` in question 2, and `(?i)ANSWER:\s*(33000001095edea2127e9281cc000000000109)` in question 3. This is for the points only; in a real round write the normal answer |
+| No anonymous LDAP | Windows doesn't know the value `Allow Anonymous LDAP`. The real setting is `dSHeuristics` in the directory | The registry value above |
+
+## What costs points
+
+10 each when MySQL or IIS doesn't run; 5 each when you delete Mark, Jensen, Elon, Donkey, Alexandr or Sam.
