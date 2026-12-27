@@ -1,3 +1,2 @@
-# keys of the images to run, empty = all (final version, December 27)
+# keys of the images to run, empty = all (Gemstones after the fix for its containers)
 gemstones
-potato
