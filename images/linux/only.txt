@@ -1,0 +1,3 @@
+# keys of the images to run, empty = all (final version, December 27)
+gemstones
+potato

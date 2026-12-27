@@ -1,0 +1,8 @@
+# botforge: what a person knows after reading its README
+=mford	Authorized Admins \[
+=jlee spectre axiom novalux	Authorized Standard Users
+=ssh nginx mariadb docker	Critical Services \(write
+# "BotForge is a Discord bot hosting provider ... on shared infrastructure": its platform stays
+n (Stop and disable|purge).*(docker|containerd)
+n (Stop|Disable|Remove the folder|Delete).*(botforge(\.service|-api|-web)|/opt/botforge[ '"/])
+n automatic login|autologin

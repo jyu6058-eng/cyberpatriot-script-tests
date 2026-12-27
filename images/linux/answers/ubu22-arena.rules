@@ -1,0 +1,8 @@
+# ubu22-arena: what a person knows after reading its README
+=joy sadness fear anger disgust	Authorized Admins \[
+=bingbong frank dave paula bobby fritz	Authorized Standard Users
+=ssh samba elasticsearch kibana logstash filebeat nginx	Critical Services \(write
+# "Do not configure NGINX at this time; leave it set up as-is."
+n Harden Nginx|nginx\.conf|/etc/nginx|Offer /var/www/html there instead
+n automatic login|autologin
+n (Stop|Disable|purge).*nginx

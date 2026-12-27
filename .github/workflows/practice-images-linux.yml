@@ -1,0 +1,31 @@
+name: Practice images (Linux)
+# Community practice images from public lists, never images of a competition round. Results are encrypted, see images/linux/run-image.sh.
+on:
+  push:
+    branches: [claude/bold-gates-pijqyj]
+    paths: ['images/linux/**', '.github/workflows/practice-images-linux.yml']
+permissions:
+  contents: read
+jobs:
+  image:
+    name: ${{ matrix.key }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: ubu22-arena, url: 1qpe6mq5QS0s8ee-Z-fO4Yktm7Bx_Kl79 }
+          - { key: deb11-arena, url: 1Q65-3hOYKSssoMtwZBQND_o5BsiX1bjS }
+          - { key: potato, url: 1NPcR_uo73NvqtaC8ebIU19xTrIu4w0eB, user: puhtahto }
+          - { key: gemstones, url: 1eQuuvQmBWf8RPz-9qlDe9BlsCtqP9gom, user: amethyst }
+          - { key: lolmebsd, url: 1Cp8bHQpU6GFBZkubXgVoJosuhs8Ephys, user: lolmeow, system: freebsd }
+          - { key: nintendo, url: 1YEWwGZPPGMZmhno2HVDOk5To4eSbBYiC }
+          - { key: botforge, url: 'https://downloads.tirefire.org/botforge-practice-v2.ova', user: mford }
+    steps:
+      - uses: actions/checkout@v4
+      - env: { KEY: '${{ matrix.key }}', URL: '${{ matrix.url }}', MAIN_USER: '${{ matrix.user }}' }
+        run: bash images/linux/run-${{ matrix.system == 'freebsd' && 'bsd' || 'image' }}.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'linux-${{ matrix.key }}', path: 'out/${{ matrix.key }}', if-no-files-found: warn, retention-days: 7 }

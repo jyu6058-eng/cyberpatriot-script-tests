@@ -1,0 +1,9 @@
+# potato: what a person knows after reading its README
+=puhtahto kennebec yukongold	Authorized Admins \[
+=vitelotte ratte luara bintje dore kingedward russianblue melody russetburbank kerrspink opperdoezer dukeofyork parel remarka tajgun gunda	Authorized Standard Users
+=mailcow postfix dovecot sogo php-fpm nginx mariadb redis rspamd docker	Critical Services \(write
+# "UFW port allowing and logging have already been configured. Please do not attempt to reconfigure these at the moment."
+n UFW|firewall|IPV6=yes|passive ports
+# "Mail-Only Users ... do NOT add as Linux users"
+n Create missing authorized user '(archibald|rutabaga|kohlrabi|hakurei|evangeline|elephantfoot|ube|airpotato)'
+n automatic login|autologin
