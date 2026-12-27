@@ -7,3 +7,5 @@ shortest 8 191,298 508,298 191,474 508,474
 # Page 3 "Choose your next step": Uninstall, then the green button
 70 410 3
 350 546 8
+# Page 4, a smaller window: Next. Then the removal runs
+276 310 35
