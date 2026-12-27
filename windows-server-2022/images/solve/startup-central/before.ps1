@@ -6,6 +6,8 @@ Head 'desktop'; Get-ChildItem -LiteralPath $desk -Force | ForEach-Object { "{0,1
 foreach ($i in 1, 2, 3) { Head "question $i"; Get-Content -LiteralPath "$desk\Forensics $i.txt" }
 Head 'FTX folder'; Get-ChildItem 'C:\Program Files\FTX', 'C:\Users\Public' -Recurse -Force -File | ForEach-Object { "{0,12}  {1}" -f $_.Length, $_.FullName }
 Head 'accounts'; Get-ADUser -Filter * -Properties Description, PasswordNeverExpires, info, MemberOf | ForEach-Object { "$($_.SamAccountName) | on $($_.Enabled) | never expires $($_.PasswordNeverExpires) | $($_.Description) | $($_.info) | $((@($_.MemberOf) -replace '^CN=([^,]+).*', '$1') -join ', ')" }
+foreach ($g in 'FTX', 'FTX Users') { "-- net group '$g'"; net.exe group "$g" 2>&1 | ForEach-Object { "$_" }; "-- net localgroup '$g'"; net.exe localgroup "$g" 2>&1 | ForEach-Object { "$_" } }
+Head 'who the service defendih signs in as'; Get-CimInstance Win32_Service -Filter "Name='defendih'" | ForEach-Object { "$($_.Name) | $($_.DisplayName) | $($_.StartName) | $($_.State)" }
 Head 'services that are not from Windows'; Get-CimInstance Win32_Service | Where-Object { $_.PathName -notmatch '(?i)\\windows\\|system32' } | ForEach-Object { "$($_.Name) | $($_.State) | $($_.StartMode) | $($_.PathName)" }
 Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\defendih\Parameters' | Format-List Application, AppParameters, AppDirectory | Out-String | Write-Host
 foreach ($s in 'WinRM', 'sshd', 'ftpsvc', 'TermService', 'EventLog', 'W3SVC', 'MySQL84', 'MySQL91', 'RemoteRegistry') { $x = Get-Service $s; if ($x) { "$s $($x.Status) $($x.StartType)" } else { "$s is not there" } }

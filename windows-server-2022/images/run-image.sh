@@ -25,6 +25,7 @@ if [ -n "${ONLY:-}" ] && [[ ",${ONLY// /}," != *",$KEY,"* ]]; then log "skipped 
 
 # Windows often freezes while it starts on this runner processor (8 of 12 runs, against 0 of 22 on all others, December 2026), and
 # such a run wastes a Google Drive download. When one image is run alone, stop before the download; start the run again for another machine.
+AGAIN=""; [ -f "$W/ready" ] && [ "${ONLY:-}" = "$KEY" ] && AGAIN=1      # a later round of the same job: the unpacked image is still here
 if [ "${ONLY:-}" = "$KEY" ] && [ "${ANY_CPU:-}" != yes ] && grep -q 'EPYC 9V74' /proc/cpuinfo; then
     echo "WRONG MACHINE: EPYC 9V74, nothing downloaded. Start this run again."; rm -rf "$OUT"; exit 75
 fi
@@ -44,6 +45,7 @@ if command -v pwsh >/dev/null; then
 fi
 
 # ------------------------------------------------------------ tools + disk
+if [ -n "$AGAIN" ]; then log "another round with the image unpacked before"; rm -f "$OUT"/pull.*; sudo umount /mnt/w /mnt/bl 2>/dev/null; for d in 0 1 2 3; do sudo qemu-nbd --disconnect /dev/nbd$d >/dev/null 2>&1; done; pkill -x qemu-system-x86 2>/dev/null; sudo rm -rf "$W"/disk*.qcow2 "$W/mon.sock" "$W/BCD" "$W/vars.fd" "$W/pull" "$W/pull.tgz"; fi
 log "freeing disk and installing tools"
 ( sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
     /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift 2>/dev/null ) &
@@ -60,6 +62,7 @@ df -h / | tail -1 | tee -a "$OUT/host.log"
 
 # ------------------------------------------------------------ download
 cd "$W"
+if [ -z "$AGAIN" ]; then
 log "downloading $TITLE ($EXPECT_SIZE bytes)"
 t0=$(date +%s)
 # When Drive's quota is used up it answers with a ~2 KB HTML page instead of the file; aria2c then
@@ -85,7 +88,7 @@ if [ -n "${EXPECT_SIZE:-}" ] && [ "$got" != "$EXPECT_SIZE" ]; then
     die "size mismatch: got $got, expected $EXPECT_SIZE"
 fi
 
-if [ $ok != 2 ] && [ -d "$KEPT" ] && [ -w "$KEPT" ] && [ -n "${EXPECT_SIZE:-}" ]; then ln archive "$KEPT/archive" 2>/dev/null || cp archive "$KEPT/archive"; date > "$KEPT/complete"; log "keeping a copy for the next run"; fi
+if [ $ok != 2 ] && [ -d "$KEPT" ] && [ -w "$KEPT" ] && [ -n "${EXPECT_SIZE:-}" ] && [ "$EXPECT_SIZE" -lt 10000000000 ]; then ln archive "$KEPT/archive" 2>/dev/null || cp archive "$KEPT/archive"; date > "$KEPT/complete"; log "keeping a copy for the next run"; fi
 
 if [ -n "${EXTRA_SCORING_ID:-}" ]; then
     curl -sSL --retry 5 -o "$W/scoring.dat" "$(url "$EXTRA_SCORING_ID")" && log "extra scoring.dat: $(stat -c %s "$W/scoring.dat") bytes"
@@ -98,6 +101,8 @@ pwarg="-p-"; [ -n "${ARCHIVE_PW:-}" ] && pwarg="-p$ARCHIVE_PW"   # some images p
 7z x -y -bd "$pwarg" -o"$W/ex" archive > "$OUT/extract.log" 2>&1 || { tail -20 "$OUT/extract.log"; die "extract failed"; }
 rm -f archive
 log "extracted in $(( $(date +%s) - t0 ))s: $(du -sh "$W/ex" | cut -f1)"
+touch "$W/ready"
+fi
 find "$W/ex" -type f -not -path '*/caches/*' -printf '%12s  %P\n' | sort -k2 > "$OUT/files.txt"
 df -h / | tail -1 | tee -a "$OUT/host.log"
 

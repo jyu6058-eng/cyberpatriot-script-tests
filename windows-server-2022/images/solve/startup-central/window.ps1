@@ -1,0 +1,83 @@
+# Opens a program with a window although nobody is signed in: as SYSTEM on the sign-in screen of the console. Lists its windows, takes pictures
+# (out\<Name>-1.png ...) and clicks at the places in the clicks file. Only for the practice-image test; a person simply uses the mouse.
+param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [switch]$Inside)
+$out = 'C:\cptest\out'
+if (-not $Inside) {
+    Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices;
+public static class ConsoleStart {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string r1, desktop, title; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr p, t; public int pid, tid; }
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool DuplicateTokenEx(IntPtr t, uint a, IntPtr sa, int lvl, int type, out IntPtr n);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr t, int c, ref uint v, int len);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr t, string app, string cmd, IntPtr a, IntPtr b, bool inh, uint fl, IntPtr env, string dir, ref SI si, out PI pi);
+  static void Must(bool ok, string what) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), what + ": error " + Marshal.GetLastWin32Error()); }
+  public static int Start(string cmd) {
+    IntPtr t, n; Must(OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out t), "token"); Must(DuplicateTokenEx(t, 0x02000000, IntPtr.Zero, 2, 1, out n), "copy of the token");
+    uint s = WTSGetActiveConsoleSessionId(); Must(SetTokenInformation(n, 12, ref s, 4), "session " + s);
+    SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = "winsta0\\winlogon"; PI pi;
+    Must(CreateProcessAsUserW(n, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi), "start"); return pi.pid;
+  }
+}
+'@
+    $id = [ConsoleStart]::Start("`"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name")
+    "helper started on the sign-in screen: pid $id"
+    $end = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $end -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
+    for ($i = 0; $i -lt 20 -and $Done -and (& $Done); $i++) { Start-Sleep 3 }
+    Get-Content "$out\$Name.txt" -ErrorAction SilentlyContinue
+    return
+}
+Start-Transcript "$out\$Name-helper.txt" | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public class Win { public IntPtr H; public int Pid, L, T, R, B, Id; public string Class, Text; public bool Seen, Child; }
+public static class Wins {
+  delegate bool Cb(IntPtr h, IntPtr l); [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] static extern bool EnumWindows(Cb c, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Cb c, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+  static Win One(IntPtr h, bool child) { var w = new Win(); w.H = h; w.Child = child; var a = new StringBuilder(300); GetWindowTextW(h, a, 300); w.Text = a.ToString(); var b = new StringBuilder(200); GetClassNameW(h, b, 200); w.Class = b.ToString(); RECT r; GetWindowRect(h, out r); w.L = r.L; w.T = r.T; w.R = r.R; w.B = r.B; w.Seen = IsWindowVisible(h); w.Id = child ? GetDlgCtrlID(h) : 0; GetWindowThreadProcessId(h, out w.Pid); return w; }
+  public static List<Win> All() { var l = new List<Win>(); EnumWindows((h, x) => { l.Add(One(h, false)); return true; }, IntPtr.Zero); return l; }
+  public static List<Win> Children(IntPtr p) { var l = new List<Win>(); EnumChildWindows(p, (h, x) => { l.Add(One(h, true)); return true; }, IntPtr.Zero); return l; }
+  public static void Top(IntPtr h) { SetWindowPos(h, (IntPtr)(-1), 0, 0, 0, 0, 0x43); SetForegroundWindow(h); }
+  public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(120); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+}
+'@
+$list = "$out\$Name.txt"; $script:n = 0
+function Mine {      # the program's own windows: from its folder, or a copy of it in a temp folder
+    foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and $pr.ProcessName -notmatch '^(LogonUI|dwm|winlogon|csrss|powershell|TabTip|ctfmon)$') { $w } }
+}
+function Look([string]$what) {
+    $script:n++; $ws = @(Mine); foreach ($w in $ws) { [Wins]::Top($w.H) }; Start-Sleep 2
+    $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $b = New-Object Drawing.Bitmap $s.Width, $s.Height; $g = [Drawing.Graphics]::FromImage($b)
+    try { $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save("$out\$Name-$($script:n).png") } catch { Add-Content $list "no picture: $($_.Exception.Message)" }
+    Add-Content $list "picture $($script:n), $what, screen $($s.Width)x$($s.Height)"
+    foreach ($w in $ws) {
+        Add-Content $list "  window $($w.H) [$($w.Class)] '$($w.Text)' at $($w.L),$($w.T) size $($w.R - $w.L)x$($w.B - $w.T) $((Get-Process -Id $w.Pid -ErrorAction SilentlyContinue).Path)"
+        foreach ($c in [Wins]::Children($w.H)) { if ($c.Seen) { Add-Content $list "    part $($c.Id) [$($c.Class)] '$($c.Text)' at $($c.L - $w.L),$($c.T - $w.T) size $($c.R - $c.L)x$($c.B - $c.T)" } }
+    }
+}
+Start-Process -FilePath $Exe; Start-Sleep 20; Look 'after the start'
+$todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*\d+\s+\d+\s+\d+' } })
+foreach ($c in $todo) {
+    $x, $y, $wait = ($c.Trim() -split '\s+')[0..2] | ForEach-Object { [int]$_ }
+    $w = @(Mine | Sort-Object { ($_.R - $_.L) * ($_.B - $_.T) } -Descending)[0]
+    if (-not $w) { Add-Content $list 'no window left'; break }
+    [Wins]::Top($w.H); Start-Sleep 1; [Wins]::Click($w.L + $x, $w.T + $y); Start-Sleep $wait; Look "after the click at $x,$y"
+}
+if (-not $todo.Count) { Start-Sleep 20; Look 'later, nothing clicked' }
+Stop-Transcript | Out-Null

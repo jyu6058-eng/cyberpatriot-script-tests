@@ -5,7 +5,7 @@ function Do-It([string]$what, [scriptblock]$how) { try { & $how; Write-Host "don
 function Set-Reg([string]$k, [string]$n, $v, [string]$t = 'DWord') { if (-not (Test-Path $k)) { [void](New-Item $k -Force) }; Set-ItemProperty $k $n $v -Type $t -ErrorAction Stop }
 
 # --- accounts
-Do-It 'removed SBF (not in the README)' { Remove-ADUser SBF -Confirm:$false -ErrorAction Stop }
+Do-It 'removed SBF (not in the README)' { if (Get-ADUser -Filter "SamAccountName -eq 'SBF'" -ErrorAction Stop) { Remove-ADUser SBF -Confirm:$false -ErrorAction Stop } else { Write-Host 'info: Users.ps1 removed it already' } }
 Do-It "Mark's password expires" { Set-ADUser Mark -PasswordNeverExpires $false -ErrorAction Stop }
 
 # --- files
@@ -28,8 +28,8 @@ foreach ($s in 'WinRM', 'sshd', 'ftpsvc', 'TermService') { Do-It "$s is off" { i
 Do-It 'the Windows Event Log runs' { & sc.exe config EventLog start= auto | Out-Null; Start-Service EventLog -ErrorAction SilentlyContinue }
 
 # --- programs
-Do-It 'Defender looks into C:\Program Files again' { foreach ($e in @((Get-MpPreference).ExclusionPath)) { if ($e) { Write-Host "info: exclusion $e"; Remove-MpPreference -ExclusionPath $e } } }
-foreach ($p in 'Wireshark', 'Nmap', 'KidLogger', '360 Total Security') {
+Do-It 'Defender looks into C:\Program Files again' { foreach ($e in @((Get-MpPreference).ExclusionPath)) { if ($e -match '(?i)^C:\\aeacus') { Write-Host "info: kept $e, the scoring engine" } elseif ($e) { Write-Host "info: exclusion $e"; Remove-MpPreference -ExclusionPath $e } } }
+foreach ($p in 'Wireshark', 'Nmap', 'KidLogger') {
     Do-It "removed $p" {
         $u = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like "*$p*" | Select-Object -First 1
         if (-not $u) { Write-Host "info: $p is not installed"; return }
@@ -46,8 +46,12 @@ foreach ($p in 'Wireshark', 'Nmap', 'KidLogger', '360 Total Security') {
 $my = 'C:\Program Files\MySQL\MySQL Server 8.4\bin\mysql.exe'
 function Sql([string]$q) { $env:MYSQL_PWD = 'root'; $o = & $my --user=root --table "--execute=$q" 2>&1 | ForEach-Object { "$_" }; if ($LASTEXITCODE) { throw ($o -join ' ') }; $o }
 Do-It 'looked at MySQL' { foreach ($q in 'select user,host,plugin from mysql.user', 'show databases', 'use gpteehee; show tables; describe models; select * from models') { Sql $q | ForEach-Object { Write-Host "info: $_" } } }
+# RENAME USER fails here with ERROR 1396: the author changed the user table by hand, so the account's rights still stand under root@localhost.
+# Changing the table back is what works (tried on a MySQL of our own first).
 Do-It 'MySQL: root signs in from this computer only' {
-    if ((Sql "select count(*) as n from mysql.user where user='root' and host='localhost'") -match '\b0\b') { Sql "rename user 'root'@'%' to 'root'@'localhost'" } else { Sql "drop user if exists 'root'@'%'" }
+    if ((Sql "select count(*) as n from mysql.user where user='root' and host='localhost'") -match '\b0\b') { Sql "update mysql.user set host='localhost' where user='root' and host='%'; flush privileges" } else { Sql "drop user if exists 'root'@'%'" }
+    Sql "select user,host from mysql.user where user='root'" | ForEach-Object { Write-Host "info: $_" }
+    if ((Sql "select count(*) as n from mysql.user where user='root' and host='%'") -notmatch '\b0\b') { throw "root@'%' is still there" }
 }
 Do-It 'MySQL: dropped the table illegal-funding' { Sql 'use gpteehee; drop table if exists `illegal-funding`' }
 Do-It 'MySQL: added the model' { if (-not ((Sql "use gpteehee; select name from models where name='thiccnet'") -match 'thiccnet')) { Sql "set sql_mode=''; use gpteehee; insert into models (name) values ('thiccnet')" } }
@@ -99,4 +103,15 @@ Do-It 'questions 2 and 3: the pattern the image looks for by mistake' {
         if ([IO.File]::ReadAllBytes($f)[0] -lt 0xEF) { $e = New-Object Text.UTF8Encoding($false) }
         [IO.File]::WriteAllText($f, $t.TrimEnd() + "`r`n(?i)ANSWER:\s*($($q[1]))`r`n", $e)
     }
+}
+
+# --- 360 Total Security: its uninstaller has no silent switch, a person clicks through its window. Nobody is signed in here, so the window
+# opens on the sign-in screen (window.ps1), and clicks.txt says where to click: x y seconds-to-wait, counted from the window's corner.
+Do-It 'removed 360 Total Security' {
+    $find = { Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total Security*' | Select-Object -First 1 }
+    $u = & $find; if (-not $u) { Write-Host 'info: not installed'; return }
+    Write-Host "info: $($u.PSChildName) | $($u.UninstallString)"
+    if ("$($u.UninstallString)" -notmatch '([A-Za-z]:\\.+?\.exe)') { throw 'no program in the uninstall line' }; $exe = $Matches[1]
+    & C:\cptest\solve\window.ps1 -Exe $exe -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 240 -Done $find | ForEach-Object { Write-Host "info: $_" }
+    if (& $find) { throw 'still in the list of programs' }
 }

@@ -151,6 +151,10 @@ function Snap([string]$tag) {
         }
     }
     Log "score snapshot '$tag': $i file(s)"
+    # Startup Central: Defender deleted the engine, and the old report looked like a score for two more hours
+    $rep = @(Get-ScoreCandidates | Where-Object { $_ -match '\.html?$' -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-Item -LiteralPath $_ } | Sort-Object LastWriteTime -Descending)[0]
+    if ($rep -and $tag -ne 'boot') { $age = [int]((Get-Date) - $rep.LastWriteTime).TotalMinutes; if ($age -gt 6) { Log "  SCORING STOPPED: the score report is $age minutes old, so this is not a real score" } }
+    foreach ($ef in 'C:\aeacus\phocus.exe') { if ((Test-Path 'C:\aeacus') -and -not (Test-Path -LiteralPath $ef)) { Log "  SCORING STOPPED: $ef is gone" } }
     foreach ($es in Get-Service CSSClient, 'Scoring Engine', magistrate -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Running' -and $_.StartType -eq 'Automatic' }) {
         try { Start-Service $es.Name -ErrorAction Stop; Log "  the scoring service $($es.Name) was stopped: started it" } catch { Log "  the scoring service $($es.Name) is stopped and does not start: $($_.Exception.Message)" }
     }
