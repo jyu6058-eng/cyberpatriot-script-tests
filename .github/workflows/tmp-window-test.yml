@@ -1,0 +1,46 @@
+name: Temporary - look at the 360 uninstaller
+# Throwaway machine, no rights on this repository. Only to see where a person clicks. Will be removed again.
+on:
+  push:
+    branches: [claude/gracious-ride-bu995q]
+    paths: ['.github/workflows/tmp-window-test.yml', 'windows-server-2022/images/solve/startup-central/window.ps1', 'windows-server-2022/images/solve/startup-central/clicks.txt']
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Install the program
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe -OutFile C:\s.exe -UseBasicParsing
+          if ((Get-FileHash C:\s.exe).Hash -ne 'AEF836BACF592B98DEF6B34368CFC57AA6FA046A38444AE450DE33BBC0FAEE34') { throw 'other file' }
+          Start-Process C:\s.exe '/S'
+          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\*\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' }
+          for ($i = 0; $i -lt 50 -and -not (& $f); $i++) { Start-Sleep 5 }
+          Start-Sleep 25; & $f | Format-List DisplayName, DisplayVersion, UninstallString, PSChildName
+      - name: Open the uninstaller the way the image test does it (as SYSTEM)
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
+          Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
+          Set-Content C:\cptest\go.ps1 @'
+          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
+          $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
+          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 240 -Done $f *>&1 | Out-File C:\cptest\out\outer.txt
+          "still installed: $([bool](& $f))" | Out-File C:\cptest\out\outer.txt -Append
+          Get-Process | Where-Object { $_.Path -match '360' } | ForEach-Object { "$($_.Name) $($_.Id) session $($_.SessionId) $($_.Path)" } | Out-File C:\cptest\out\procs.txt
+          query.exe session 2>&1 | Out-File C:\cptest\out\sessions.txt
+          'end' | Out-File C:\cptest\out\end.txt
+          '@
+          schtasks.exe /create /f /tn cpgo /ru SYSTEM /sc once /st 00:00 /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\cptest\go.ps1" | Out-Null
+          schtasks.exe /run /tn cpgo
+          for ($i = 0; $i -lt 75 -and -not (Test-Path C:\cptest\out\end.txt); $i++) { Start-Sleep 5 }
+          Get-Content C:\cptest\out\*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: window, path: C:\cptest\out }
