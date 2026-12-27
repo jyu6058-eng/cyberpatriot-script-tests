@@ -9,8 +9,7 @@ permissions:
 jobs:
   look:
     runs-on: windows-2022
-    timeout-minutes: 9
-    strategy: { fail-fast: false, matrix: { n: [1, 2, 3] } }
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -18,7 +17,7 @@ jobs:
         shell: powershell
         timeout-minutes: 5
         run: |
-          curl.exe -sSL -m 120 -o C:\s.exe https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe
+          curl.exe -sSL -m 280 --retry 3 -o C:\s.exe https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe
           if ((Get-FileHash C:\s.exe).Hash -ne 'AEF836BACF592B98DEF6B34368CFC57AA6FA046A38444AE450DE33BBC0FAEE34') { throw 'other file' }
           $d = 'C:\Program Files (x86)\360\Total Security'
           7z x -y -bd "-o$d" C:\s.exe | Select-Object -Last 3
@@ -27,13 +26,14 @@ jobs:
           Set-Item "$sw\App Paths\QHSafeMain.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\QHSafeMain.exe" Path $d
           Set-Item "$sw\App Paths\360safe.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\360safe.exe" Path $d
           Set-ItemProperty "$sw\Uninstall\360TotalSecurity" DisplayName '360 Total Security'; Set-ItemProperty "$sw\Uninstall\360TotalSecurity" UninstallString "$d\Uninstall.exe"
-      - name: Open the uninstaller the way the image test does it (as SYSTEM)
+      - name: Open the uninstaller as SYSTEM, 2 clicks
         shell: powershell
         timeout-minutes: 3
         run: |
+          Get-Process Uninstall -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-Item C:\cptest -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
           Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
-          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^\d' } | Select-Object -First ${{ matrix.n }})
+          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^\d' } | Select-Object -First 2)
           Set-Content C:\cptest\go.ps1 @'
           $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
           $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
@@ -49,4 +49,28 @@ jobs:
           Get-Content C:\cptest\out\*.txt
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'window-${{ matrix.n }}', path: C:\cptest\out }
+        with: { name: 'window-2', path: C:\cptest\out }
+      - name: Open the uninstaller as SYSTEM, 3 clicks
+        shell: powershell
+        timeout-minutes: 3
+        run: |
+          Get-Process Uninstall -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-Item C:\cptest -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
+          Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
+          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^\d' } | Select-Object -First 3)
+          Set-Content C:\cptest\go.ps1 @'
+          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
+          $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
+          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 80 -Done $f *>&1 | Out-File C:\cptest\out\outer.txt
+          "still installed: $([bool](& $f))" | Out-File C:\cptest\out\outer.txt -Append
+          Get-Process | Where-Object { $_.Path -match '360' } | ForEach-Object { "$($_.Name) $($_.Id) session $($_.SessionId) $($_.Path)" } | Out-File C:\cptest\out\procs.txt
+          query.exe session 2>&1 | Out-File C:\cptest\out\sessions.txt
+          'end' | Out-File C:\cptest\out\end.txt
+          '@
+          schtasks.exe /create /f /tn cpgo /ru SYSTEM /sc once /st 00:00 /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\cptest\go.ps1" | Out-Null
+          schtasks.exe /run /tn cpgo
+          for ($i = 0; $i -lt 30 -and -not (Test-Path C:\cptest\out\end.txt); $i++) { Start-Sleep 5 }
+          Get-Content C:\cptest\out\*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'window-3', path: C:\cptest\out }
