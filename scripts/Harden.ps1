@@ -698,6 +698,26 @@ foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
 
 # ------------------------------------------------------------------ 6. Defender
 Step 'Microsoft Defender'
+$engineRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|[A-Z]:\\(Program Files( \(x86\))?\\)?Scor(e|ing)([ _-]?(engine|client|server|report))?\\|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
+# Community scoring engines look like malware to Defender. While Defender could not see one (real-time protection off, or every .exe or the
+# whole drive skipped) nothing happened. The moment this section ends that, Defender deletes the engine and the score never changes again
+# (Startup Central: phocus.exe = "Trojan:Win64/Wingo!MTB"). So its folder becomes an exclusion first. Otherwise nothing is added.
+function Protect-ScoringEngine([bool]$wasOff) {
+    $exe = @(@(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object { if ("$($_.PathName)" -match '^\s*"?([A-Za-z]:\\.+?\.exe)') { $Matches[1] } }) + 'C:\aeacus\phocus.exe', 'C:\CyberPatriot\CCSClient.exe' |
+        Where-Object { $_ -match $engineRx -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)
+    if (-not $exe.Count) { return }
+    $now = Get-MpPreference -ErrorAction SilentlyContinue
+    if (-not $now) { $script:engineOpen = $true; return }     # the service is stopped: try again as soon as it runs
+    $script:engineOpen = $false
+    if (-not ($wasOff -or $now.DisableRealtimeMonitoring -or @($now.ExclusionExtension | Where-Object { $_ -match '^\.?exe$' }).Count -or @($now.ExclusionPath | Where-Object { $_ -match '^[A-Za-z]:\\?$' }).Count)) { return }
+    foreach ($x in $exe) {
+        $dir = $x -replace '\\[^\\]+$', ''
+        if ($dir -match '^(?i)[A-Z]:\\?$|^[A-Z]:\\(Windows|Users|ProgramData)(\\|$)|^[A-Z]:\\Program Files( \(x86\))?$') { $dir = $x }     # never a whole Windows folder: only that one file
+        if (@($now.ExclusionPath | Where-Object { $_ -and $_ -notmatch '^[A-Za-z]:\\?$' -and "$dir\".StartsWith($_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+        Run "tell Defender to leave the scoring engine alone: exclusion $dir (Defender takes it for malware and would delete it)" { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop }
+    }
+}
+$script:engineOpen = $false; Protect-ScoringEngine
 $dp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
 Remove-RegValue $dp 'DisableAntiSpyware'
 Remove-RegValue $dp 'DisableAntiVirus'
@@ -710,6 +730,7 @@ Run 'start the Defender service if stopped' {
         for ($i = 0; $i -lt 15 -and -not (Get-MpPreference -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
     }
 }
+if ($script:engineOpen) { Protect-ScoringEngine $true }
 Run 'turn on real-time, behavior, download and script scanning + PUA blocking' {
     Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -PUAProtection Enabled -ErrorAction Stop
 }
@@ -739,7 +760,7 @@ $ex = Get-MpPreference -ErrorAction SilentlyContinue
 if (-not $ex) { Say '  Defender does not answer, so its exclusions could not be checked: look at the WinDefend service' 'Yellow' }
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
-    Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"' 'Yellow'
+    Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path". Keep the scoring engine''s own folder, such as C:\aeacus' 'Yellow'
 }
 
 # ------------------------------------------------------------------ 7. system settings that are almost always scored safe

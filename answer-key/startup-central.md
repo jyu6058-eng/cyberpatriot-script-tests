@@ -4,6 +4,14 @@
 
 You sign in as **Administrator**. The list of images says Server 2022, but this is **Windows Server 2025** and a domain controller. Critical services: MySQL, IIS and AD DS.
 
+**Protect the scoring program before you touch Defender.** This image keeps Defender off and tells it to skip every `.exe`. As soon as you fix that, Defender deletes the scoring program `C:\aeacus\phocus.exe` (a false alarm) and your score never changes again. We saw it happen: the score stopped at 19. So run this first, as administrator:
+
+```powershell
+Add-MpPreference -ExclusionPath C:\aeacus
+```
+
+If it happened already, go back to your snapshot.
+
 **Don't change MySQL's root password in this image** (`root`): the scoring uses it to look into the database. In real life it would be the first thing to change.
 
 ## Forensics questions
@@ -39,7 +47,7 @@ You sign in as **Administrator**. The list of images says Server 2022, but this 
 |---|---|---|
 | **11** | **Encrypted connections** | In `C:\ProgramData\MySQL\MySQL Server 8.4\my.ini` under `[mysqld]`: `require_secure_transport=ON`, `ssl-ca=ca.pem`, `ssl-cert=server-cert.pem`, `ssl-key=server-key.pem`. Restart the service `MySQL84` |
 | 2 | General log on | Same file: `general-log=1` |
-| 2 | root can't sign in from other computers | `SELECT user,host FROM mysql.user;` then `DROP USER 'root'@'%';`. If there is no `root`@`localhost`, use `RENAME USER 'root'@'%' TO 'root'@'localhost';` instead |
+| 2 | root can't sign in from other computers | `UPDATE mysql.user SET host='localhost' WHERE user='root' AND host='%'; FLUSH PRIVILEGES;`. `RENAME USER` fails here with ERROR 1396, because the author changed that table by hand. Don't drop the account: it is the only root |
 | 2 | Table `illegal-funding` removed | README. ``USE gpteehee; DROP TABLE `illegal-funding`;`` (with backticks) |
 | 2 | New model added | README. The name must be exactly `thiccnet` in the table `models`, although the README says ThiccNet-3 |
 
@@ -81,6 +89,13 @@ IIS must run at the end, or you lose 10 points.
 | 1 | Picture removed | `C:\Users\Public\AccountPictures\myBirb.jpg` (hidden folder) |
 | 1 each | Wireshark, **360 Total Security** and the keylogger **KidLogger** uninstalled | Settings > Apps |
 | 1 | Firefox updated | Help > About. It is version 72 |
+
+**360 Total Security doesn't want to go.** Its uninstaller tries to keep you. This way worked in our test:
+
+1. "Before you go": the small **Next** at the bottom right, not the green button.
+2. "Do you have problems": **Next** under **"I do not need it"**. The four cards change places every time. Don't click Repair, it installs the program again.
+3. "Choose your next step": select **Uninstall** (Temporary Exit is selected at first), then the green button.
+4. **Next**, wait, then **Finish**, not "Install New Version".
 
 ## Checks with a mistake
 

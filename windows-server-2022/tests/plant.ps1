@@ -52,6 +52,8 @@ Plant 'lgpo-planted' {
     $e = if (Test-Path $pol) { Read-PolEntries $pol } else { New-Object System.Collections.Generic.List[object] }
     $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows NT\Printers'; Name = 'DisableHTTPPrinting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
     $e.Add([pscustomobject]@{ Key = 'Software\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 4; Data = [BitConverter]::GetBytes([uint32]0) })
+    # Startup Central: "Turn off AutoPlay" set to Disabled. Windows then deletes the value at every refresh
+    $e.Add([pscustomobject]@{ Key = 'Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = '**del.NoDriveTypeAutoRun'; Type = 1; Data = [Text.Encoding]::Unicode.GetBytes(' ' + [char]0) })
     Write-PolEntries $pol $e
     $ini = "$gp\gpt.ini"; $cse = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
     $t = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { "[General]`r`nVersion=0`r`n" }
