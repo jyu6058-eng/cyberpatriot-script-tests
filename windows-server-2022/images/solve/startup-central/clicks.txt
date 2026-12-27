@@ -8,4 +8,6 @@ shortest 8 191,298 508,298 191,474 508,474
 70 410 3
 350 546 8
 # Page 4, a smaller window: Next. Then the removal runs
-276 310 35
+276 310 60
+# Finish, not "Install New Version"
+153 331 5
