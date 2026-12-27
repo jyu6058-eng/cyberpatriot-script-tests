@@ -139,6 +139,11 @@ function Repair-PolFile([string]$polPath) {
     $changes = @(); $keep = New-Object System.Collections.Generic.List[object]
     foreach ($e in $entries) {
         $mk = ('machine\' + $e.Key + '\' + $e.Name).ToLower()
+        # A policy set to "Disabled" can be stored as **del.<name>: Windows then deletes that value at every refresh (Startup Central: AutoPlay)
+        if ("$($e.Name)".StartsWith('**del.')) {
+            $mk2 = ('machine\' + $e.Key + '\' + $e.Name.Substring(6)).ToLower()
+            if ($script:Desired.ContainsKey($mk2) -and [string]$script:Desired[$mk2][1] -in 'DWord', 'String', 'ExpandString', 'MultiString') { $e = [pscustomobject]@{ Key = $e.Key; Name = $e.Name.Substring(6); Type = 0; Data = [byte[]]@() }; $mk = $mk2 }
+        }
         if ($e.Name -and -not $e.Name.StartsWith('**') -and $script:Undesired.ContainsKey($mk)) { $changes += "removed $($e.Key)\$($e.Name)"; continue }
         if ($e.Name -and $script:Desired.ContainsKey($mk)) {
             $want = $script:Desired[$mk]; $wv = $want[0]; $code = $null; $bytes = $null
@@ -729,6 +734,25 @@ foreach ($pp in 'DomainProfile','PrivateProfile','PublicProfile') {
 
 # ------------------------------------------------------------------ 6. Defender
 Step 'Microsoft Defender'
+# Community scoring engines look like malware to Defender. While Defender could not see one (real-time protection off, or every .exe or the
+# whole drive skipped) nothing happened. The moment this section ends that, Defender deletes the engine and the score never changes again
+# (Startup Central: phocus.exe = "Trojan:Win64/Wingo!MTB"). So its folder becomes an exclusion first. Otherwise nothing is added.
+function Protect-ScoringEngine([bool]$wasOff) {
+    $exe = @(@(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object { if ("$($_.PathName)" -match '^\s*"?([A-Za-z]:\\.+?\.exe)') { $Matches[1] } }) + 'C:\aeacus\phocus.exe', 'C:\CyberPatriot\CCSClient.exe' |
+        Where-Object { $_ -match $engineRx -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)
+    if (-not $exe.Count) { return }
+    $now = Get-MpPreference -ErrorAction SilentlyContinue
+    if (-not $now) { $script:engineOpen = $true; return }     # the service is stopped: try again as soon as it runs
+    $script:engineOpen = $false
+    if (-not ($wasOff -or $now.DisableRealtimeMonitoring -or @($now.ExclusionExtension | Where-Object { $_ -match '^\.?exe$' }).Count -or @($now.ExclusionPath | Where-Object { $_ -match '^[A-Za-z]:\\?$' }).Count)) { return }
+    foreach ($x in $exe) {
+        $dir = $x -replace '\\[^\\]+$', ''
+        if ($dir -match '^(?i)[A-Z]:\\?$|^[A-Z]:\\(Windows|Users|ProgramData)(\\|$)|^[A-Z]:\\Program Files( \(x86\))?$') { $dir = $x }     # never a whole Windows folder: only that one file
+        if (@($now.ExclusionPath | Where-Object { $_ -and $_ -notmatch '^[A-Za-z]:\\?$' -and "$dir\".StartsWith($_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+        Run "tell Defender to leave the scoring engine alone: exclusion $dir (Defender takes it for malware and would delete it)" { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop }
+    }
+}
+$script:engineOpen = $false; Protect-ScoringEngine
 # On Windows Server, Defender is a removable feature. If it was uninstalled, put it back (needs a reboot).
 $wdFeat = Get-WindowsFeature -Name Windows-Defender -ErrorAction SilentlyContinue
 if ($wdFeat -and -not $wdFeat.Installed) {
@@ -751,6 +775,7 @@ if ($wd -and $wd.Status -ne 'Running' -and -not $DryRun) {
 # and every Set-MpPreference fails with 0x800106ba. Wait a little, then say so plainly instead of failing.
 $defReady = $DryRun
 for ($i = 0; $i -lt 30 -and -not $defReady; $i++) { $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and $st.AMServiceEnabled) { $defReady = $true } else { Start-Sleep 2 } }
+if ($script:engineOpen) { Protect-ScoringEngine $true }
 if (-not $defReady) {
     Say '  Defender is not fully running yet (it was disabled). REBOOT, then run Harden.ps1 again to finish the Defender settings (real-time, cloud, PUA, ASR).' 'Red'
 }
@@ -814,7 +839,7 @@ foreach ($x in @($ex.ExclusionPath) | Where-Object { $_ -match '^[A-Za-z]:\\?$' 
 $ex = Get-MpPreference -ErrorAction SilentlyContinue
 if ($ex.ExclusionPath -or $ex.ExclusionProcess -or $ex.ExclusionExtension) {
     Say "  Other Defender exclusions NOT removed automatically - review them: $((@($ex.ExclusionPath) + @($ex.ExclusionProcess) + @($ex.ExclusionExtension) | Where-Object { $_ }) -join '; ')" 'Yellow'
-    Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"  (or -ExclusionProcess / -ExclusionExtension)' 'Yellow'
+    Say '  Remove one with: Remove-MpPreference -ExclusionPath "C:\path"  (or -ExclusionProcess / -ExclusionExtension). Keep the scoring engine''s own folder, such as C:\aeacus' 'Yellow'
 }
 
 # ------------------------------------------------------------------ 7. system settings that are almost always scored safe

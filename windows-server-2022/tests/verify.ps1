@@ -334,6 +334,7 @@ if (Planted 'malware-exclusion') {
     $mpNow = Get-MpPreference
     Rec 'Harden.ps1' 'Defender exclusions for unsigned rvlkl.exe removed (path and process)' ((@($mpNow.ExclusionPath) -notcontains "$env:windir\System32\rvlkl.exe") -and (@($mpNow.ExclusionProcess) -notcontains "$env:windir\System32\rvlkl.exe")) "path: $($mpNow.ExclusionPath -join '; ') process: $($mpNow.ExclusionProcess -join '; ')"
 }
+if (Planted 'engine-aeacus') { Rec 'Harden.ps1' 'Defender leaves the scoring engine alone (C:\aeacus is an exclusion)' ((@((Get-MpPreference).ExclusionPath) -contains 'C:\aeacus') -and (Test-Path 'C:\aeacus\phocus.exe')) "now: $((Get-MpPreference).ExclusionPath -join ', ')" }
 if (Planted 'exclusion-whole-drive') { Rec 'Harden.ps1' 'Whole-drive C:\ Defender exclusion removed' (@((Get-MpPreference).ExclusionPath) -notcontains 'C:\') }
 if (Planted 'text-secrets') { Rec 'Audit detects' 'Order numbers are not taken for card numbers' (-not (Has $before 'orders\.txt')) }
 if (Planted 'vbs-ms-task') { Rec 'Audit detects' 'Windows'' own script task (GatherNetworkInfo) is not reported' (-not (Has $before 'GatherNetworkInfo')) }
@@ -345,6 +346,8 @@ if (Planted 'lgpo-planted') {
     # Harden ends with gpupdate /force, so these only hold if Harden also fixed the local Registry.pol
     Rec 'Harden.ps1 (local GPO)' 'Printing over HTTP still off after Harden''s own gpupdate' ((RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableHTTPPrinting') -eq 1) "is $(RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers' 'DisableHTTPPrinting')"
     Rec 'Harden.ps1 (local GPO)' 'Cloud protection policy stays removed after gpupdate' ($null -eq (RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet' 'SpynetReporting'))
+    $ar = RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun'
+    Rec 'Harden.ps1 (local GPO)' 'AutoPlay stays off although a policy deletes that value' ($ar -eq 255) "is $ar"
     $lp = [IO.File]::ReadAllBytes("$env:windir\System32\GroupPolicy\Machine\Registry.pol")
     $lpText = [Text.Encoding]::Unicode.GetString($lp, 8, $lp.Length - 8)
     Rec 'Harden.ps1 (local GPO)' 'Local Registry.pol no longer holds SpynetReporting' ($lpText -notmatch 'SpynetReporting')
