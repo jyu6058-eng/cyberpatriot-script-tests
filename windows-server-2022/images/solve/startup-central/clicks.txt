@@ -1,4 +1,4 @@
-# x y seconds: where to click in the uninstaller of 360 Total Security, counted from the corner of its 700x592 window
+# x y seconds: where to click in the uninstaller of 360 Total Security, counted from the corner of its window
+# page 1 "Before you go": Next. Page 2 "Do you have problems": Next under "I do not need it" (Repair would install it again)
 646 545 4
-646 545 4
-646 545 4
+508 298 6
