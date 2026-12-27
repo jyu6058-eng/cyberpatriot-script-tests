@@ -58,9 +58,9 @@ public static class Wins {
   public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(120); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
 }
 '@
-$list = "$out\$Name.txt"; $script:n = 0
+$list = "$out\$Name.txt"; $script:n = 0; $own = [IO.Path]::GetFileNameWithoutExtension($Exe); $home0 = Split-Path $Exe
 function Mine {      # the program's own windows: from its folder, or a copy of it in a temp folder
-    foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and $pr.ProcessName -notmatch '^(LogonUI|dwm|winlogon|csrss|powershell|TabTip|ctfmon)$') { $w } }
+    foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and $w.Class -notlike '*Shadow*' -and ($pr.ProcessName -eq $own -or "$($pr.Path)" -like "$home0\*" -or "$($pr.Path)" -match '\\Temp\\')) { $w } }
 }
 function Look([string]$what) {
     $script:n++; $ws = @(Mine); foreach ($w in $ws) { [Wins]::Top($w.H) }; Start-Sleep 2
