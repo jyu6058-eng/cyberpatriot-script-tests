@@ -33,7 +33,7 @@ jobs:
           Get-Process Uninstall -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-Item C:\cptest -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
           Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
-          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^\d' } | Select-Object -First 3)
+          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^(\d|shortest)' } | Select-Object -First 3)
           Set-Content C:\cptest\go.ps1 @'
           $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
           $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
@@ -57,7 +57,7 @@ jobs:
           Get-Process Uninstall -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-Item C:\cptest -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
           Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
-          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^\d' } | Select-Object -First 3)
+          Set-Content C:\cptest\solve\clicks.txt @(Get-Content C:\cptest\solve\clicks.txt | Where-Object { $_ -match '^(\d|shortest)' } | Select-Object -First 3)
           Set-Content C:\cptest\go.ps1 @'
           $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
           $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }

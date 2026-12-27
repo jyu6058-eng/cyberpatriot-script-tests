@@ -1,6 +1,6 @@
-# x y seconds: where to click in the uninstaller of 360 Total Security, counted from the corner of its window
-# page 1 "Before you go": Next. Page 2 "Do you have problems": Next under "I do not need it" (Repair would install it again)
+# The way through the uninstaller of 360 Total Security. One line = one click, counted from the corner of its window:
+#   x y seconds-to-wait            or   shortest seconds-to-wait x,y x,y ...   (the place with the shortest blue link)
+# Page 1 "Before you go": Next at the bottom right, not the green button
 646 545 4
-508 298 8
-# a message of its browser protection, which wants a signed-in administrator: OK
-412 152 12
+# Page 2 "Do you have problems": Next under "I do not need it". The four cards change places every time. Repair would install it again
+shortest 8 191,298 508,298 191,474 508,474

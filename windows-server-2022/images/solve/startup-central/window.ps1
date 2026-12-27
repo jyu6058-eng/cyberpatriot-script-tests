@@ -62,6 +62,16 @@ $list = "$out\$Name.txt"; $script:n = 0; $own = [IO.Path]::GetFileNameWithoutExt
 function Mine {      # the program's own windows: from its folder, or a copy of it in a temp folder
     foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and "$($w.Class) $($w.Text)" -notlike '*Shadow*' -and ($pr.ProcessName -eq $own -or "$($pr.Path)" -like "$home0\*" -or "$($pr.Path)" -match '\\Temp\\')) { $w } }
 }
+# Of several places, the one with the shortest blue link: the uninstaller shuffles its cards, but "Next >" is always the shortest
+function Shortest($w, [string[]]$places) {
+    $best = $null; $short = 999
+    foreach ($pl in $places) {
+        $cx, $cy = $pl -split ',' | ForEach-Object { [int]$_ }; $b = New-Object Drawing.Bitmap 240, 22; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($w.L + $cx - 120, $w.T + $cy - 10, 0, 0, $b.Size)
+        $lo = 999; $hi = -1; for ($i = 0; $i -lt 240; $i++) { for ($j = 0; $j -lt 22; $j++) { $px = $b.GetPixel($i, $j); if ([int]$px.B - [int]$px.R -gt 90) { if ($i -lt $lo) { $lo = $i }; if ($i -gt $hi) { $hi = $i }; break } } }
+        $len = $hi - $lo + 1; Add-Content $list "  link at ${pl}: $len wide"; if ($hi -ge 0 -and $len -gt 15 -and $len -lt $short) { $short = $len; $best = @($cx, $cy) }
+    }
+    return $best
+}
 function Look([string]$what) {
     $script:n++; $ws = @(Mine); foreach ($w in $ws) { [Wins]::Top($w.H) }; Start-Sleep 2
     $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $b = New-Object Drawing.Bitmap $s.Width, $s.Height; $g = [Drawing.Graphics]::FromImage($b)
@@ -73,12 +83,13 @@ function Look([string]$what) {
     }
 }
 Start-Process -FilePath $Exe; Start-Sleep 20; Look 'after the start'
-$todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*\d+\s+\d+\s+\d+' } })
+$todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*(\d+\s+\d+\s+\d+|shortest\s+\d+\s+\d+,\d+)' } })
 foreach ($c in $todo) {
-    $x, $y, $wait = ($c.Trim() -split '\s+')[0..2] | ForEach-Object { [int]$_ }
     $w = @(Mine | Sort-Object { ($_.R - $_.L) * ($_.B - $_.T) } -Descending)[0]
     if (-not $w) { Add-Content $list 'no window left'; break }
-    [Wins]::Top($w.H); Start-Sleep 1; [Wins]::Click($w.L + $x, $w.T + $y); Start-Sleep $wait; Look "after the click at $x,$y"
+    [Wins]::Top($w.H); Start-Sleep 1; $f = $c.Trim() -split '\s+'
+    if ($f[0] -eq 'shortest') { $wait = [int]$f[1]; $x, $y = Shortest $w $f[2..($f.Count - 1)]; if (-not $x) { Add-Content $list 'no blue link found'; break } } else { $x, $y, $wait = $f[0..2] | ForEach-Object { [int]$_ } }
+    [Wins]::Click($w.L + $x, $w.T + $y); Start-Sleep $wait; Look "after the click at $x,$y"
 }
 if (-not $todo.Count) { Start-Sleep 20; Look 'later, nothing clicked' }
 Stop-Transcript | Out-Null
