@@ -831,6 +831,42 @@ upgrade_packages() {
   return "$rc"
 }
 
+install_updates() {
+  # All updates of packages and snaps, and what they must not leave behind
+  local _up_rc=0 _avail_mb=0 _nullok=0
+  grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null && _nullok=1
+  apt-get clean >/dev/null 2>&1 || true
+  _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+  if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2500 )) && command -v snap >/dev/null 2>&1; then
+    finding INFO "Low disk space (${_avail_mb}MB free on /) — removing disabled snap revisions before upgrade."
+    drop_old_snaps
+  fi
+  local _ran; _ran="$(running_services)"
+  upgrade_packages || _up_rc=$?
+  invalidate_owned_db
+  start_lost_services "$_ran"
+  apt-get clean >/dev/null 2>&1 || true
+  { [[ -n "$UP_LEFT" ]] || (( $(free_mb) < $(disk_reserve) + 1000 )); } && keep_room
+  if command -v snap >/dev/null 2>&1; then
+    refresh_snaps
+  fi
+  # Re-strip nullok if dist-upgrade triggered pam-auth-update
+  if (( _nullok == 0 )) && grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null; then
+    backup_file /etc/pam.d/common-auth
+    sed_i '/^[[:space:]]*auth[[:space:]].*pam_unix\.so/ s/[[:space:]]+nullok(_secure)?//g' /etc/pam.d/common-auth
+    finding INFO "Re-stripped nullok from /etc/pam.d/common-auth after dist-upgrade."
+  fi
+  if (( _up_rc == 0 && APT_UPDATE_FAILED == 1 )); then
+    finding WARN "dist-upgrade ran, but the package lists are old (apt-get update failed), so updates can be missing: repair the sources or the network and run it again."
+  elif (( _up_rc == 0 )); then
+    finding FIXED "Completed dist-upgrade (and snap refresh if available)."
+  elif (( _up_rc == 2 )); then
+    finding WARN "Installed the updates that fit on the disk ($(free_mb) MB are free). Not updated: $(tr ' ' '\n' <<< "$UP_LEFT" | grep . | xargs | cut -c1-400). Make room and run: apt-get dist-upgrade"
+  else
+    finding WARN "Some updates failed: see the messages of apt above, and 'dpkg --audit'."
+  fi
+}
+
 drop_old_snaps() {
   # snapd keeps the previous version of each snap, which takes as much room as the new one
   local name rev
@@ -1271,9 +1307,11 @@ critical_pkg_re() {
   printf '^(%s)(-[0-9.]+)?$' "${re#|}"
 }
 
-APT_PATIENCE=600      # seconds that all waiting for other programs may take together
+APT_PATIENCE=120      # seconds that the waiting for other programs may still take. Short, because most work goes on without
+                      # the package system; the updates get more, and what is left is done at the end
 LATE_PURGE=""         # packages that could not be removed at once
 LATE_REINSTALL=""     # packages with a replaced program that could not be put back at once
+LATE_UPGRADE=""       # 1 = the updates could not run because another program used the package system
 apt_free() {
   # Automatic updates or the software centre can use the package system for many minutes. True if it is free (now)
   local l pid name="" told=""
@@ -1288,7 +1326,7 @@ apt_free() {
     # It only looks for updates, and starts again by itself
     if [[ "$name" == packagekitd && "$told" != stopped ]]; then timeout 30 systemctl stop packagekit >/dev/null 2>&1; told=stopped; sleep 1; continue; fi
     if (( APT_PATIENCE <= 0 )); then finding WARN "The program '${name:-unknown}' (PID $pid) still uses the package system."; return 1; fi
-    [[ -n "$told" ]] || { finding INFO "The program '${name:-unknown}' (PID $pid) uses the package system (automatic updates?). Waiting for it, at most $((APT_PATIENCE / 60)) minutes in this run ..."; told=1; }
+    [[ -n "$told" ]] || { finding INFO "The program '${name:-unknown}' (PID $pid) uses the package system (automatic updates?). Waiting for it, at most $APT_PATIENCE seconds ..."; told=1; }
     sleep 5; APT_PATIENCE=$((APT_PATIENCE - 5))
   done
 }
@@ -1304,6 +1342,11 @@ late_work() {
     for p in "${left[@]}"; do pkg_installed "$p" || gone+=("$p"); done
     (( ${#gone[@]} == 0 )) || finding FIXED "Purged packages at the second try: ${gone[*]}"
     (( ${#gone[@]} == ${#left[@]} )) || finding WARN "Still installed: $(printf '%s\n' "${left[@]}" | grep -vxF -f <(printf '%s\n' "${gone[@]}" x) | xargs). See why with: apt-get purge PACKAGE"
+  fi
+  if [[ -n "$LATE_UPGRADE" ]]; then
+    LATE_UPGRADE=""; APT_PATIENCE=$((APT_PATIENCE + 300))
+    if apt_free; then install_updates
+    else finding HIGH "The updates are NOT installed: another program used the package system all the time. Run later: apt-get update; apt-get dist-upgrade"; fi
   fi
   for p in $LATE_REINSTALL; do
     if reinstall_original "$p"; then finding FIXED "The programs of the package $p are the original ones again."
@@ -5855,9 +5898,15 @@ container_weak_lines() {
       for (i = 1; i <= NR; i++) if (i in o) print i "\t" o[i]
     }' "$f"
   n=0
+  local private="" re='^[[:space:]]*remote[[:space:]]+(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|::1|f[cd][0-9a-f]{2}:)[^{]*\{'
   while IFS= read -r l || [[ -n "$l" ]]; do
     n=$((n + 1)); new=""
     [[ "$l" =~ ^[[:space:]]*([#\;]|$) ]] && continue
+    if [[ "$kind" == dovecot ]]; then
+      # "remote 127.0.0.1 { disable_plaintext_auth = no }": the web mail of the same computer logs in like this (Mailcow ships it)
+      [[ "$l" =~ $re ]] && private=1
+      if [[ -n "$private" ]]; then [[ "$l" == *"}"* ]] && private=""; [[ "$l" == *disable_plaintext_auth* ]] && continue; fi
+    fi
     case "$kind" in
       php) new="$(sed -nE 's/^([[:space:]]*(php_admin_(flag|value)\[)?(expose_php|display_errors|display_startup_errors|allow_url_include)\]?[[:space:]]*=[[:space:]]*)"?(on|1|true|yes|stdout)"?[[:space:]]*$/\1Off/Ip' <<< "$l")" ;;
       postfix) new="$(sed -nE 's/^([[:space:]]*disable_vrfy_command[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*smtpd_helo_required[[:space:]]*=[[:space:]]*)no\b.*/\1yes/p; s/^([[:space:]]*(smtpd?|lmtp)_tls_(mandatory_)?protocols[[:space:]]*=[[:space:]]*).*(\bSSLv[23]|\bTLSv1(\.1)?)\b.*/&/p' <<< "$l")"
@@ -9401,37 +9450,11 @@ EOF
     crit_up="$(apt list --upgradable 2>/dev/null | grep -E '^(chromium|chromium-browser|firefox|firefox-esr|openssh-server|openssl|sudo|linux-image)' | cut -d/ -f1 | tr '\n' ' ' | xargs 2>/dev/null || true)"
     [[ -n "$crit_up" ]] && finding HIGH "Critical packages with updates available: $crit_up"
     if ask_yes_no "Run apt-get dist-upgrade and snap refresh now?"; then
-      local _up_rc=0 _avail_mb=0 _nullok=0
-      grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null && _nullok=1
-      apt-get clean >/dev/null 2>&1 || true
-      _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-      if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2500 )) && command -v snap >/dev/null 2>&1; then
-        finding INFO "Low disk space (${_avail_mb}MB free on /) — removing disabled snap revisions before upgrade."
-        drop_old_snaps
-      fi
-      local _ran; _ran="$(running_services)"
-      upgrade_packages || _up_rc=$?
-      invalidate_owned_db
-      start_lost_services "$_ran"
-      apt-get clean >/dev/null 2>&1 || true
-      { [[ -n "$UP_LEFT" ]] || (( $(free_mb) < $(disk_reserve) + 1000 )); } && keep_room
-      if command -v snap >/dev/null 2>&1; then
-        refresh_snaps
-      fi
-      # Re-strip nullok if dist-upgrade triggered pam-auth-update
-      if (( _nullok == 0 )) && grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null; then
-        backup_file /etc/pam.d/common-auth
-        sed_i '/^[[:space:]]*auth[[:space:]].*pam_unix\.so/ s/[[:space:]]+nullok(_secure)?//g' /etc/pam.d/common-auth
-        finding INFO "Re-stripped nullok from /etc/pam.d/common-auth after dist-upgrade."
-      fi
-      if (( _up_rc == 0 && APT_UPDATE_FAILED == 1 )); then
-        finding WARN "dist-upgrade ran, but the package lists are old (apt-get update failed), so updates can be missing: repair the sources or the network and run it again."
-      elif (( _up_rc == 0 )); then
-        finding FIXED "Completed dist-upgrade (and snap refresh if available)."
-      elif (( _up_rc == 2 )); then
-        finding WARN "Installed the updates that fit on the disk ($(free_mb) MB are free). Not updated: $(tr ' ' '\n' <<< "$UP_LEFT" | grep . | xargs | cut -c1-400). Make room and run: apt-get dist-upgrade"
+      APT_PATIENCE=$((APT_PATIENCE + 480))
+      if apt_free; then install_updates
       else
-        finding WARN "Some updates failed: see the messages of apt above, and 'dpkg --audit'."
+        LATE_UPGRADE=1
+        finding WARN "The updates cannot run yet. They are tried again at the end of this run."
       fi
     fi
   fi
@@ -10331,7 +10354,7 @@ after_crash() {
   state="$WORK_DIR/continue-$RUN_ID"
   (umask 077; for v in RUN_ID BACKUP_DIR MANIFEST LOG_FILE REPORT_FILE MODE ASSUME_YES NO_COLOR ONLY_SECTIONS APT_UPDATED APT_UPDATE_FAILED REBOOT_NEEDED AUTHORIZED_ADMINS AUTHORIZED_USERS \
       CRITICAL_SERVICES CRIT_NAMED PROHIBITED_SOFTWARE CUSTOM_GROUPS CUSTOM_GROUP_ADDS FTP_MODE FTP_ANON_ROOT NEW_PASSWORD EXTRA_PORTS README_ARG README_LOADED README_FILE README_TEXT README_USERS_NONE \
-      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS RAN_BEFORE BOXES_BEFORE LATE_PURGE LATE_REINSTALL APT_PATIENCE; do
+      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS RAN_BEFORE BOXES_BEFORE LATE_PURGE LATE_REINSTALL LATE_UPGRADE APT_PATIENCE; do
       printf '%s=%q\n' "$v" "${!v}"; done > "$state")
   CCP_CONTINUE="$state" exec bash "$0"
 }
