@@ -1,2 +1,3 @@
-# keys of the images to run, empty = all (Gemstones after the fix for its containers)
+# keys of the images to run, empty = all (both with the version that is to be merged)
 gemstones
+potato
