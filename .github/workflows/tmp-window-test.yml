@@ -13,19 +13,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - name: Install the program
+      - name: Unpack the program without installing it (its network filter cuts the machine off)
         shell: powershell
+        timeout-minutes: 5
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          Invoke-WebRequest https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe -OutFile C:\s.exe -UseBasicParsing
+          curl.exe -sSL -m 120 -o C:\s.exe https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe
           if ((Get-FileHash C:\s.exe).Hash -ne 'AEF836BACF592B98DEF6B34368CFC57AA6FA046A38444AE450DE33BBC0FAEE34') { throw 'other file' }
-          # detached: programs that keep running must not hold this step open
-          Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = 'C:\s.exe /S' } | Select-Object ProcessId, ReturnValue
-          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\*\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' }
-          for ($i = 0; $i -lt 50 -and -not (& $f); $i++) { Start-Sleep 5; if ($i % 6 -eq 0) { "$($i * 5) s: $(@(Get-Process | Where-Object { $_.Path -match '360|\\s\.exe' } | ForEach-Object Name) -join ', ')" } }
-          Start-Sleep 25; & $f | Format-List DisplayName, DisplayVersion, UninstallString, PSChildName
+          $d = 'C:\Program Files (x86)\360\Total Security'
+          7z x -y -bd "-o$d" C:\s.exe | Select-Object -Last 3
+          $sw = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion'
+          foreach ($k in "$sw\App Paths\QHSafeMain.exe", "$sw\App Paths\360safe.exe", "$sw\Uninstall\360TotalSecurity") { New-Item $k -Force | Out-Null }
+          Set-Item "$sw\App Paths\QHSafeMain.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\QHSafeMain.exe" Path $d
+          Set-Item "$sw\App Paths\360safe.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\360safe.exe" Path $d
+          Set-ItemProperty "$sw\Uninstall\360TotalSecurity" DisplayName '360 Total Security'; Set-ItemProperty "$sw\Uninstall\360TotalSecurity" UninstallString "$d\Uninstall.exe"
       - name: Open the uninstaller the way the image test does it (as SYSTEM)
         shell: powershell
+        timeout-minutes: 8
         run: |
           New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
           Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
