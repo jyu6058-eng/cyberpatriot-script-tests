@@ -201,9 +201,12 @@ log "Windows is on disk$WINDISK partition $WINPNUM$( [ $BITLOCKER = 1 ] && echo 
 if [ -n "${PULL_PATHS:-}" ]; then
     [ "${KEEP_RW:-0}" = 1 ] || mount_win "$WINPART" ro || { nbd_down; die "cannot mount Windows read-only"; }
     mkdir -p "$W/pull"
-    for rel in ${PULL_PATHS//,/ }; do
-        src=$(sudo find /mnt/w -mindepth 1 -maxdepth 1 -iname "$rel" -print -quit 2>/dev/null)
-        if [ -n "$src" ]; then sudo cp -r "$src" "$W/pull/" && log "pulled C:\\$(basename "$src") ($(sudo du -sh "$src" | cut -f1))"; else log "not found: C:\\$rel"; fi
+    # a top-level folder (aeacus), or one file or folder deeper down (Program Files/Some Program/x.exe)
+    IFS=, read -ra rels <<< "$PULL_PATHS"
+    for rel in "${rels[@]}"; do
+        src=/mnt/w; IFS=/ read -ra parts <<< "$rel"
+        for part in "${parts[@]}"; do src=$(sudo find "$src" -mindepth 1 -maxdepth 1 -iname "$part" -print -quit 2>/dev/null); [ -n "$src" ] || break; done
+        if [ -n "$src" ]; then sudo cp -r "$src" "$W/pull/" && log "pulled $rel ($(sudo du -sh "$src" | cut -f1))"; else log "not found: $rel"; fi
     done
     [ -f "$W/scoring.dat" ] && cp "$W/scoring.dat" "$W/pull/extra-scoring.dat"      # the newer scoring file some images need
     GO_ON=""; if [ -n "$EVIDENCE" ] || [ "${SOLVE:-}" = yes ]; then GO_ON=1; fi      # one download, both jobs: copy the folder, then start the image too
