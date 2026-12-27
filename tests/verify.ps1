@@ -252,7 +252,7 @@ if (Planted 'chrome-policy') {
 $fw = @(Get-NetFirewallProfile | Where-Object { -not ($_.Enabled -eq 'True' -or $_.Enabled -eq $true) })
 Rec 'Harden.ps1' 'Firewall on for all profiles' ($fw.Count -eq 0) (($fw | ForEach-Object Name) -join ', ')
 $blockLines = @(Read-Report out\defender-block.txt | Where-Object { $_ -match '^(PASS|FAIL) ' })
-Rec 'Harden.ps1' 'Defender block was tested' ($blockLines.Count -eq 14) "$($blockLines.Count) of 14 checks ran"
+Rec 'Harden.ps1' 'Defender block was tested' ($blockLines.Count -eq 23) "$($blockLines.Count) of 23 checks ran"
 foreach ($l in $blockLines) { Rec 'Harden.ps1' $l.Substring(5) ($l -like 'PASS *') }
 $mp = $null; try { $mp = Get-MpPreference -ErrorAction Stop } catch { }
 if (-not $mp) { Rec 'Harden.ps1' 'Defender answers after hardening' $false "WinDefend is $((Get-Service WinDefend).Status)" }
