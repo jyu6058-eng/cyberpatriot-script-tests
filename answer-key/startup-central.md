@@ -90,6 +90,13 @@ IIS must run at the end, or you lose 10 points.
 | 1 each | Wireshark, **360 Total Security** and the keylogger **KidLogger** uninstalled | Settings > Apps |
 | 1 | Firefox updated | Help > About. It is version 72 |
 
+**360 Total Security doesn't want to go.** Its uninstaller tries to keep you. This way worked in our test:
+
+1. "Before you go": the small **Next** at the bottom right, not the green button.
+2. "Do you have problems": **Next** under **"I do not need it"**. The four cards change places every time. Don't click Repair, it installs the program again.
+3. "Choose your next step": select **Uninstall** (Temporary Exit is selected at first), then the green button.
+4. **Next**, wait, then **Finish**, not "Install New Version".
+
 ## Checks with a mistake
 
 | Item | What is wrong | What gives the points |
