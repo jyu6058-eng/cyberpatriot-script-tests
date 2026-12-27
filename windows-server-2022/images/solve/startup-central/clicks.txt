@@ -4,3 +4,6 @@
 646 545 4
 # Page 2 "Do you have problems": Next under "I do not need it". The four cards change places every time. Repair would install it again
 shortest 8 191,298 508,298 191,474 508,474
+# Page 3 "Choose your next step": Uninstall, then the green button
+70 410 3
+350 546 8
