@@ -865,7 +865,8 @@ running_services() {
 }
 
 running_containers() {
-  command -v docker >/dev/null 2>&1 && timeout 15 docker ps --format '{{.Names}}' 2>/dev/null | sort
+  # (without the ones that crash and start again all the time: docker ps lists them too)
+  command -v docker >/dev/null 2>&1 && timeout 15 docker ps --filter status=running --format '{{.Names}}' 2>/dev/null | sort
 }
 
 start_lost_containers() {
@@ -875,7 +876,7 @@ start_lost_containers() {
   for c in $1; do
     grep -qxF -- "$c" <<< "$now" && continue
     timeout 60 docker start "$c" >/dev/null 2>&1 </dev/null; sleep 2
-    if grep -qxF -- "$c" <<< "$(running_containers)"; then finding FIXED "Started the container '$c' again: it ran before, and had stopped during this run."
+    if container_ok "$c"; then finding FIXED "Started the container '$c' again: it ran before, and had stopped during this run."
     else finding CRITICAL "The container '$c' ran before and does not run now: see 'docker logs $c'. Repair this first, it can cost points."; fi
   done
 }
@@ -1270,6 +1271,83 @@ critical_pkg_re() {
   printf '^(%s)(-[0-9.]+)?$' "${re#|}"
 }
 
+APT_PATIENCE=600      # seconds that all waiting for other programs may take together
+LATE_PURGE=""         # packages that could not be removed at once
+LATE_REINSTALL=""     # packages with a replaced program that could not be put back at once
+apt_free() {
+  # Automatic updates or the software centre can use the package system for many minutes. True if it is free (now)
+  local l pid name="" told=""
+  while :; do
+    pid=""
+    for l in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock; do
+      [[ -e "$l" ]] && pid="$(awk -v i="$(stat -c %i "$l")" '$2 != "->" {n = split($6, a, ":"); if (a[n] == i) {print $5; exit}}' /proc/locks 2>/dev/null)"
+      [[ -n "$pid" ]] && break
+    done
+    [[ -n "$pid" ]] || return 0
+    name="$(cat "/proc/$pid/comm" 2>/dev/null)"
+    # It only looks for updates, and starts again by itself
+    if [[ "$name" == packagekitd && "$told" != stopped ]]; then timeout 30 systemctl stop packagekit >/dev/null 2>&1; told=stopped; sleep 1; continue; fi
+    if (( APT_PATIENCE <= 0 )); then finding WARN "The program '${name:-unknown}' (PID $pid) still uses the package system."; return 1; fi
+    [[ -n "$told" ]] || { finding INFO "The program '${name:-unknown}' (PID $pid) uses the package system (automatic updates?). Waiting for it, at most $((APT_PATIENCE / 60)) minutes in this run ..."; told=1; }
+    sleep 5; APT_PATIENCE=$((APT_PATIENCE - 5))
+  done
+}
+
+late_work() {
+  # At the end of a run: what another program or missing package sources prevented
+  local p left=() gone=()
+  for p in $LATE_PURGE; do pkg_installed "$p" && left+=("$p"); done
+  if (( ${#left[@]} > 0 )); then
+    APT_PATIENCE=$((APT_PATIENCE + 180))
+    apt_free && apt-get purge -y -q -o DPkg::Lock::Timeout=60 "${left[@]}" >/dev/null 2>&1
+    invalidate_owned_db
+    for p in "${left[@]}"; do pkg_installed "$p" || gone+=("$p"); done
+    (( ${#gone[@]} == 0 )) || finding FIXED "Purged packages at the second try: ${gone[*]}"
+    (( ${#gone[@]} == ${#left[@]} )) || finding WARN "Still installed: $(printf '%s\n' "${left[@]}" | grep -vxF -f <(printf '%s\n' "${gone[@]}" x) | xargs). See why with: apt-get purge PACKAGE"
+  fi
+  for p in $LATE_REINSTALL; do
+    if reinstall_original "$p"; then finding FIXED "The programs of the package $p are the original ones again."
+    else finding CRITICAL "A program of the package $p is still not the original ($REINSTALL_WHY). As soon as the internet works: apt-get update; apt-get install --reinstall $p; dpkg -V $p"; fi
+  done
+}
+
+replaced_programs() {
+  # replaced_programs PACKAGE: its programs and libraries that are not the packaged ones
+  timeout 60 dpkg -V "$1" 2>/dev/null | awk '($1 ~ /^..5/ || $1 == "missing") && NF == 2 && $2 ~ /\/(s?bin|lib|lib64|libexec)\// {print $2}'
+}
+
+REINSTALL_WHY=""
+reinstall_original() {
+  # reinstall_original PACKAGE: true only if its programs are the packaged ones afterwards. APT ends without an error
+  # also when it could not reinstall anything ("not possible, it cannot be downloaded")
+  local pkg="$1" p="$WORK_DIR/.reinstall" try v f bad start
+  start="$(date +%s)"; sleep 1; start=$((start + 1))
+  REINSTALL_WHY=""
+  for try in 1 2 3; do
+    apt_free || { REINSTALL_WHY="another program uses the package system"; return 1; }
+    [[ "$try" != 2 ]] || apt_update_once
+    case "$try" in
+      1) timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" ;;
+      2) timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" ;;
+      # The installed version can be gone from the server: then the newest one that is there
+      3) v="$(apt-cache madison "$pkg" 2>/dev/null | awk -F'|' 'NR == 1 {gsub(/ /, "", $2); print $2}')"
+         [[ -n "$v" ]] || break
+         # (never if other packages would go with it)
+         grep -q '^Remv ' < <(apt-get -s install --allow-downgrades "$pkg=$v" 2>/dev/null) && break
+         timeout 300 apt-get install --reinstall --allow-downgrades -y -o DPkg::Lock::Timeout=60 "$pkg=$v" ;;
+    esac >"$p" 2>&1 </dev/null
+    # (some packages change a file of their own after every installation, as firefox does on Mint: it is newer than this try)
+    bad=""
+    while IFS= read -r f; do [[ -z "$f" ]] || { [[ -e "$f" ]] && (( $(stat -c %Z "$f") >= start )); } || bad=1; done <<< "$(replaced_programs "$pkg")"
+    if [[ -z "$bad" ]]; then
+      for f in chattr lsattr; do [[ "$pkg" == e2fsprogs ]] && unset -f "$f" 2>/dev/null; done
+      return 0
+    fi
+  done
+  REINSTALL_WHY="$(grep -E '^(E|W):|not possible|Err:' "$p" 2>/dev/null | head -n 2 | xargs -d'\n' | cut -c1-240)"
+  return 1
+}
+
 remove_packages() {
   local safe=() gone=() left=() also=() p sim blocked meta crit_re
   crit_re="$(critical_pkg_re)"
@@ -1325,13 +1403,16 @@ remove_packages() {
         if [[ -d "$top" && "$p" == "${top##*/}"* ]]; then backup_file "$top"; else backup_file "$conf_f"; fi
       done < <(dpkg-query -W -f='${Conffiles}\n' "$p" 2>/dev/null | awk 'NF {print $1}')
     done
-    apt-get purge -y -q -o DPkg::Lock::Timeout=180 "${safe[@]}" >/dev/null 2>&1 || true
+    apt_free && apt-get purge -y -q -o DPkg::Lock::Timeout=60 "${safe[@]}" >/dev/null 2>&1 || true
     invalidate_owned_db
     for p in "${safe[@]}"; do
       if pkg_installed "$p"; then left+=("$p"); else gone+=("$p"); fi
     done
     (( ${#gone[@]} > 0 )) && finding FIXED "Purged packages: ${gone[*]}${also[*]:+ (and what depends on them: ${also[*]})}"
-    (( ${#left[@]} > 0 )) && finding WARN "Still installed, purge failed: ${left[*]} (run 'apt-get purge' by hand to see why)."
+    if (( ${#left[@]} > 0 )); then
+      LATE_PURGE+=" ${left[*]}"
+      finding WARN "Still installed, purge failed: ${left[*]}. It is tried again at the end of this run."
+    fi
   fi
   return 0
 }
@@ -5703,6 +5784,47 @@ container_ok() {
   [[ "$st" != *run=false* && "$st" != *loop=true* && "$st" != *health=unhealthy* ]]
 }
 
+compose_replace() {
+  # compose_replace FOLDER FILE OLD_COPY SERVICE CONTAINER...: containers with the present settings take the place of the old ones.
+  # The old ones are only stopped until a new one has shown that it runs: a new container from the same image does not always
+  # start (a damaged image, a file that was only repaired in the old container), and a deleted one cannot be brought back
+  local d="$1" f="$2" old="$3" s="$4" try="ccp-try-$$" new
+  shift 4
+  WHY=""
+  # What did not run before has nothing to lose
+  if [[ "$(docker inspect -f '{{.State.Status}}' "$@" 2>/dev/null | sort -u)" != running ]]; then
+    (cd "$d" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$s") >/dev/null 2>&1 </dev/null
+    container_ok "$@" || finding WARN "The container(s) $* did not run before either: see 'docker logs $1'."
+    return 0
+  fi
+  timeout 120 docker stop -t 30 "$@" >/dev/null 2>&1 </dev/null
+  if compose_try "$d" "$f" "$s" "$try"; then
+    if WHY="$(cd "$d" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$s" 2>&1 </dev/null)" && container_ok "$@"; then WHY=""; return 0; fi
+    # (this should not happen after the trial: the best that is left are the old settings)
+    cat "$old" > "$f"; (cd "$d" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$s") >/dev/null 2>&1 </dev/null
+  else
+    new="$WHY"; cat "$old" > "$f"
+    if ! compose_try "$d" "$f" "$s" "$try"; then new="no new container of it starts, also not with the old settings, so its image is damaged; load it again with 'docker compose pull $s' and 'docker compose up -d $s'. Its message: $new"; fi
+    WHY="$new"
+    timeout 60 docker start "$@" >/dev/null 2>&1 </dev/null
+  fi
+  container_ok "$@" || finding CRITICAL "The container(s) $* ran before and do not run now: see 'docker logs $1'. Repair this first, it can cost points."
+  return 1
+}
+
+compose_try() {
+  # compose_try FOLDER FILE SERVICE NAME: does a new container of this service start? It gets no ports and is deleted again. $WHY: its message
+  local rc=0
+  if WHY="$(cd "$1" && timeout 170 docker compose -f "$2" run -d -T --no-deps --name "$4" "$3" 2>&1 </dev/null)" && container_ok "$4"; then WHY=""
+  else
+    rc=1; grep -qiE 'error|denied|cannot|fail' <<< "$WHY" || WHY="$(timeout 10 docker logs --tail 2 "$4" 2>&1)"
+    WHY="$(tail -n 2 <<< "$WHY" | awk '!s[$0]++' | tr '\n' ' ' | tr -s ' ' | sed 's/ $//' | cut -c1-200)"
+  fi
+  timeout 90 docker stop -t 30 "$4" >/dev/null 2>&1 </dev/null     # a database must be able to close its files
+  timeout 60 docker rm -fv "$4" >/dev/null 2>&1 </dev/null
+  return "$rc"
+}
+
 container_weak_lines() {
   # container_weak_lines FILE: settings that nobody ships like this, as "N<TAB>new line". By the name of the file and what is in it
   local f="$1" n l new kind=""
@@ -5816,7 +5938,7 @@ PYEOF
 }
 
 check_compose_files() {
-  local f hits running c svc good bad why names=()
+  local f hits running c svc good bad names=()
   while IFS= read -r f; do
     [[ -f "$f" && ! "$f" =~ $SCORING_REGEX ]] || continue
     hits="$(compose_edit "$f" list 2>/dev/null)"
@@ -5837,16 +5959,13 @@ check_compose_files() {
         if ! (cd "$(dirname "$f")" && timeout 20 docker compose -f "$f" config -q) >/dev/null 2>&1; then
           cat "$WORK_DIR/.compose" > "$f"; bad+=" $svc"
         elif (( ${#names[@]} == 0 )); then good+=" $svc"
-        elif why="$(cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$svc" 2>&1 </dev/null)" && container_ok "${names[@]}"; then good+=" $svc"
-        else
-          grep -qiE 'error|denied|cannot|fail' <<< "$why" || why="$(timeout 10 docker logs --tail 3 "${names[0]}" 2>&1)"
-          cat "$WORK_DIR/.compose" > "$f"; bad+=" $svc ($(tail -n 2 <<< "$why" | tr '\n' ' ' | tr -s ' ' | sed 's/ $//' | cut -c1-200))"
-          (cd "$(dirname "$f")" && timeout 170 docker compose -f "$f" up -d --no-deps --pull never "$svc") >/dev/null 2>&1 </dev/null
+        elif compose_replace "$(dirname "$f")" "$f" "$WORK_DIR/.compose" "$svc" "${names[@]}"; then good+=" $svc"
+        else bad+=" $svc ($WHY)"
         fi
       done <<< "$(compose_edit "$f" services 2>/dev/null)"
       rm -f "$WORK_DIR/.compose"
       [[ -n "$good" ]] && finding FIXED "These services of $f have no such rights any more:$good"
-      [[ -n "$bad" ]] && finding WARN "These services of $f did not start without their rights and keep them:$bad"
+      [[ -n "$bad" ]] && finding WARN "These services of $f keep their rights and run as before, because a new container did not start:$bad"
     fi
   done < <(find /opt /srv /home /root /var/www /etc -xdev -maxdepth 6 \( -name node_modules -o -name .cache -o -name containerd -o -path "$WORK_DIR" \) -prune -o -type f \( -iname 'docker-compose*.y*ml' -o -iname 'compose*.y*ml' \) -size -200k -print 2>/dev/null | head -n 20)
 }
@@ -5952,14 +6071,12 @@ sec_containers() {
       hits="$(grep -nE "^[[:space:]]*-[[:space:]]*[\"']?(0\.0\.0\.0:)?${n##*:}:${port%/*}(/tcp)?[\"']?[[:space:]]*(#.*)?\$" "$compose" | cut -d: -f1)"
       [[ -n "$hits" && "$hits" != *$'\n'* ]] || { finding WARN "Write 127.0.0.1: in front of this port in $compose, then: docker compose up -d"; continue; }
       if ask_yes_no "Let only this computer and the other containers reach it (127.0.0.1:${n##*:} in $compose; n if other computers use it)?" destructive; then
-        backup_file "$compose"
+        backup_file "$compose"; cat "$compose" > "$WORK_DIR/.compose"
         sed_i "${hits}s/(-[[:space:]]*[\"']?)(0\\.0\\.0\\.0:)?(${n##*:}:${port%/*})/\\1127.0.0.1:\\3/" "$compose"
-        if (cd "${proj:-$(dirname "$compose")}" && timeout 170 docker compose -f "$compose" up -d --no-deps --pull never "$what") >/dev/null 2>&1 </dev/null && container_ok "$c"; then
+        if compose_replace "${proj:-$(dirname "$compose")}" "$compose" "$WORK_DIR/.compose" "$what" "$c"; then
           finding FIXED "Port ${n##*:} of '$c' is only open for this computer."
-        else
-          restore_backup "$compose"; (cd "${proj:-$(dirname "$compose")}" && timeout 170 docker compose -f "$compose" up -d --no-deps --pull never "$what") >/dev/null 2>&1 </dev/null
-          finding WARN "'$c' did not start with the change, so $compose is as it was before."
-        fi
+        else finding WARN "'$c' runs as before, and $compose is as it was: a new container did not start ($WHY)."; fi
+        rm -f "$WORK_DIR/.compose"
       fi
     done < <(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}} {{.HostIp}}:{{.HostPort}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null | sort -u | awk '!s[$1]++')
     # Weak settings in its files
@@ -7481,7 +7598,7 @@ sec_software() {
   if (( ${#found_rc[@]} > 0 )); then
     finding WARN "Residual config files (rc) left from removed prohibited package(s): ${found_rc[*]}"
     if ask_yes_no "Purge leftover config files for ${#found_rc[@]} removed package(s)?" destructive; then
-      apt-get purge -y -q -o DPkg::Lock::Timeout=180 "${found_rc[@]}" >/dev/null 2>&1 || true
+      apt_free; apt-get purge -y -q -o DPkg::Lock::Timeout=60 "${found_rc[@]}" >/dev/null 2>&1 || true
       finding FIXED "Purged residual configs: ${found_rc[*]}"
     fi
   fi
@@ -8777,8 +8894,14 @@ sec_backdoors() {
   if (( ${#bad_pkgs[@]} > 0 )); then
     mapfile -t bad_pkgs < <(printf '%s\n' "${bad_pkgs[@]}" | sort -u)
     if ask_yes_no "Reinstall package(s) with modified binaries: ${bad_pkgs[*]}?" destructive; then
-      apt_update_once
-      apt-get install --reinstall -y -q "${bad_pkgs[@]}" >/dev/null 2>&1 && finding FIXED "Reinstalled: ${bad_pkgs[*]}"
+      local bp
+      for bp in "${bad_pkgs[@]}"; do
+        if reinstall_original "$bp"; then finding FIXED "Reinstalled: $bp (its programs are the original ones again)."
+        else
+          in_list "$bp" "$LATE_REINSTALL" || LATE_REINSTALL+=" $bp"
+          finding WARN "Could not reinstall $bp yet ($REINSTALL_WHY). It is tried again at the end, after the updates."
+        fi
+      done
     fi
   fi
 }
@@ -10163,7 +10286,7 @@ check_account_hooks() {
 check_own_tools() {
   # A practice image can hide a fake behind a command that every administrator uses, for example a chattr that never ends.
   # Look before anything of it runs. dpkg compares the files with the checksums of their packages.
-  local line f pkg p try pkgs=() hits fake="" own='coreutils e2fsprogs passwd login util-linux procps psmisc sudo systemd apt dpkg adduser grep sed gawk mawk findutils iproute2 ufw bash dash tar gzip libc-bin kmod cron diffutils debianutils hostname iptables file lsof openssh-server openssh-client python3-minimal'
+  local line f pkg p pkgs=() hits fake="" own='coreutils e2fsprogs passwd login util-linux procps psmisc sudo systemd apt dpkg adduser grep sed gawk mawk findutils iproute2 ufw bash dash tar gzip libc-bin kmod cron diffutils debianutils hostname iptables file lsof openssh-server openssh-client python3-minimal'
   command -v dpkg >/dev/null 2>&1 || return 0
   for p in $own; do pkg_installed "$p" && pkgs+=("$p"); done
   check_account_hooks
@@ -10182,22 +10305,11 @@ check_own_tools() {
     check_source_parts   # with half of the sources nothing can be reinstalled
     if ask_yes_no "Put the original $f back before anything else (reinstalls $pkg, needs the internet; the other file is backed up)?"; then
       [[ -f "$f" ]] && { backup_file "$f"; own_flags -ia "$f"; }
-      p="$WORK_DIR/.reinstall"
-      # The installed version can be gone from the server, then the newest one takes its place
-      for try in 1 2 3; do
-        case "$try" in
-          2) apt_update_once ;;
-          3) timeout 300 apt-get install --reinstall --allow-downgrades -y -o DPkg::Lock::Timeout=60 "$pkg=$(apt-cache policy "$pkg" 2>/dev/null | awk '$1 == "Candidate:" {print $2}')" >"$p" 2>&1 </dev/null; break ;;
-        esac
-        # (APT ends without an error also when it says that the installed version cannot be downloaded any more)
-        timeout 300 apt-get install --reinstall -y -o DPkg::Lock::Timeout=60 "$pkg" >"$p" 2>&1 </dev/null && ! grep -q 'not possible' "$p" && break
-      done
-      if [[ -f "$f" ]] && ! grep -qE "^(..5|missing).* $f\$" < <(timeout 60 dpkg -V "$pkg" 2>/dev/null); then
-        unset -f "${f##*/}" 2>/dev/null
+      if reinstall_original "$pkg"; then
         finding FIXED "$f is the original program again."
       else
-        fake+=" $f"
-        finding WARN "Could not reinstall $pkg ($(grep -E '^(E|W):|not possible|Err:' "$p" 2>/dev/null | head -n 2 | xargs -d'\n' | cut -c1-240)). Do it by hand as soon as the internet works: apt-get install --reinstall $pkg"
+        fake+=" $f"; in_list "$pkg" "$LATE_REINSTALL" || LATE_REINSTALL+=" $pkg"
+        finding WARN "Could not reinstall $pkg yet ($REINSTALL_WHY). It is tried again at the end, after the updates. By hand: apt-get install --reinstall $pkg"
       fi
     else fake+=" $f"; fi
   done <<< "$hits"
@@ -10219,7 +10331,7 @@ after_crash() {
   state="$WORK_DIR/continue-$RUN_ID"
   (umask 077; for v in RUN_ID BACKUP_DIR MANIFEST LOG_FILE REPORT_FILE MODE ASSUME_YES NO_COLOR ONLY_SECTIONS APT_UPDATED APT_UPDATE_FAILED REBOOT_NEEDED AUTHORIZED_ADMINS AUTHORIZED_USERS \
       CRITICAL_SERVICES CRIT_NAMED PROHIBITED_SOFTWARE CUSTOM_GROUPS CUSTOM_GROUP_ADDS FTP_MODE FTP_ANON_ROOT NEW_PASSWORD EXTRA_PORTS README_ARG README_LOADED README_FILE README_TEXT README_USERS_NONE \
-      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS RAN_BEFORE BOXES_BEFORE; do
+      REQUIRED_SOFTWARE README_SVC_NONE CNT_CRIT CNT_HIGH CNT_WARN CNT_INFO CNT_FIXED GONE_USERS PW_MAX PW_MIN PW_LEN PW_HIST LOCK_N LOCK_S HOOKS_CHECKED DONE_SECTIONS RAN_BEFORE BOXES_BEFORE LATE_PURGE LATE_REINSTALL APT_PATIENCE; do
       printf '%s=%q\n' "$v" "${!v}"; done > "$state")
   CCP_CONTINUE="$state" exec bash "$0"
 }
@@ -10247,6 +10359,7 @@ run_sections() {
 
   banner "Summary"
   if [[ "$MODE" == apply ]]; then
+    late_work
     # Some services only fail a while after their start
     start_lost_services "$RAN_BEFORE" critical
     start_lost_containers "$BOXES_BEFORE"

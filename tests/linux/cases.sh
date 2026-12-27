@@ -37,6 +37,11 @@ packages)
   remove_packages hydra > /tmp/out </dev/null
   check "a normal purge still works" no pkg_installed hydra
   check "...and is reported" out '^\[FIXED\].*hydra'
+  # another program holds the package system, as automatic updates do: wait for it, or do it at the end
+  hold() { python3 -c 'import fcntl,sys,time; f=open("/var/lib/dpkg/lock-frontend","w"); fcntl.lockf(f,fcntl.LOCK_EX); open("/tmp/held","w").close(); time.sleep(float(sys.argv[1]))' "$1" & until [ -e /tmp/held ]; do sleep 0.2; done; rm -f /tmp/held; }
+  hold 6; SECONDS=0; APT_PATIENCE=60; apt_free > /tmp/out; check "it waits for another program" test "$SECONDS" -ge 4; check "...says for which one" out 'INFO.*python3.*uses the package system'; check "...and goes on when it is done" apt_free
+  apt-get install -y -q -d gawk >/dev/null 2>&1; hold 9; APT_PATIENCE=0; LATE_PURGE=""; SECONDS=0; remove_packages gawk > /tmp/out </dev/null; check "without patience nothing is removed" pkg_installed gawk; check "...no 3 minutes are lost" test "$SECONDS" -lt 30; check "...and it is kept in mind" test "$(xargs <<< "$LATE_PURGE")" = gawk
+  late_work > /tmp/out </dev/null; check "...it is removed at the end" no pkg_installed gawk; check "...and reported" out 'FIXED.*second try: gawk'; LATE_PURGE=""; APT_PATIENCE=600
   setsid bash -c 'source "$0"; setup_colors; init_workdir; MODE=apply; remove_packages netcat-openbsd' "$S" > /tmp/out 2>&1 </dev/null
   if apt-cache show ubuntu-minimal >/dev/null 2>&1; then check "metapackages are not removed without a yes" pkg_installed ubuntu-minimal; fi
   for p in gnome gnome-games task-gnome-desktop cinnamon-desktop-environment mint-meta-core; do check "$p counts as a metapackage" grep -qE "$META_PKG_RE" <<< "$p"; done
@@ -948,26 +953,38 @@ boxes)   # what Gemstones and Potato Kingdom showed: files that nobody can chang
   check "a user is made although the group is there" test "$(id -gn carl)" = carl
   # Docker as a stand-in: "net" does not start without its rights
   load; MODE=apply; CRIT_NAMED="Caddy vault mysql"; ask_yes_no() { echo "? $1" >> /tmp/asked; return 0; }; sleep() { :; }
-  mkdir -p /opt/mail; printf 'services:\n    db:\n      image: mariadb\n      privileged: true\n    net:\n      image: some/net\n      privileged: true\n    netfilter-mail:\n      image: some/filter\n      privileged: true\n    agent:\n      image: portainer/agent\n      volumes:\n        - /var/run/docker.sock:/var/run/docker.sock\n    app:\n      image: app\n      cap_add:\n        - SYS_ADMIN\n        - NET_ADMIN\nx-other:\n  privileged: true\n' > /opt/mail/docker-compose.yml; cp /opt/mail/docker-compose.yml /root/mail.yml
+  mkdir -p /opt/mail; printf 'services:\n    db:\n      image: mariadb\n      privileged: true\n    net:\n      image: some/net\n      privileged: true\n    netfilter-mail:\n      image: some/filter\n      privileged: true\n    agent:\n      image: portainer/agent\n      volumes:\n        - /var/run/docker.sock:/var/run/docker.sock\n    app:\n      image: app\n      cap_add:\n        - SYS_ADMIN\n        - NET_ADMIN\n    old:\n      image: damaged\n      privileged: true\nx-other:\n  privileged: true\n' > /opt/mail/docker-compose.yml; cp /opt/mail/docker-compose.yml /root/mail.yml
   cat > /usr/local/bin/docker <<'D'
 #!/bin/bash
-f=/opt/mail/docker-compose.yml
+# containers are files in /tmp/dk: "running old", "running new", "restarting new" ...
+f=/opt/mail/docker-compose.yml; s=/tmp/dk; l="${!#}"
+starts() { case "$1" in net) sed -n '/^    net:/,/^    netfilter/p' $f | grep -q 'privileged: true' ;; old) false ;; *) true ;; esac; }
 case "$*" in
   "ps --format {{.Names}} {{.Image}}") printf 'proxy-caddy-1 caddy:2\nvault-1 some/vault\nmysql-1 mysql:8\n' ;;
+  "ps --filter status=running"*) grep -l '^running' $s/* 2>/dev/null | sed 's#.*/##' ;;
   "port proxy-caddy-1") printf '80/tcp -> 0.0.0.0:80\n443/tcp -> 0.0.0.0:443\n443/tcp -> [::]:443\n443/udp -> [::]:8443\n' ;;
   "port mysql-1") echo '3306/tcp -> 127.0.0.1:3306' ;;
-  "compose version"|compose*" config "*|compose*" up "*) ;;
-  compose*" ps -q "*) echo "id-${!#}" ;;
-  "logs --tail 3 id-net"|"logs --tail 3 net") echo 'net needs its rights' ;;
-  "inspect -f {{.Name}} "*) echo "/${!#}" ;;
-  inspect*State*) if [[ "${!#}" == id-net ]] && ! sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'; then echo 'run=false,loop=true,health=none'; else echo 'run=true,loop=false,health=none'; fi ;;
+  compose*" ps -q "*) [[ -e $s/id-$l ]] && echo "id-$l" ;;
+  compose*" run "*) n="$*"; n="${n##*--name }"; n="${n%% *}"; if starts "$l"; then echo "running try" > "$s/$n"; else echo "exited try" > "$s/$n"; fi ;;
+  compose*" up "*) if starts "$l"; then echo "running new" > "$s/id-$l"; else echo "restarting new" > "$s/id-$l"; fi ;;
+  "inspect -f {{.Name}} "*) echo "/$l" ;;
+  "inspect -f {{.State.Status}} "*) cut -d' ' -f1 "$s/$l" ;;
+  inspect*State*) case "$(cat "$s/$l" 2>/dev/null)" in running*) echo 'run=true,loop=false,health=none' ;; restarting*) echo 'run=true,loop=true,health=none' ;; *) echo 'run=false,loop=false,health=none' ;; esac ;;
+  "stop "*) sed -i 's/^running/exited/' "$s/$l" ;;
+  "start "*) sed -i 's/^exited/running/' "$s/$l" ;;
+  "rm -fv "*) rm -f "$s/$l" ;;
+  "logs "*) echo 'net needs its rights' ;;
 esac
 D
+  mkdir -p /tmp/dk; for x in db net app old; do echo "running old" > /tmp/dk/id-$x; done
   chmod 755 /usr/local/bin/docker; hash -r
   check "ports of a critical container" test "$(container_ports | tr '\n' ' ')" = "Caddy 443/tcp Caddy 80/tcp Caddy 8443/udp "
   rm -rf /opt/vault; check_compose_files > /tmp/out 2>&1; f=/opt/mail/docker-compose.yml
   check "the database loses its rights" sh -c "sed -n '/db:/,/net:/p' $f | grep -q 'privileged: false'"; check "...the application too, but keeps the harmless one" sh -c "grep -q '# DISABLED-BY-CCP: - SYS_ADMIN' $f && grep -q '^        - NET_ADMIN' $f"
-  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*did not start without their rights.*: net \(net needs its rights\)$'
+  check "a service that does not start without them keeps them" sh -c "sed -n '/^    net:/,/netfilter/p' $f | grep -q 'privileged: true'"; check "...and that is said" out 'WARN.*keep their rights and run as before.*: net \(net needs its rights\) old \(no new container of it starts.*image is damaged'
+  check "a container whose image is damaged goes on running, it is not replaced" test "$(cat /tmp/dk/id-old)" = "running old"; check "...the others are new ones" test "$(cat /tmp/dk/id-db /tmp/dk/id-app | sort -u)" = "running new"; check "...the one that needs its rights is the old one" test "$(cat /tmp/dk/id-net)" = "running old"; check "no trial container is left" test -z "$(ls /tmp/dk | grep try)"
+  # at the end: a container that crashes again and again does not run
+  echo "restarting new" > /tmp/dk/id-app; check "a container that crashes all the time does not count as running" test "$(running_containers | xargs)" = "id-db id-net id-old"; start_lost_containers "id-app id-db" > /tmp/lost 2>&1; check "...and the end of the run says so" grep -q 'CRITICAL.*id-app.*does not run now' /tmp/lost; check "...only about this one" no grep -q id-db /tmp/lost
   check "a packet filter and an agent for Docker are left alone" sh -c "sed -n '/netfilter-mail:/,/agent:/p' $f | grep -q 'privileged: true' && grep -q '^        - /var/run/docker.sock' $f"; check "FIXED names the others" out 'FIXED.*: db app$'
   bash "$S" --undo "$RUN_ID" --no-color </dev/null >/dev/null 2>&1; check "--undo: the file is back" cmp -s $f /root/mail.yml
   ;;
@@ -1011,6 +1028,10 @@ gaps)   # more of Gemstones and Potato Kingdom: each problem next to something n
   # APT ends without an error although it could not reinstall anything: after loading the lists it works
   mkdir -p /fake; cp /usr/bin/chattr /root/chattr.real; printf '#!/bin/bash\necho no\n' > /usr/bin/chattr
   printf '#!/bin/bash\ncase "$*" in\n  *update*) touch /tmp/lists ;;\n  *--reinstall*) if [ -e /tmp/lists ]; then cat /root/chattr.real > /usr/bin/chattr; else echo "Reinstallation of e2fsprogs is not possible, it cannot be downloaded."; fi ;;\nesac\nexit 0\n' > /fake/apt-get; chmod 755 /fake/apt-get
+  printf '#!/bin/bash\necho no\n' > /usr/bin/chattr; printf '#!/bin/bash\n[ "$1" = -s ] || echo "Reinstallation of e2fsprogs is not possible, it cannot be downloaded."\nexit 0\n' > /fake/never; chmod 755 /fake/never; mkdir -p /fake2; cp /fake/never /fake2/apt-get
+  APT_UPDATED=0; PATH=/fake2:$PATH check_own_tools > /tmp/out 2>&1; check "what APT did not do is not called FIXED" no out 'FIXED.*(chattr|e2fsprogs)'; check "...it is noted for the end" test "$(xargs <<< "$LATE_REINSTALL")" = e2fsprogs
+  PATH=/fake2:$PATH late_work > /tmp/out 2>&1; check "...and still wrong at the end is said clearly" out 'CRITICAL.*e2fsprogs is still not the original.*not possible'
+  touch /tmp/lists; PATH=/fake:$PATH late_work > /tmp/out 2>&1; check "...or repaired then" out 'FIXED.*e2fsprogs are the original ones again'; LATE_REINSTALL=""; rm -f /tmp/lists; printf '#!/bin/bash\necho no\n' > /usr/bin/chattr
   APT_UPDATED=0; PATH=/fake:$PATH check_own_tools > /tmp/out 2>&1; check "a replaced program is put back at the second try" out 'FIXED.*chattr is the original program again'; check "...it is the original" cmp -s /usr/bin/chattr /root/chattr.real
   ;;
 traps)   # containers with the rights of root, readable secrets, copies in web folders, programs that pip installed
