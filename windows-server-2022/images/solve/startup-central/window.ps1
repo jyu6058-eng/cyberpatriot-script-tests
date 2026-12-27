@@ -60,7 +60,7 @@ public static class Wins {
 '@
 $list = "$out\$Name.txt"; $script:n = 0; $own = [IO.Path]::GetFileNameWithoutExtension($Exe); $home0 = Split-Path $Exe
 function Mine {      # the program's own windows: from its folder, or a copy of it in a temp folder
-    foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and $w.Class -notlike '*Shadow*' -and ($pr.ProcessName -eq $own -or "$($pr.Path)" -like "$home0\*" -or "$($pr.Path)" -match '\\Temp\\')) { $w } }
+    foreach ($w in [Wins]::All()) { if (-not $w.Seen -or ($w.R - $w.L) -lt 60) { continue }; $pr = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue; if ($pr -and "$($w.Class) $($w.Text)" -notlike '*Shadow*' -and ($pr.ProcessName -eq $own -or "$($pr.Path)" -like "$home0\*" -or "$($pr.Path)" -match '\\Temp\\')) { $w } }
 }
 function Look([string]$what) {
     $script:n++; $ws = @(Mine); foreach ($w in $ws) { [Wins]::Top($w.H) }; Start-Sleep 2
