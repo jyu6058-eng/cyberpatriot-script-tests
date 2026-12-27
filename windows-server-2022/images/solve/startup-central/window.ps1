@@ -1,4 +1,4 @@
-# Opens a program with a window although nobody is signed in: as SYSTEM on the sign-in screen of the console. Lists its windows, takes pictures
+# Opens a program with a window although nobody is signed in: as SYSTEM on the sign-in screen of the console (or on the desktop, if somebody is). Lists its windows, takes pictures
 # (out\<Name>-1.png ...) and clicks at the places in the clicks file. Only for the practice-image test; a person simply uses the mouse.
 param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [switch]$Inside)
 $out = 'C:\cptest\out'
@@ -15,16 +15,17 @@ public static class ConsoleStart {
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr t, int c, ref uint v, int len);
   [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr t, string app, string cmd, IntPtr a, IntPtr b, bool inh, uint fl, IntPtr env, string dir, ref SI si, out PI pi);
   static void Must(bool ok, string what) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), what + ": error " + Marshal.GetLastWin32Error()); }
-  public static int Start(string cmd) {
+  public static int Start(string cmd, string desktop) {
     IntPtr t, n; Must(OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out t), "token"); Must(DuplicateTokenEx(t, 0x02000000, IntPtr.Zero, 2, 1, out n), "copy of the token");
     uint s = WTSGetActiveConsoleSessionId(); Must(SetTokenInformation(n, 12, ref s, 4), "session " + s);
-    SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = "winsta0\\winlogon"; PI pi;
+    SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = "winsta0\\" + desktop; PI pi;
     Must(CreateProcessAsUserW(n, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, null, ref si, out pi), "start"); return pi.pid;
   }
 }
 '@
-    $id = [ConsoleStart]::Start("`"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name")
-    "helper started on the sign-in screen: pid $id"
+    $desk = if ((Get-CimInstance Win32_ComputerSystem).UserName) { 'default' } else { 'winlogon' }      # somebody is signed in, or the sign-in screen shows
+    $id = [ConsoleStart]::Start("`"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name", $desk)
+    "helper started on the screen ${desk}: pid $id"
     $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
     for ($i = 0; $i -lt 20 -and $Done -and (& $Done); $i++) { Start-Sleep 3 }
