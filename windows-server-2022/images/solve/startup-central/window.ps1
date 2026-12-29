@@ -1,6 +1,6 @@
 # Opens a program with a window although nobody is signed in: as SYSTEM on the sign-in screen of the console (or on the desktop, if somebody is). Lists its windows, takes pictures
 # (out\<Name>-1.png ...) and clicks at the places in the clicks file. Only for the practice-image test; a person simply uses the mouse.
-param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [switch]$Inside)
+param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [string]$Desk = '', [switch]$Inside)
 $out = 'C:\cptest\out'
 if (-not $Inside) {
     Add-Type -TypeDefinition @'
@@ -23,9 +23,9 @@ public static class ConsoleStart {
   }
 }
 '@
-    $desk = if ((Get-CimInstance Win32_ComputerSystem).UserName) { 'default' } else { 'winlogon' }      # somebody is signed in, or the sign-in screen shows
-    $id = [ConsoleStart]::Start("`"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name", $desk)
-    "helper started on the screen ${desk}: pid $id"
+    if (-not $Desk) { $Desk = if ((Get-CimInstance Win32_ComputerSystem).UserName) { 'default' } else { 'winlogon' } }      # somebody is signed in, or the sign-in screen shows
+    $id = [ConsoleStart]::Start("`"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name", $Desk)
+    "helper started on the screen ${Desk}: pid $id"
     $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
     for ($i = 0; $i -lt 20 -and $Done -and (& $Done); $i++) { Start-Sleep 3 }
@@ -50,6 +50,8 @@ public static class Wins {
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint f);
+  public static void Wake() { SetThreadExecutionState(0x80000003); for (int i = 0; i < 6; i++) { mouse_event(1, (i % 2 == 0) ? 40 : -40, 25, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(250); } }      // a dark screen shows nothing in the pictures
   [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
   static Win One(IntPtr h, bool child) { var w = new Win(); w.H = h; w.Child = child; var a = new StringBuilder(300); GetWindowTextW(h, a, 300); w.Text = a.ToString(); var b = new StringBuilder(200); GetClassNameW(h, b, 200); w.Class = b.ToString(); RECT r; GetWindowRect(h, out r); w.L = r.L; w.T = r.T; w.R = r.R; w.B = r.B; w.Seen = IsWindowVisible(h); w.Id = child ? GetDlgCtrlID(h) : 0; GetWindowThreadProcessId(h, out w.Pid); return w; }
   public static List<Win> All() { var l = new List<Win>(); EnumWindows((h, x) => { l.Add(One(h, false)); return true; }, IntPtr.Zero); return l; }
@@ -82,11 +84,20 @@ function Look([string]$what) {
         foreach ($c in [Wins]::Children($w.H)) { if ($c.Seen) { Add-Content $list "    part $($c.Id) [$($c.Class)] '$($c.Text)' at $($c.L - $w.L),$($c.T - $w.T) size $($c.R - $c.L)x$($c.B - $c.T)" } }
     }
 }
-Start-Process -FilePath $Exe; Start-Sleep 20; Look 'after the start'
+# What else is there, when the program shows no window
+function Around {
+    Add-Content $list "  the program: $(if ($prog.HasExited) { "ended by itself, exit code $($prog.ExitCode)" } else { "runs, pid $($prog.Id), session $($prog.SessionId)" })"
+    foreach ($w in [Wins]::All()) { if (($w.R - $w.L) -ge 60 -or $w.Pid -eq $prog.Id) { Add-Content $list "  other window [$($w.Class)] '$($w.Text)' seen $($w.Seen) at $($w.L),$($w.T) size $($w.R - $w.L)x$($w.B - $w.T) $((Get-Process -Id $w.Pid -ErrorAction SilentlyContinue).ProcessName) $($w.Pid)" } }
+    Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.Name)" -match '360|QH|Uninst|WerFault|DesktopPlus' } | ForEach-Object { Add-Content $list "  process $($_.Name) $($_.ProcessId) of $($_.ParentProcessId) session $($_.SessionId) $($_.CommandLine)" }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-4) } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { Add-Content $list "  event $($_.Id) $($_.ProviderName): $(($_.Message -replace '\s+', ' ') -replace '^(.{300}).*', '$1')" }
+}
+[Wins]::Wake(); Look 'before the start'; $prog = Start-Process -FilePath $Exe -PassThru; $null = $prog.Handle
+for ($i = 0; $i -lt 6 -and -not @(Mine).Count; $i++) { Start-Sleep 10 }      # up to a minute until its window is there
+Start-Sleep 8; [Wins]::Wake(); Look 'after the start'; if (-not @(Mine).Count) { Around }
 $todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*(\d+\s+\d+\s+\d+|shortest\s+\d+\s+\d+,\d+)' } })
 foreach ($c in $todo) {
     $w = @(Mine | Sort-Object { ($_.R - $_.L) * ($_.B - $_.T) } -Descending)[0]
-    if (-not $w) { Add-Content $list 'no window left'; break }
+    if (-not $w) { Add-Content $list 'no window left'; Around; break }
     [Wins]::Top($w.H); Start-Sleep 1; $f = $c.Trim() -split '\s+'
     if ($f[0] -eq 'shortest') { $wait = [int]$f[1]; $x, $y = Shortest $w $f[2..($f.Count - 1)]; if (-not $x) { Add-Content $list 'no blue link found'; break } } else { $x, $y, $wait = $f[0..2] | ForEach-Object { [int]$_ } }
     [Wins]::Click($w.L + $x, $w.T + $y); Start-Sleep $wait; Look "after the click at $x,$y"

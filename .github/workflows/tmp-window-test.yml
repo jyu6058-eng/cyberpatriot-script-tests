@@ -1,0 +1,61 @@
+name: Temporary - look at the 360 uninstaller
+# Throwaway machine, no rights on this repository. Only to see whether its window opens on the sign-in screen. Will be removed again.
+on:
+  push:
+    branches: [claude/gracious-ride-bu995q]
+    paths: ['.github/workflows/tmp-window-test.yml']
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        desk: [winlogon, default]
+    runs-on: windows-2025
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        with: { path: C:\s.exe, key: setup-360ts-1302 }
+      - name: Unpack the program without installing it (its network filter cuts the machine off)
+        shell: powershell
+        timeout-minutes: 5
+        run: |
+          if (-not (Test-Path C:\s.exe)) { curl.exe -sSL -m 280 --retry 3 -o C:\s.exe https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe }
+          if ((Get-FileHash C:\s.exe).Hash -ne 'AEF836BACF592B98DEF6B34368CFC57AA6FA046A38444AE450DE33BBC0FAEE34') { throw 'other file' }
+          $d = 'C:\Program Files (x86)\360\Total Security'
+          7z x -y -bd "-o$d" C:\s.exe | Select-Object -Last 3
+          $sw = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion'
+          foreach ($k in "$sw\App Paths\QHSafeMain.exe", "$sw\App Paths\360safe.exe", "$sw\Uninstall\360TotalSecurity") { New-Item $k -Force | Out-Null }
+          Set-Item "$sw\App Paths\QHSafeMain.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\QHSafeMain.exe" Path $d
+          Set-Item "$sw\App Paths\360safe.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\360safe.exe" Path $d
+          Set-ItemProperty "$sw\Uninstall\360TotalSecurity" DisplayName '360 Total Security'; Set-ItemProperty "$sw\Uninstall\360TotalSecurity" UninstallString "$d\Uninstall.exe"
+      - name: Lock the screen
+        if: matrix.desk == 'winlogon'
+        shell: powershell
+        run: |
+          query.exe session
+          schtasks.exe /create /f /tn cplock /it /ru $env:USERNAME /sc once /st 00:00 /tr "rundll32.exe user32.dll,LockWorkStation"; schtasks.exe /run /tn cplock; Start-Sleep 8
+          Get-Process LogonUI -ErrorAction SilentlyContinue | Format-Table Id, SessionId
+      - name: Open the uninstaller as SYSTEM
+        shell: powershell
+        timeout-minutes: 7
+        run: |
+          New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
+          Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
+          Set-Content C:\cptest\go.ps1 @'
+          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
+          $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
+          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 300 -Done $f -Desk DESK *>&1 | Out-File C:\cptest\out\outer.txt
+          "still installed: $([bool](& $f))" | Out-File C:\cptest\out\outer.txt -Append
+          'end' | Out-File C:\cptest\out\end.txt
+          '@.Replace('DESK', '${{ matrix.desk }}')
+          schtasks.exe /create /f /tn cpgo /ru SYSTEM /sc once /st 00:00 /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\cptest\go.ps1" | Out-Null
+          schtasks.exe /run /tn cpgo
+          for ($i = 0; $i -lt 76 -and -not (Test-Path C:\cptest\out\end.txt); $i++) { Start-Sleep 5 }
+          Get-Content C:\cptest\out\*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'window-${{ matrix.desk }}', path: C:\cptest\out }
