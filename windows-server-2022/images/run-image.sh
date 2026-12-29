@@ -292,6 +292,10 @@ log "booting (nic=$NIC mem=${MEMQ}M firmware=${FW:-bios}); limit ${VM_MINUTES} m
 start=$(date +%s); n=0; seen=0; done_at=0
 last_shot_hash=""; same_since=0; resets=0; boots=0; last_wr=-1; wr_since=0
 mon() { echo "$1" | socat - "UNIX-CONNECT:$W/mon.sock" >/dev/null 2>&1; }
+typed=0
+type_text() {      # letters, digits and the backslash, on a US keyboard
+    local i c; for ((i = 0; i < ${#1}; i++)); do c=${1:i:1}; case "$c" in [[:upper:]]) c="shift-${c,,}";; "\\") c=backslash;; esac; mon "sendkey $c"; sleep 0.2; done
+}
 # Sum of write operations on all of the VM's disks; a running Windows writes something every few minutes.
 disk_writes() { echo 'info blockstats' | socat -t 2 - "UNIX-CONNECT:$W/mon.sock" 2>/dev/null | grep -oE 'wr_operations=[0-9]+' | awk -F= '{s+=$2} END {print s+0}'; }
 # Did the guest finish (run.ps1 logs ALL DONE before powering off)? Read it from the disk, since COM1 is missing on some images.
@@ -355,6 +359,13 @@ while :; do
         total=$(wc -l < "$OUT/serial.log")
         if (( total > seen )); then sed -n "$((seen+1)),${total}p" "$OUT/serial.log" | tr -d '\r' | sed 's/^/  guest: /'; seen=$total; fi
         if (( done_at == 0 )) && grep -q 'ALL DONE' "$OUT/serial.log"; then done_at=$el; fi
+        # The guest asks for a person at the keyboard (guest/run.ps1, Wait-SignIn): Ctrl+Alt+Del, then the README's name and password
+        if (( typed == 0 )) && grep -q 'HOST PLEASE SIGN IN' "$OUT/serial.log" && [ -s "$REPO/images/solve/$KEY/signin.txt" ]; then
+            typed=1; read -r who pw < "$REPO/images/solve/$KEY/signin.txt"; pw=${pw%$'\r'}
+            log "typing the sign-in at the keyboard"; mon 'sendkey shift'; sleep 2; mon "screendump $OUT/shots/sign-1.png -f png"; mon 'sendkey ctrl-alt-delete'; sleep 6
+            if grep 'HOST PLEASE SIGN IN' "$OUT/serial.log" | grep -q 'name and'; then type_text "$who"; mon 'sendkey tab'; sleep 1; fi
+            type_text "$pw"; mon "screendump $OUT/shots/sign-2.png -f png"; mon 'sendkey ret'; sleep 10; mon "screendump $OUT/shots/sign-3.png -f png"
+        fi
     fi
     if (( done_at > 0 && el - done_at > 300 )); then log "guest said ALL DONE but did not power off; stopping VM"; stopped_by_us=1; mon quit; break; fi
     if (( el > VM_MINUTES * 60 )); then log "time limit reached; stopping VM"; stopped_by_us=1; mon "screendump $OUT/shots/final.png -f png"; sleep 3; mon quit; break; fi

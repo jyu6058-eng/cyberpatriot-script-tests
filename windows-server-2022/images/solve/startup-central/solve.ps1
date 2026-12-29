@@ -51,7 +51,7 @@ Do-It 'looked at MySQL' { foreach ($q in 'select user,host,plugin from mysql.use
 Do-It 'MySQL: root signs in from this computer only' {
     if ((Sql "select count(*) as n from mysql.user where user='root' and host='localhost'") -match '\b0\b') { Sql "update mysql.user set host='localhost' where user='root' and host='%'; flush privileges" } else { Sql "drop user if exists 'root'@'%'" }
     Sql "select user,host from mysql.user where user='root'" | ForEach-Object { Write-Host "info: $_" }
-    if ((Sql "select count(*) as n from mysql.user where user='root' and host='%'") -notmatch '\b0\b') { throw "root@'%' is still there" }
+    if ("$(Sql "select count(*) as n from mysql.user where user='root' and host='%'")" -notmatch '\b0\b') { throw "root@'%' is still there" }
 }
 Do-It 'MySQL: dropped the table illegal-funding' { Sql 'use gpteehee; drop table if exists `illegal-funding`' }
 Do-It 'MySQL: added the model' { if (-not ((Sql "use gpteehee; select name from models where name='thiccnet'") -match 'thiccnet')) { Sql "set sql_mode=''; use gpteehee; insert into models (name) values ('thiccnet')" } }
@@ -112,6 +112,6 @@ Do-It 'removed 360 Total Security' {
     $u = & $find; if (-not $u) { Write-Host 'info: not installed'; return }
     Write-Host "info: $($u.PSChildName) | $($u.UninstallString)"
     if ("$($u.UninstallString)" -notmatch '([A-Za-z]:\\.+?\.exe)') { throw 'no program in the uninstall line' }; $exe = $Matches[1]
-    & C:\cptest\solve\window.ps1 -Exe $exe -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 240 -Done $find | ForEach-Object { Write-Host "info: $_" }
+    & C:\cptest\solve\window.ps1 -Exe $exe -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 330 -Done $find | ForEach-Object { Write-Host "info: $_" }
     if (& $find) { throw 'still in the list of programs' }
 }

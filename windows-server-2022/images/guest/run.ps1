@@ -47,6 +47,31 @@ function Mount-UserHive {
     Log "loaded registry hive of $u ($($prof.Sid)) from $($prof.Path): exit $LASTEXITCODE $r"
     if ($LASTEXITCODE -eq 0) { $script:hiveSid = $prof.Sid }
 }
+# A few things need a person at the desktop (a window to click through). solve\signin.txt holds the account and password from the README:
+#   DOMAIN\user password
+# Before the last restart Windows is told to sign that person in by itself; if it does not, the host types the password (run-image.sh waits for the line).
+$signFlag = "$base\signin.flag"; $wlKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+function Get-SignIn { if ((Test-Path "$base\solve\signin.txt") -and (Get-Content "$base\solve\signin.txt" -Raw) -match '^\s*([^\\\s]+)\\(\S+)\s+(\S+)') { @{ Domain = $Matches[1]; User = $Matches[2]; Pass = $Matches[3] } } }
+function Set-SignIn {
+    $s = Get-SignIn; if (-not $s) { return }
+    # Users.ps1 gave this account a new password too, because it is not the one that ran it here. A person at the keyboard is, and keeps theirs
+    $r = & net.exe user $s.User $s.Pass /domain 2>&1; Log "  password of $($s.User) as in the README again: exit $LASTEXITCODE $($r -join ' ')"
+    try { Add-Type -AssemblyName System.DirectoryServices.AccountManagement; $c = New-Object DirectoryServices.AccountManagement.PrincipalContext('Domain'); Log "  that password works: $($c.ValidateCredentials($s.User, $s.Pass))" } catch { Log "  password not checked: $($_.Exception.Message)" }
+    foreach ($v in @{ AutoAdminLogon = '1'; DefaultUserName = $s.User; DefaultDomainName = $s.Domain; DefaultPassword = $s.Pass }.GetEnumerator()) { Set-ItemProperty $wlKey $v.Key $v.Value }
+    Remove-ItemProperty $wlKey AutoLogonCount -ErrorAction SilentlyContinue
+    Set-Content $signFlag 'yes'; Log "  Windows signs in $($s.User) after the restart"
+}
+function Get-Person { $e = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($e) { "$((Invoke-CimMethod $e GetOwner -ErrorAction SilentlyContinue).User)" } }
+function Wait-SignIn {
+    $who = $null; for ($i = 0; $i -lt 18 -and -not ($who = Get-Person); $i++) { Start-Sleep 10 }
+    if (-not $who) {
+        $hidden = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue).dontdisplaylastusername
+        Log "  nobody is signed in. HOST PLEASE SIGN IN: $(if ($hidden) { 'name and password' } else { 'password only' })"
+        for ($i = 0; $i -lt 18 -and -not ($who = Get-Person); $i++) { Start-Sleep 10 }
+    }
+    Set-ItemProperty $wlKey AutoAdminLogon '0'; Remove-ItemProperty $wlKey DefaultPassword -ErrorAction SilentlyContinue; Remove-Item $signFlag -Force
+    if ($who) { Log "signed in at the desktop: $who"; Start-Sleep 45 } else { Log 'nobody signed in'; Mount-UserHive }
+}
 function Dismount-UserHive {
     if (-not $script:hiveSid) { return }
     [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep 2
@@ -356,7 +381,8 @@ $steps = @(
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' $(if (Test-Path "$base\solve") { '-Apply -SkipWindows' } else { '-Apply -Minutes 110' }) 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
-    @{ n = 'reboot-updates'; a = { Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
+    @{ n = 'reboot-updates'; a = { Set-SignIn; Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
+    @{ n = 'desktop';       a = { Run-Script 'desktop' 'solve\desktop.ps1' '' 15; Get-Content "$out\desktop.console.txt" | Where-Object { $_ -match '^(FAILED|done)' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-desktop' } }
     @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
@@ -373,6 +399,7 @@ elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $up
 if (-not (Test-Path "$base\solve\forensics.json")) { $steps = @($steps | Where-Object { $_.n -ne 'forensics' }) }
 if (-not (Test-Path "$base\solve\before.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'before' }) }
 if (-not (Test-Path "$base\solve\solve.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'solve' }) }
+if (-not (Test-Path "$base\solve\desktop.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'desktop' }) }
 
 # Look only: collect what a player reads, change nothing, stop
 $lookOnly = Test-Path "$base\evidence.txt"
@@ -385,9 +412,10 @@ if ($idx -ge $steps.Count) { Log 'state says finished; removing hook'; & sc.exe 
 if ($tries -ge 2) { Log "step $($steps[$idx].n) was interrupted twice - skipping it"; $idx++; $tries = 0 }
 if ($idx -gt 0 -and $tries -gt 0) { Log "resuming: step $($steps[$idx].n) was interrupted (crash or reboot), retrying" }
 
-Mount-UserHive
+if (-not (Test-Path $signFlag)) { Mount-UserHive }      # a real sign-in loads it itself, and fails if it is loaded already
 Restore-StaticIP
 Wait-Ready
+if (Test-Path $signFlag) { Wait-SignIn }
 Save-ScmErrors ("boot{0:HHmm}" -f $os.LastBootUpTime)
 $script:rebooting = $false; $script:finished = $false
 while ($idx -lt $steps.Count) {
