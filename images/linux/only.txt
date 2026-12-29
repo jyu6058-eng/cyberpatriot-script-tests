@@ -1,3 +1,0 @@
-# keys of the images to run, empty = all (both with the version that is to be merged)
-gemstones
-potato
