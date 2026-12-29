@@ -1,4 +1,5 @@
-# Offline checks of who holds back a Firefox update in scripts/Update.ps1. Processes, clock, download and installer are pretended.
+# Offline checks of scripts/Update.ps1: who holds back a Firefox update, and what happens when Windows refuses an update because
+# another installation runs. Processes, clock, download, installer and Windows Update are pretended.
 $ErrorActionPreference = 'Stop'; $script:bad = 0; $script:n = 0
 function Check([bool]$ok, [string]$what) { $script:n++; if (-not $ok) { $script:bad++ }; Write-Host "$(if ($ok) { 'PASS' } else { 'FAIL' })  $what" }
 $src = Get-Content (Join-Path $PSScriptRoot '..\scripts\Update.ps1') -Raw
@@ -61,6 +62,44 @@ Check ($r -match 'FAILED Firefox is open in' -and $r -notmatch '\| installer') '
 $r = Try-Update { } { P "$dir\firefox.exe" '' }
 Check ($r -match 'download \| FAILED .*Firefox is open in' -and $r -notmatch '\| installer') 'opened by a person during the download: the installer is not started'
 Check ($fn -notmatch '(?i)Stop-Process|taskkill|\.Kill\(|CloseMainWindow|\bkill\b|Terminate') 'nothing in these functions closes a program'
+
+# Windows Update: $script:answers are the results of one Install() after the other, as "result code" or as an exception
+$m = [regex]::Match($src, "(?s)function Install-One\b.*?\r?\n\}\r?\n"); if (-not $m.Success) { throw 'Install-One not found' }
+. ([scriptblock]::Create($m.Value))
+function Test-Restart { return $script:pending }
+$installer = [pscustomobject]@{ Updates = $null; AllowSourcePrompts = $true }
+$installer | Add-Member ScriptMethod Install {
+    $a = $script:answers[[math]::Min($script:calls, $script:answers.Count - 1)]; $script:calls++
+    if ($a -is [exception]) { throw $a }
+    $result, $code, $restart = $a -split ' '; $res = [pscustomobject]@{ ResultCode = [int]$result; RebootRequired = ($restart -eq 'restart'); Code = $(if ($code) { [Convert]::ToInt32($code, 16) } else { 0 }) }
+    $res | Add-Member ScriptMethod GetUpdateResult { param($i) [pscustomobject]@{ HResult = $this.Code } }; $res
+}
+$session = [pscustomobject]@{}; $session | Add-Member ScriptMethod CreateUpdateInstaller { $installer }
+function Try-Install([object[]]$answers, [bool]$pending = $false, [int]$patience = 600) {
+    $script:clock = [datetime]'2026-01-01'; $script:log = @(); $script:calls = 0; $script:answers = $answers; $script:pending = $pending; $script:patience = $patience; $script:restart = $false
+    try { return 'ok' + (Install-One $session 'the updates') } catch { return "failed: $($_.Exception.Message)" }
+}
+$busy = '4 80240016'
+$r = Try-Install '2'
+Check ($r -eq 'ok' -and $script:calls -eq 1 -and (Passed) -eq 0 -and -not $script:restart) 'a Windows update that works is installed once, without waiting'
+$r = Try-Install '2 0 restart'
+Check ($r -eq 'ok' -and $script:restart) 'an update that needs a restart afterwards is noted'
+$r = Try-Install $busy, $busy, '2'
+Check ($r -eq 'ok' -and $script:calls -eq 3 -and (Passed) -eq 30 -and @($script:log -match 'another installation is running').Count -eq 1) 'another installation runs: waited for, said once, then installed'
+$r = Try-Install (New-Object System.Runtime.InteropServices.COMException 'busy', ([Convert]::ToInt32('80240009', 16))), '2'
+Check ($r -eq 'ok' -and $script:calls -eq 2) 'the same when Windows answers with an exception'
+$r = Try-Install $busy, '4 80240017'
+Check ($r -match '^ok, no longer needed: Windows installed it') 'installed by Windows itself during the wait: not called a failure'
+$r = Try-Install '4 80240017'
+Check ($r -match '^failed: .*0x80240017' -and $script:calls -eq 1) 'without a wait that error stays an error'
+$r = Try-Install $busy
+Check ($r -match '^failed: another installation is still running.*0x80240016.*run Update.ps1 again' -and (Passed) -eq 600) 'it never ends: given up after 10 minutes, with the reason'
+$r = Try-Install $busy $false $script:patience
+Check ($r -match '^failed: another installation' -and (Passed) -eq 0) 'the next update does not wait 10 minutes again'
+$r = Try-Install $busy $true
+Check ($r -match '^failed: Windows wants a restart' -and (Passed) -eq 0 -and $script:restart) 'only a restart helps: said at once, no waiting'
+$r = Try-Install '4 80070643'
+Check ($r -match '^failed: the install failed \(result 4, error 0x80070643\)' -and $script:calls -eq 1) 'any other error is shown as before, without waiting'
 
 "$($script:n - $script:bad) passed, $script:bad failed"
 exit $script:bad
