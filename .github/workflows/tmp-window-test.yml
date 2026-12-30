@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        desk: [winlogon]
+        desk: [person]
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -32,20 +32,6 @@ jobs:
           Set-Item "$sw\App Paths\QHSafeMain.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\QHSafeMain.exe" Path $d
           Set-Item "$sw\App Paths\360safe.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\360safe.exe" Path $d
           Set-ItemProperty "$sw\Uninstall\360TotalSecurity" DisplayName '360 Total Security'; Set-ItemProperty "$sw\Uninstall\360TotalSecurity" UninstallString "$d\Uninstall.exe"
-      - name: Harden first, like in the image
-        shell: powershell
-        timeout-minutes: 7
-        run: |
-          New-Item -ItemType Directory -Force C:\cptest\out | Out-Null
-          & windows-server-2022\scripts\Harden.ps1 *>&1 | Out-File C:\cptest\out\harden.txt; Get-Content C:\cptest\out\harden.txt | Select-Object -Last 15
-          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AMRunningMode; (Get-MpPreference).PUAProtection
-      - name: Lock the screen
-        if: matrix.desk == 'winlogon'
-        shell: powershell
-        run: |
-          query.exe session
-          schtasks.exe /create /f /tn cplock /it /ru $env:USERNAME /sc once /st 00:00 /tr "rundll32.exe user32.dll,LockWorkStation"; schtasks.exe /run /tn cplock; Start-Sleep 8
-          Get-Process LogonUI -ErrorAction SilentlyContinue | Format-Table Id, SessionId
       - name: Open the uninstaller as SYSTEM
         shell: powershell
         timeout-minutes: 7
@@ -55,7 +41,7 @@ jobs:
           Set-Content C:\cptest\go.ps1 @'
           $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
           $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
-          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 300 -Done $f -Desk DESK *>&1 | Out-File C:\cptest\out\outer.txt
+          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 330 -Done $f -As (Get-CimInstance Win32_ComputerSystem).UserName *>&1 | Out-File C:\cptest\out\outer.txt
           "still installed: $([bool](& $f))" | Out-File C:\cptest\out\outer.txt -Append
           'end' | Out-File C:\cptest\out\end.txt
           '@.Replace('DESK', '${{ matrix.desk }}')
@@ -65,4 +51,4 @@ jobs:
           Get-Content C:\cptest\out\*.txt
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: 'window-hard-${{ matrix.desk }}', path: C:\cptest\out }
+        with: { name: 'window-${{ matrix.desk }}', path: C:\cptest\out }

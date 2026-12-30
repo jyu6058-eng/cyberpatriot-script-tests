@@ -38,3 +38,8 @@ $sn = '33000001095edea2127e9281cc000000000109'
 Get-ChildItem Cert:\ -Recurse | Where-Object SerialNumber -eq $sn | ForEach-Object { "store: $($_.PSPath) $($_.Subject)" }
 $files = @(Get-Process | ForEach-Object Path) + @(Get-CimInstance Win32_Service | ForEach-Object { if ($_.PathName -match '(?i)"?([a-z]:\\.+?\.exe)') { $Matches[1] } }) + @(Get-ChildItem $desk, 'C:\Program Files\FTX', 'C:\Users\Public', 'C:\Users\Administrator\Downloads', "$env:windir\System32\drivers" -Recurse -File -Include *.exe, *.sys, *.dll, *.msi, *.lnk | ForEach-Object FullName)
 $files | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object { $c = (Get-AuthenticodeSignature -LiteralPath $_).SignerCertificate; if ($c.SerialNumber -eq $sn) { "signed with it: $_ ($($c.Subject))" } } | Select-Object -First 12
+
+Head 'does the window of the 360 uninstaller open here? Only a look: nothing is clicked, and it is closed again'
+Set-Content C:\cptest\solve\none.txt '#'
+& C:\cptest\solve\window.ps1 -Exe 'C:\Program Files (x86)\360\Total Security\Uninstall.exe' -Clicks C:\cptest\solve\none.txt -Name '360-before' -Seconds 200
+Get-Process Uninstall -ErrorAction SilentlyContinue | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; "closed again: pid $($_.Id)" } catch { "not closed: $($_.Exception.Message)" } }

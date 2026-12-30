@@ -363,7 +363,7 @@ $steps = @(
     @{ n = 'audit-before';  a = { Run-Script 'audit-before' 'Audit.ps1' '' 35; Save-Audit 'audit-before' } }
     @{ n = 'users-dryrun';  a = { if (Test-Path "$base\users.txt") { Run-Script 'users-dryrun' 'Users.ps1' "-ListFile '$base\users.txt'" 10 } else { Log 'no README user list - Users.ps1 dry run skipped' } } }
     @{ n = 'snap-audit';    a = { Start-Sleep 90; Snap 'after-audit' } }        # Audit is read-only; score must not move
-    @{ n = 'before';        a = { Run-Script 'before' 'solve\before.ps1' '' 12 } }        # read only: where the answers come from
+    @{ n = 'before';        a = { Run-Script 'before' 'solve\before.ps1' '' 16 } }        # read only: where the answers come from
     @{ n = 'forensics';     a = { Enter-Answers; Snap 'after-forensics' } }
     @{ n = 'harden';        a = { Run-Script 'harden' 'Harden.ps1' '' 30; Save-Services 'after-harden' } }
     @{ n = 'snap-harden';   a = { Start-Sleep 300; Snap 'after-harden'; Probe 'after-harden' } }
@@ -382,7 +382,7 @@ $steps = @(
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' $(if (Test-Path "$base\solve") { '-Apply -SkipWindows' } else { '-Apply -Minutes 110' }) 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
     @{ n = 'reboot-updates'; a = { Set-SignIn; Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
-    @{ n = 'desktop';       a = { Run-Script 'desktop' 'solve\desktop.ps1' '' 15; Get-Content "$out\desktop.console.txt" | Where-Object { $_ -match '^(FAILED|done)' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-desktop' } }
+    @{ n = 'desktop';       a = { Run-Script 'desktop' 'solve\desktop.ps1' '' 24; Get-Content "$out\desktop.console.txt" | Where-Object { $_ -match '^(FAILED|done)' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-desktop' } }
     @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )

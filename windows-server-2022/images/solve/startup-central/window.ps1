@@ -1,7 +1,18 @@
 # Opens a program with a window although nobody is signed in: as SYSTEM on the sign-in screen of the console (or on the desktop, if somebody is). Lists its windows, takes pictures
 # (out\<Name>-1.png ...) and clicks at the places in the clicks file. Only for the practice-image test; a person simply uses the mouse.
-param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [string]$Desk = '', [switch]$Inside)
+param([string]$Exe, [string]$Clicks, [string]$Name = 'window', [int]$Seconds = 240, [scriptblock]$Done, [string]$Desk = '', [string]$As = '', [switch]$Inside)
 $out = 'C:\cptest\out'
+if (-not $Inside -and $As) {      # as the person who is signed in, with administrator rights, like a click on Yes in the UAC question
+    $t = "cpwindow-$Name"
+    Register-ScheduledTask -TaskName $t -Force -Action (New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Inside -Exe `"$Exe`" -Clicks `"$Clicks`" -Name $Name") -Principal (New-ScheduledTaskPrincipal -UserId $As -LogonType Interactive -RunLevel Highest) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries) | Out-Null
+    Start-ScheduledTask -TaskName $t; "helper started as $As"; $end = (Get-Date).AddSeconds($Seconds); Start-Sleep 5
+    while ((Get-Date) -lt $end -and (Get-ScheduledTask -TaskName $t).State -eq 'Running') { Start-Sleep 3 }
+    "helper: $((Get-ScheduledTask -TaskName $t).State), result $((Get-ScheduledTaskInfo -TaskName $t).LastTaskResult)"
+    Unregister-ScheduledTask -TaskName $t -Confirm:$false
+    for ($i = 0; $i -lt 20 -and $Done -and (& $Done); $i++) { Start-Sleep 3 }
+    Get-Content "$out\$Name.txt" -ErrorAction SilentlyContinue
+    return
+}
 if (-not $Inside) {
     Add-Type -TypeDefinition @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices;
