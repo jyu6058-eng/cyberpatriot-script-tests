@@ -305,6 +305,30 @@ function Set-LocalUserFlags([switch]$Last) {
 $script:blankPw = @()
 if (-not $isDC -and -not $SkipUserFlags -and -not $DryRun) { Step 'Local users: password expires'; Set-LocalUserFlags }
 
+# Domain users, the password policy and the GPOs are changed through Active Directory Web Services (ADWS). On Startup Central it was not running
+# after the first start: those steps failed (8 points) until the server was restarted.
+$adwsDown = $false
+function Test-Adws { try { Import-Module ActiveDirectory -ErrorAction Stop -WarningAction SilentlyContinue; $null = Get-ADDomain -ErrorAction Stop; $true } catch { $false } }
+if ($isDC -and -not (Test-Adws)) {
+    Step 'Active Directory Web Services (ADWS): users, password policy and GPOs of the domain need it'
+    $adwsDown = $true
+    $s = Get-Service ADWS -ErrorAction SilentlyContinue
+    if ($DryRun) { Say "  would start it (it does not answer now: $($s.StartType)/$($s.Status))" 'Yellow' }
+    elseif ($s) {
+        $was = "$($s.StartType)/$($s.Status)"
+        if ($s.StartType -eq 'Disabled') { Run 'ADWS -> Automatic (was Disabled)' { Set-Service ADWS -StartupType Automatic -ErrorAction Stop } }
+        if ($s.Status -eq 'Stopped') { try { Start-Service ADWS -ErrorAction Stop } catch { Say "  $("$($_.Exception.Message)".Trim())" 'Yellow' } }
+        $until = (Get-Date).AddSeconds(60)
+        while ((Get-Service ADWS).Status -ne 'Stopped' -and (Get-Date) -lt $until) { if (Test-Adws) { $adwsDown = $false; break }; Start-Sleep -Seconds 3 }
+        if (-not $adwsDown) {
+            Say "  started (was $was)" 'Green'
+            # The module was loaded while ADWS was down, so its AD: drive is missing
+            if (-not (Get-PSDrive -Name AD -ErrorAction SilentlyContinue)) { try { $null = New-PSDrive -Name AD -PSProvider ActiveDirectory -Root '//RootDSE/' -Scope Script -ErrorAction Stop } catch { Say "  no AD: drive - $($_.Exception.Message)" 'Yellow' } }
+        }
+    }
+    if ($adwsDown -and -not $DryRun) { Say '  It does not start. The domain steps below will fail. RESTART the server, then run Harden.ps1 again.' 'Red' }
+}
+
 Step 'Account policy (password + lockout) and dangerous user rights'
 if ($isDC) {
     # The domain's password/lockout/Kerberos policy comes from the Default Domain Policy GPO: its GptTmpl.inf in SYSVOL.
@@ -1151,17 +1175,20 @@ if (-not $isDC) {
                        TrustedForDelegation, CannotChangePassword, userAccountControl, AccountNotDelegated, MemberOf, PrimaryGroupID, Enabled) {
             if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -match $engineUserRx) { continue }   # never touch a scoring engine's account
             if ($u.SID.Value -match '-50[12]$') { continue }   # Guest (blank password and PASSWD_NOTREQD are normal while it is disabled), krbtgt
-            if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop
-                                                            if ((Get-ADUser $u -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
-            if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
-            if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-            if ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
+            # Always name the account by its SID. Given $u itself, the cmdlets start from the flags $u had when it was read and write those back:
+            # "cannot be delegated" switched "password never expires" on again (Startup Central, 2 points).
+            $id = $u.SID.Value
+            if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $id -PasswordNotRequired $false -ErrorAction Stop
+                                                            if ((Get-ADUser $id -Properties PasswordNotRequired).PasswordNotRequired) { throw 'still set after the change - the account probably has a blank password; give it a strong password, then try again' } } }
+            if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $id -DoesNotRequirePreAuth $false -ErrorAction Stop } }
+            if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $id -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
+            if ($u.PasswordNeverExpires -and -not $u.ServicePrincipalName) { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $id -PasswordNeverExpires $false -ErrorAction Stop } }
             elseif ($u.PasswordNeverExpires) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
-            if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
-            if ([int]$u.userAccountControl -band 0x200000) { Run "AD $($u.SamAccountName): stop using DES-only Kerberos keys" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
-            if ($u.Enabled -and $u.CannotChangePassword) { Run "AD $($u.SamAccountName): user may change password" { Set-ADUser $u -CannotChangePassword $false -ErrorAction Stop } }
+            if ($u.TrustedForDelegation)              { Run "AD $($u.SamAccountName): not trusted for (unconstrained) delegation" { Set-ADAccountControl $id -TrustedForDelegation $false -ErrorAction Stop } }
+            if ([int]$u.userAccountControl -band 0x200000) { Run "AD $($u.SamAccountName): stop using DES-only Kerberos keys" { Set-ADAccountControl $id -UseDESKeyOnly $false -ErrorAction Stop } }
+            if ($u.Enabled -and $u.CannotChangePassword) { Run "AD $($u.SamAccountName): user may change password" { Set-ADUser $id -CannotChangePassword $false -ErrorAction Stop } }
             $isPriv = $privDn.Count -and (@($u.MemberOf | Where-Object { $privDn -contains $_ }).Count -or [int]$u.PrimaryGroupID -in 512, 518, 519)
-            if ($u.Enabled -and $isPriv -and -not $u.AccountNotDelegated) { Run "AD admin $($u.SamAccountName): 'Account is sensitive and cannot be delegated'" { Set-ADAccountControl $u -AccountNotDelegated $true -ErrorAction Stop } }
+            if ($u.Enabled -and $isPriv -and -not $u.AccountNotDelegated) { Run "AD admin $($u.SamAccountName): 'Account is sensitive and cannot be delegated'" { Set-ADAccountControl $id -AccountNotDelegated $true -ErrorAction Stop } }
         }
         # Unconstrained delegation on a computer that is not a DC: whoever controls it collects the TGT of everyone who connects.
         foreach ($c in Get-ADComputer -Filter 'TrustedForDelegation -eq $true' -Properties TrustedForDelegation, PrimaryGroupID -ErrorAction SilentlyContinue) {
@@ -1418,6 +1445,7 @@ if (-not $DryRun) {
         }
         Say '  Check the web sites once more AFTER the reboot (Audit.ps1 shows what each one answers).' 'Yellow'
     }
+    if ($adwsDown) { Say '  NOT DONE: password policy, users and GPOs of the domain, because Active Directory Web Services did not run. Restart the server, look at Get-Service ADWS, then run Harden.ps1 again.' 'Red' }
     Say "Log and backups: $backup" 'Cyan'
 }
 Say 'Next steps (manual, README-driven): services, users (Users.ps1), unwanted software, prohibited files, app updates, persistence found by Audit.ps1.' 'Cyan'
