@@ -68,6 +68,8 @@ public static class Wins {
   public static List<Win> All() { var l = new List<Win>(); EnumWindows((h, x) => { l.Add(One(h, false)); return true; }, IntPtr.Zero); return l; }
   public static List<Win> Children(IntPtr p) { var l = new List<Win>(); EnumChildWindows(p, (h, x) => { l.Add(One(h, true)); return true; }, IntPtr.Zero); return l; }
   public static void Top(IntPtr h) { SetWindowPos(h, (IntPtr)(-1), 0, 0, 0, 0, 0x43); SetForegroundWindow(h); }
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static void Press(IntPtr button) { PostMessageW(button, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
   public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(120); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
 }
 '@
@@ -114,7 +116,9 @@ foreach ($c in $todo) {
             if (-not $hit) { Start-Sleep 5 }
         }
         if (-not $hit) { Add-Content $list 'no question with a Yes button came'; continue }
-        Start-Sleep 1; [Wins]::Click([int](($hit.L + $hit.R) / 2), [int](($hit.T + $hit.B) / 2)); Start-Sleep $wait; Look 'after the click on Yes'; continue
+        Start-Sleep 1; [Wins]::Click([int](($hit.L + $hit.R) / 2), [int](($hit.T + $hit.B) / 2)); Start-Sleep 8
+        if (@(Mine | ForEach-Object { [Wins]::Children($_.H) } | Where-Object { $_.H -eq $hit.H -and $_.Seen }).Count) { Add-Content $list 'the question is still there: pressing Yes without the mouse'; [Wins]::Press($hit.H) }
+        Start-Sleep $wait; Look 'after the click on Yes'; continue
     }
     $w = @(Mine | Sort-Object { ($_.R - $_.L) * ($_.B - $_.T) } -Descending)[0]
     if (-not $w) { Add-Content $list 'no window left'; Around; break }

@@ -112,6 +112,6 @@ Do-It 'removed 360 Total Security' {
     $u = & $find; if (-not $u) { Write-Host 'info: not installed'; return }
     Write-Host "info: $($u.PSChildName) | $($u.UninstallString)"
     if ("$($u.UninstallString)" -notmatch '([A-Za-z]:\\.+?\.exe)') { throw 'no program in the uninstall line' }; $exe = $Matches[1]
-    & C:\cptest\solve\window.ps1 -Exe $exe -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 540 -Done $find | ForEach-Object { Write-Host "info: $_" }
+    & C:\cptest\solve\window.ps1 -Exe $exe -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 660 -Done $find | ForEach-Object { Write-Host "info: $_" }
     if (& $find) { throw 'still in the list of programs' }
 }

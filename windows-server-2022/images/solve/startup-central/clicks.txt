@@ -12,6 +12,8 @@ shortest 8 191,298 508,298 191,474 508,474
 276 310 5
 # 360 guards itself: "Do you want to remove 360Total Security permanently?" No is selected at first. After Yes the removal runs
 yes 150
+# In case it asks a second time
+yes 60
 # Finish, not "Install New Version". Twice, in case the removal was not ready the first time
 153 331 45
 153 331 10
