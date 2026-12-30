@@ -4,7 +4,7 @@ name: Harden on a domain controller
 on:
   workflow_dispatch:
   push:
-    paths: ['windows-server-2022/scripts/Harden.ps1', 'windows-server-2022/tests/dc/**', '.github/workflows/dc-test.yml']
+    paths: ['scripts/Harden.ps1', 'windows-server-2022/scripts/Harden.ps1', 'windows-server-2022/tests/dc/**', '.github/workflows/dc-test.yml']
 
 permissions:
   contents: read

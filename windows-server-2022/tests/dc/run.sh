@@ -34,6 +34,7 @@ mount_windows rw || { sudo fdisk -l /dev/nbd0; die 'no Windows partition'; }
 FW=bios; sudo fdisk -l /dev/nbd0 | tee -a "$OUT/host.log" | grep -q 'EFI System' && FW=efi
 sudo mkdir -p /mnt/w/cptest /mnt/w/Windows/Setup/Scripts /mnt/w/Windows/Panther
 sudo cp scripts/Harden.ps1 "$HERE/guest.ps1" "$HERE/test.ps1" /mnt/w/cptest/
+sudo cp ../scripts/Harden.ps1 /mnt/w/cptest/Harden-general.ps1
 pw="Cp9-$(openssl rand -hex 12)"; echo "::add-mask::$pw"      # only for this machine, which is thrown away
 sed "s/@@PASSWORD@@/$pw/" "$HERE/unattend.xml" | sudo tee /mnt/w/Windows/Panther/unattend.xml >/dev/null
 printf '%s\r\n' '@echo off' 'schtasks /create /f /tn cpdc /sc onstart /ru SYSTEM /rl highest /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\cptest\guest.ps1"' 'schtasks /run /tn cpdc' \

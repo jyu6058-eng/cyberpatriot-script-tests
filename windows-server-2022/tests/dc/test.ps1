@@ -3,11 +3,11 @@
 $base = 'C:\cptest'; $out = "$base\out"; $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $script:bad = 0
 function Check([bool]$ok, [string]$what) { if ($ok) { Write-Host "PASS: $what" } else { $script:bad++; Write-Host "FAILED: $what" } }
-function Invoke-Harden([string]$tag, [string]$options) {
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& ([scriptblock]::Create([IO.File]::ReadAllText('$base\Harden.ps1'))) $options"))
+function Invoke-Harden([string]$tag, [string]$options, [string]$script = 'Harden.ps1') {
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& ([scriptblock]::Create([IO.File]::ReadAllText('$base\$script'))) $options"))
     $t = Get-Date
     & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc 2>"$out\dc-$tag.err.txt" | Out-File "$out\dc-$tag.txt" -Encoding UTF8
-    Write-Host "info: Harden $options took $([int]((Get-Date) - $t).TotalSeconds) s"
+    Write-Host "info: $script $options took $([int]((Get-Date) - $t).TotalSeconds) s"
     Get-Content "$out\dc-$tag.txt" -Raw
 }
 $props = 'PasswordNeverExpires', 'PasswordNotRequired', 'DoesNotRequirePreAuth', 'AllowReversiblePasswordEncryption', 'TrustedForDelegation', 'UseDESKeyOnly', 'AccountNotDelegated', 'ServicePrincipalName', 'userAccountControl', 'Enabled'
@@ -76,6 +76,13 @@ Check ($t -match 'It does not start\. The domain steps below will fail\. RESTART
 Check ($t -match 'Reboot when convenient') 'ADWS broken: Harden still finishes'
 Set-ItemProperty $key ImagePath $path -Type ExpandString; Start-Service ADWS
 Check (Wait-AD) 'Active Directory answers again'
+
+# --- 4. the general scripts\Harden.ps1 on the same domain controller
+$own = 'PasswordNeverExpires', 'PasswordNotRequired', 'DoesNotRequirePreAuth', 'AllowReversiblePasswordEncryption'
+foreach ($n in 'cptest-admin', 'cptest-user') { Set-ADUser $n -PasswordNeverExpires $true -PasswordNotRequired $true -AllowReversiblePasswordEncryption $true; Set-ADAccountControl $n -DoesNotRequirePreAuth $true }
+$t = Invoke-Harden 'general' '-SkipFeatures' 'Harden-general.ps1'
+$t -split "`r?`n" | Where-Object { $_ -match 'FAILED' } | ForEach-Object { Write-Host "info: the general Harden said $($_.Trim())" }
+foreach ($n in 'cptest-admin', 'cptest-user') { $u = Get-ADUser $n -Properties $props; $left = @($own | Where-Object { $u.$_ }); Check (-not $left.Count) "general Harden: $n has no bad flag after one run ($($left -join ', '))" }
 
 'cptest-admin', 'cptest-user', 'cptest-old', 'cptest-new' | ForEach-Object { Remove-ADUser $_ -Confirm:$false }
 Write-Host "done: domain controller test, $script:bad failed"
