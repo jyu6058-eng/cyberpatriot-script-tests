@@ -55,6 +55,10 @@ PowerShell 5.1) with IIS, FTP, DNS and the Telnet client installed so those code
 4. `tests/run-ssh.ps1` runs a real OpenSSH server with unsafe settings and an unknown key. After Harden and Cleanup the
    right people must still be able to sign in with their keys, and the unknown key must be gone.
 
+`.github/workflows/dc-test.yml` tests Harden on a **domain controller**: `tests/dc/run.sh` takes Microsoft's free Server 2022
+evaluation disk, makes it a new domain controller in a throwaway VM, plants domain users with every bad flag, switches Active
+Directory Web Services off and looks at what is really set after Harden. It takes about 12 minutes.
+
 `Update.ps1` is the same file as `../scripts/Update.ps1` (the test checks that) and is tested by `../tests/run-update.ps1`.
 
 ## Practice image test (`images/`)
