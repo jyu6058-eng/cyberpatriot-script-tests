@@ -382,7 +382,7 @@ $steps = @(
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' $(if (Test-Path "$base\solve") { '-Apply -SkipWindows' } else { '-Apply -Minutes 110' }) 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }
     @{ n = 'reboot-updates'; a = { Set-SignIn; Log 'rebooting (Windows finishes its updates)'; $script:rebooting = $true } }
-    @{ n = 'desktop';       a = { Run-Script 'desktop' 'solve\desktop.ps1' '' 24; Get-Content "$out\desktop.console.txt" | Where-Object { $_ -match '^(FAILED|done)' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-desktop' } }
+    @{ n = 'desktop';       a = { Run-Script 'desktop' 'solve\desktop.ps1' '' 24; Get-Content "$out\desktop.console.txt" | Where-Object { $_ -match '^(FAILED|done)' } | ForEach-Object { Log "  $_" }; if (-not (Select-String 'gone already' "$out\desktop.console.txt" -Quiet)) { Start-Sleep 240 }; Snap 'after-desktop' } }
     @{ n = 'updates-check'; a = { if (Open-UpdateNet) { Run-Script 'updates-check' 'Update.ps1' '' 30 $updPrelude; Show-Updates 'updates-check' }; Close-UpdateNet; Log "Windows build now $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"; Save-Services 'after-updates'; Probe 'after-updates' } }
     @{ n = 'finish';        a = { Snap 'final'; & sc.exe delete CPTestRunner | Out-Null; Log "boot hook removed: $(-not (Get-Service CPTestRunner -ErrorAction SilentlyContinue))"; $script:finished = $true } }
 )
@@ -398,6 +398,8 @@ elseif ($updMode -ne 'yes') { $steps = @($steps | Where-Object { $_.n -notin $up
 
 if (-not (Test-Path "$base\solve\forensics.json")) { $steps = @($steps | Where-Object { $_.n -ne 'forensics' }) }
 if (-not (Test-Path "$base\solve\before.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'before' }) }
+# skip.txt: steps that only measure or look, one name per line. A later round of the same image leaves them out to save time.
+if (Test-Path "$base\solve\skip.txt") { $skip = @(Get-Content "$base\solve\skip.txt" | ForEach-Object { $_.Trim() } | Where-Object { $_ }); $steps = @($steps | Where-Object { $_.n -notin $skip }) }
 if (-not (Test-Path "$base\solve\solve.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'solve' }) }
 if (-not (Test-Path "$base\solve\desktop.ps1")) { $steps = @($steps | Where-Object { $_.n -ne 'desktop' }) }
 

@@ -1,5 +1,6 @@
 # The way through the uninstaller of 360 Total Security. One line = one click, counted from the corner of its window:
 #   x y seconds-to-wait            or   shortest seconds-to-wait x,y x,y ...   (the place with the shortest blue link)
+#   yes seconds-to-wait            the Yes button of a question box, wherever it stands
 # Page 1 "Before you go": Next at the bottom right, not the green button
 646 545 4
 # Page 2 "Do you have problems": Next under "I do not need it". The four cards change places every time. Repair would install it again
@@ -7,7 +8,10 @@ shortest 8 191,298 508,298 191,474 508,474
 # Page 3 "Choose your next step": Uninstall, then the green button
 70 410 3
 350 546 8
-# Page 4, a smaller window: Next. Then the removal runs
-276 310 120
-# Finish, not "Install New Version"
-153 331 5
+# Page 4, a smaller window: Next
+276 310 5
+# 360 guards itself: "Do you want to remove 360Total Security permanently?" No is selected at first. After Yes the removal runs
+yes 150
+# Finish, not "Install New Version". Twice, in case the removal was not ready the first time
+153 331 45
+153 331 10

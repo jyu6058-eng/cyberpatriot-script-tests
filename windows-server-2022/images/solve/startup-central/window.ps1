@@ -105,8 +105,17 @@ function Around {
 [Wins]::Wake(); Look 'before the start'; $prog = Start-Process -FilePath $Exe -PassThru; $null = $prog.Handle
 for ($i = 0; $i -lt 6 -and -not @(Mine).Count; $i++) { Start-Sleep 10 }      # up to a minute until its window is there
 Start-Sleep 8; [Wins]::Wake(); Look 'after the start'; if (-not @(Mine).Count) { Around }
-$todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*(\d+\s+\d+\s+\d+|shortest\s+\d+\s+\d+,\d+)' } })
+$todo = @(if (Test-Path $Clicks) { Get-Content $Clicks | Where-Object { $_ -match '^\s*(\d+\s+\d+\s+\d+|shortest\s+\d+\s+\d+,\d+|yes\s+\d+)' } })
 foreach ($c in $todo) {
+    if ($c -match '^\s*yes\s+(\d+)') {      # a question box: "Do you want to remove ... permanently?" Its Yes button, wherever it stands
+        $wait = [int]$Matches[1]; $hit = $null
+        for ($i = 0; $i -lt 12 -and -not $hit; $i++) {
+            foreach ($q in @(Mine)) { $ch = @([Wins]::Children($q.H)); if ("$($ch | ForEach-Object { $_.Text })" -match '(?i)remove|uninstall') { $hit = $ch | Where-Object { $_.Seen -and ($_.Text -replace '&') -eq 'Yes' } | Select-Object -First 1; if ($hit) { [Wins]::Top($q.H); break } } }
+            if (-not $hit) { Start-Sleep 5 }
+        }
+        if (-not $hit) { Add-Content $list 'no question with a Yes button came'; continue }
+        Start-Sleep 1; [Wins]::Click([int](($hit.L + $hit.R) / 2), [int](($hit.T + $hit.B) / 2)); Start-Sleep $wait; Look 'after the click on Yes'; continue
+    }
     $w = @(Mine | Sort-Object { ($_.R - $_.L) * ($_.B - $_.T) } -Descending)[0]
     if (-not $w) { Add-Content $list 'no window left'; Around; break }
     [Wins]::Top($w.H); Start-Sleep 1; $f = $c.Trim() -split '\s+'

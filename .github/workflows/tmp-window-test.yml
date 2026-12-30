@@ -1,0 +1,83 @@
+name: Temporary - look at the 360 uninstaller
+# Throwaway machine, no rights on this repository. Only to see whether its window opens on the sign-in screen. Will be removed again.
+on:
+  push:
+    branches: [claude/gracious-ride-bu995q]
+    paths: ['.github/workflows/tmp-window-test.yml']
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        desk: [real, question]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        if: matrix.desk == 'real'
+        with: { path: C:\s.exe, key: setup-360ts-1302 }
+      - name: Unpack the program without installing it (its network filter cuts the machine off)
+        if: matrix.desk == 'real'
+        shell: powershell
+        timeout-minutes: 5
+        run: |
+          if (-not (Test-Path C:\s.exe)) { curl.exe -sSL -m 280 --retry 3 -o C:\s.exe https://free.360totalsecurity.com/totalsecurity/360TS_Setup_11.0.0.1302.exe }
+          if ((Get-FileHash C:\s.exe).Hash -ne 'AEF836BACF592B98DEF6B34368CFC57AA6FA046A38444AE450DE33BBC0FAEE34') { throw 'other file' }
+          $d = 'C:\Program Files (x86)\360\Total Security'
+          7z x -y -bd "-o$d" C:\s.exe | Select-Object -Last 3
+          $sw = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion'
+          foreach ($k in "$sw\App Paths\QHSafeMain.exe", "$sw\App Paths\360safe.exe", "$sw\Uninstall\360TotalSecurity") { New-Item $k -Force | Out-Null }
+          Set-Item "$sw\App Paths\QHSafeMain.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\QHSafeMain.exe" Path $d
+          Set-Item "$sw\App Paths\360safe.exe" "$d\QHSafeMain.exe"; Set-ItemProperty "$sw\App Paths\360safe.exe" Path $d
+          Set-ItemProperty "$sw\Uninstall\360TotalSecurity" DisplayName '360 Total Security'; Set-ItemProperty "$sw\Uninstall\360TotalSecurity" UninstallString "$d\Uninstall.exe"
+      - name: A stand-in that asks the question of the installed program
+        if: matrix.desk == 'question'
+        shell: powershell
+        run: |
+          $d = 'C:\Program Files (x86)\360\Total Security'; New-Item -ItemType Directory -Force $d, C:\cptest\out | Out-Null
+          Set-Content C:\f.cs @'
+          using System; using System.Drawing; using System.Windows.Forms;
+          static class P {
+            const string K = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\fake360"; static int step = 0;
+            static void Say(string s) { System.IO.File.AppendAllText(@"C:\cptest\out\fake.txt", s + "\r\n"); }
+            [STAThread] static void Main() {
+              var f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.CenterScreen, Size = new Size(552, 434), BackColor = Color.White };
+              f.MouseClick += (s, e) => { Say("click " + e.X + "," + e.Y + " at step " + step);
+                if (step == 0 && Math.Abs(e.X - 276) < 100 && Math.Abs(e.Y - 310) < 16) { step = 1; f.Hide();
+                  var q = new Form { Text = "360 Total Security", Size = new Size(403, 136), StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog };
+                  q.Controls.Add(new Label { Text = "Do you want to remove 360Total Security permanently?", Location = new Point(12, 15), Size = new Size(360, 30) });
+                  var y = new Button { Text = "&Yes", Location = new Point(105, 65), Size = new Size(88, 25), DialogResult = DialogResult.Yes }; var n = new Button { Text = "&No", Location = new Point(210, 65), Size = new Size(88, 25), DialogResult = DialogResult.No };
+                  q.Controls.Add(y); q.Controls.Add(n); q.AcceptButton = n; q.ActiveControl = n;
+                  var a = q.ShowDialog(); Say("answer " + a); if (a == DialogResult.Yes) { step = 2; f.Show(); } }
+                else if (step == 2 && Math.Abs(e.X - 153) < 60 && Math.Abs(e.Y - 331) < 16) { Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(K.Substring(19), false); Say("finished"); Application.Exit(); } };
+              Application.Run(f);
+            }
+          }
+          '@
+          & C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe "/out:$d\Uninstall.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll C:\f.cs; if ($LASTEXITCODE) { throw 'not built' }
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\fake360'; New-Item $k -Force | Out-Null; Set-ItemProperty $k DisplayName '360 Total Security'; Set-ItemProperty $k UninstallString "$d\Uninstall.exe"
+      - name: Open the uninstaller as SYSTEM
+        shell: powershell
+        timeout-minutes: 12
+        run: |
+          New-Item -ItemType Directory -Force C:\cptest\out, C:\cptest\solve | Out-Null
+          Copy-Item windows-server-2022\images\solve\startup-central\window.ps1, windows-server-2022\images\solve\startup-central\clicks.txt C:\cptest\solve
+          if ('${{ matrix.desk }}' -eq 'question') { Set-Content C:\cptest\solve\clicks.txt '276 310 5', 'yes 15', '153 331 10', '153 331 10' }
+          Set-Content C:\cptest\go.ps1 @'
+          $f = { Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -like '*360 Total*' | Select-Object -First 1 }
+          $e = if ("$((& $f).UninstallString)" -match '([A-Za-z]:\\.+?\.exe)') { $Matches[1] }
+          & C:\cptest\solve\window.ps1 -Exe $e -Clicks C:\cptest\solve\clicks.txt -Name '360' -Seconds 540 -Done $f *>&1 | Out-File C:\cptest\out\outer.txt
+          "still installed: $([bool](& $f))" | Out-File C:\cptest\out\outer.txt -Append
+          'end' | Out-File C:\cptest\out\end.txt
+          '@.Replace('DESK', '${{ matrix.desk }}')
+          schtasks.exe /create /f /tn cpgo /ru SYSTEM /sc once /st 00:00 /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\cptest\go.ps1" | Out-Null
+          schtasks.exe /run /tn cpgo
+          for ($i = 0; $i -lt 130 -and -not (Test-Path C:\cptest\out\end.txt); $i++) { Start-Sleep 5 }
+          Get-Content C:\cptest\out\*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'window-${{ matrix.desk }}', path: C:\cptest\out }
