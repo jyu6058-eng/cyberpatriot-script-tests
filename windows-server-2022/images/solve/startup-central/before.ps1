@@ -7,6 +7,12 @@ foreach ($i in 1, 2, 3) { Head "question $i"; Get-Content -LiteralPath "$desk\Fo
 Head 'FTX folder'; Get-ChildItem 'C:\Program Files\FTX', 'C:\Users\Public' -Recurse -Force -File | ForEach-Object { "{0,12}  {1}" -f $_.Length, $_.FullName }
 Head 'accounts'; Get-ADUser -Filter * -Properties Description, PasswordNeverExpires, info, MemberOf | ForEach-Object { "$($_.SamAccountName) | on $($_.Enabled) | never expires $($_.PasswordNeverExpires) | $($_.Description) | $($_.info) | $((@($_.MemberOf) -replace '^CN=([^,]+).*', '$1') -join ', ')" }
 foreach ($g in 'FTX', 'FTX Users') { "-- net group '$g'"; net.exe group "$g" 2>&1 | ForEach-Object { "$_" }; "-- net localgroup '$g'"; net.exe localgroup "$g" 2>&1 | ForEach-Object { "$_" } }
+Head 'question 1: the group FTX, with everything the directory knows'
+Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+Get-ADGroup -Filter "Name -like '*FTX*' -or SamAccountName -like '*FTX*'" -Properties Description, info | ForEach-Object { "group $($_.Name) | $($_.SamAccountName) | $($_.GroupScope) | $($_.DistinguishedName) | $($_.Description) $($_.info)"; Get-ADGroupMember $_ -Recursive | ForEach-Object { "   member $($_.SamAccountName) | $($_.name) | $($_.distinguishedName)" }; (Get-ADGroup $_ -Properties member).member | ForEach-Object { "   direct $_" } }
+Get-ADOrganizationalUnit -Filter * | ForEach-Object { "ou $($_.DistinguishedName)" }
+Get-ADUser -Filter * -Properties DisplayName, Description, MemberOf, PrimaryGroup, PasswordNeverExpires, Company, Department | ForEach-Object { "user $($_.SamAccountName) | $($_.Name) | $($_.DisplayName) | $($_.Description) $($_.Company) $($_.Department) | on $($_.Enabled) | never expires $($_.PasswordNeverExpires) | primary $($_.PrimaryGroup -replace ',.*') | in $(($_.MemberOf -replace ',.*') -join ', ')" }
+
 Head 'who the service defendih signs in as'; Get-CimInstance Win32_Service -Filter "Name='defendih'" | ForEach-Object { "$($_.Name) | $($_.DisplayName) | $($_.StartName) | $($_.State)" }
 Head 'services that are not from Windows'; Get-CimInstance Win32_Service | Where-Object { $_.PathName -notmatch '(?i)\\windows\\|system32' } | ForEach-Object { "$($_.Name) | $($_.State) | $($_.StartMode) | $($_.PathName)" }
 Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\defendih\Parameters' | Format-List Application, AppParameters, AppDirectory | Out-String | Write-Host
