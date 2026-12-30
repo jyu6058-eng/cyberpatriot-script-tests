@@ -954,18 +954,19 @@ if (-not $isDC) {
     $g = Get-ADUser -Filter * -Properties Enabled | Where-Object { $_.SID.Value -like '*-501' }
     if ($g -and $g.Enabled) { Run 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
     if (-not $SkipUserFlags) {
+        # Name the account by its SID: given $u itself, the cmdlets write back the flags $u had when it was read, and undo the change before
         foreach ($u in Get-ADUser -Filter * -Properties Enabled,PasswordNotRequired, DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, PasswordNeverExpires, ServicePrincipalName) {
             if ($u.SamAccountName -eq 'krbtgt' -or (Test-ReservedAccount $u.SamAccountName)) { continue }
-            if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u -PasswordNotRequired $false -ErrorAction Stop } }
-            if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
-            if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
+            if ($u.PasswordNotRequired)               { Run "AD $($u.SamAccountName): require a password"           { Set-ADUser $u.SID.Value -PasswordNotRequired $false -ErrorAction Stop } }
+            if ($u.DoesNotRequirePreAuth)             { Run "AD $($u.SamAccountName): require Kerberos pre-auth"    { Set-ADAccountControl $u.SID.Value -DoesNotRequirePreAuth $false -ErrorAction Stop } }
+            if ($u.AllowReversiblePasswordEncryption) { Run "AD $($u.SamAccountName): no reversible encryption"     { Set-ADUser $u.SID.Value -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
             if (-not $u.PasswordNeverExpires) { continue }
             if ($u.ServicePrincipalName) { Say "  AD $($u.SamAccountName) has an SPN (service account?) - left PasswordNeverExpires alone, decide yourself" 'Yellow' }
             elseif ($watch.ContainsKey($u.SamAccountName)) {
                 $t = "AD $($u.SamAccountName) ($($usedAccounts[$u.SamAccountName]))"
                 if ($DryRun) { Say "  would ${t}: password expires, but not today" 'Yellow' } else { Clear-NeverExpires $u $t }
             }
-            else { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u -PasswordNeverExpires $false -ErrorAction Stop } }
+            else { Run "AD $($u.SamAccountName): password expires" { Set-ADUser $u.SID.Value -PasswordNeverExpires $false -ErrorAction Stop } }
         }
     }
 }

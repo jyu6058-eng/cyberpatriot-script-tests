@@ -16,9 +16,9 @@ on:
         options: ['yes', 'no', 'only', 'evidence']
         default: 'yes'
       solve:
-        description: 'yes = also enter the forensics answers and the README decisions from images/solve/<key>, and update only the apps'
+        description: 'yes = also enter the forensics answers and the README decisions from images/solve/<key>, and update only the apps. dc-test = only the test of Harden.ps1 on a domain controller (images/dc-test), for an image that is one'
         type: choice
-        options: ['no', 'yes']
+        options: ['no', 'yes', 'dc-test']
         default: 'no'
       pull:
         description: 'Comma-separated top-level folders to copy off the disk (encrypted) instead of booting, e.g. aeacus'
