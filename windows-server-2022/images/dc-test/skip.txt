@@ -3,7 +3,6 @@ users-dryrun
 snap-audit
 before
 forensics
-harden
 snap-harden
 audit-after
 cleanup
