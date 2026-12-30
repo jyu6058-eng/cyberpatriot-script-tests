@@ -11,7 +11,7 @@ These are community practice images, not official CyberPatriot images. We solved
 | [System Hardening 9](system-hardening-9.md) | 52 | **100** | 100 | Tested |
 | [Beyond Journey's End](beyond-journeys-end.md) | 30 | **100** | 100 | Tested |
 | [Town of Salem](town-of-salem.md) | 45 | **100** | 100 | Tested |
-| [Startup Central](startup-central.md) (Server 2025) | not known | not known | 100 | Complete from the scoring list; not tested, Google Drive blocks the image |
+| [Startup Central](startup-central.md) (Server 2025) | 35 | **100** | 100 | Tested |
 
 ## How to read a key
 
@@ -24,6 +24,6 @@ These are community practice images, not official CyberPatriot images. We solved
 
 1. **Do the forensics questions first.** Cleaning up destroys the evidence.
 2. **Read every sentence of the README.** A user on leave, an exact password length or one allowed browser is usually worth points.
-3. **Look inside Windows' own task folders** (Task Scheduler > View > Show Hidden Tasks) and at the WMI tab of Autoruns. Three of the five images hide a task there, and one uses a WMI trigger as well.
+3. **Look inside Windows' own task folders** (Task Scheduler > View > Show Hidden Tasks) and at the WMI tab of Autoruns. Three of the six images hide a task there, and one uses a WMI trigger as well.
 4. **After each change to a critical service, test it and look at the score report.** One wrong FTP setting cost 10 points.
 5. **Look at every user's Desktop, Documents and Downloads.** Card numbers and passwords hide in files with harmless names.

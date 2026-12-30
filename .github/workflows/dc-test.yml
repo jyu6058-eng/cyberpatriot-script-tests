@@ -1,0 +1,24 @@
+name: Harden on a domain controller
+
+# Makes a throwaway Windows Server 2022 domain controller from Microsoft's free evaluation disk and tests Harden.ps1 in it.
+on:
+  workflow_dispatch:
+  push:
+    paths: ['scripts/Harden.ps1', 'windows-server-2022/scripts/Harden.ps1', 'windows-server-2022/tests/dc/**', '.github/workflows/dc-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  dc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash windows-server-2022/tests/dc/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dc-test
+          path: windows-server-2022/out/dc
+          if-no-files-found: warn
