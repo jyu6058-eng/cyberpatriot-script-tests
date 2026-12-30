@@ -377,7 +377,7 @@ $steps = @(
     @{ n = 'snap-harden2';  a = { Start-Sleep 300; Save-Services 'after-harden2'; Snap 'after-harden2'; Probe 'after-harden2' } }
     @{ n = 'users-apply';   a = { if (Test-Path "$base\users.txt") { Run-Script 'users-apply' 'Users.ps1' "-ListFile '$base\users.txt' -Apply -ResetPasswords" 15 $yesToAll } else { Log 'no README user list - Users.ps1 -Apply skipped' } } }
     @{ n = 'snap-users';    a = { Start-Sleep 300; Snap 'after-users' } }
-    @{ n = 'solve';         a = { Run-Script 'solve' 'solve\solve.ps1' '' 45; Get-Content "$out\solve.console.txt" | Where-Object { $_ -match '^FAILED' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-solve' } }
+    @{ n = 'solve';         a = { Run-Script 'solve' 'solve\solve.ps1' '' 20; Get-Content "$out\solve.console.txt" | Where-Object { $_ -match '^FAILED' } | ForEach-Object { Log "  $_" }; Start-Sleep 240; Snap 'after-solve' } }
     @{ n = 'audit-final';   a = { Run-Script 'audit-final' 'Audit.ps1' '-Quick' 25; Save-Audit 'audit-final'; Probe 'final' } }
     @{ n = 'updates';       a = { if (Open-UpdateNet) { Run-Script 'updates' 'Update.ps1' $(if (Test-Path "$base\solve") { '-Apply -SkipWindows' } else { '-Apply -Minutes 110' }) 175 "$yesToAll $updPrelude"; Show-Updates 'updates' }; Close-UpdateNet } }
     @{ n = 'snap-updates';  a = { Start-Sleep 240; Snap 'after-updates' } }

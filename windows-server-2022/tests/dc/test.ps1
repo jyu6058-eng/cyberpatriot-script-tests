@@ -1,6 +1,5 @@
-# Test of Harden.ps1 on a real domain controller (a practice image in a throwaway VM; GitHub's own Windows machines cannot become one).
+# Test of Harden.ps1 on a real domain controller. run.sh makes one from Microsoft's evaluation disk; guest.ps1 starts this.
 # It plants two domain users with every bad flag, breaks Active Directory Web Services, runs Harden and looks at what is really set.
-# Started by the practice-image test with solve = dc-test.
 $base = 'C:\cptest'; $out = "$base\out"; $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $script:bad = 0
 function Check([bool]$ok, [string]$what) { if ($ok) { Write-Host "PASS: $what" } else { $script:bad++; Write-Host "FAILED: $what" } }
@@ -59,7 +58,7 @@ foreach ($n in 'cptest-admin', 'cptest-user') {
 }
 Check (Get-ADUser cptest-admin -Properties $props).AccountNotDelegated 'the admin cannot be delegated'
 $still = @($before | Where-Object { $_ -notmatch '^cptest' } | Where-Object { (Get-ADUser $_ -Properties $props).PasswordNeverExpires })
-Check (-not $still.Count) "the image's own users lose 'never expires' in the same run ($($still -join ', '))"
+Check (-not $still.Count) "all other users lose 'never expires' in the same run ($($still -join ', '))"
 $pol = Get-ADDefaultDomainPasswordPolicy
 Check ($pol.MinPasswordLength -ge 8 -and $pol.LockoutThreshold -gt 0) "domain policy: length $($pol.MinPasswordLength), lockout $($pol.LockoutThreshold)"
 
