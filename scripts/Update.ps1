@@ -169,6 +169,28 @@ function Test-Upgrade($u) {
     foreach ($c in $u.Categories) { if ("$($c.CategoryID)" -eq '3689bdc8-b205-4af4-8d4a-a63924c5e9d5') { return $true } }     # Microsoft's category "Upgrades"
     return ([string]$u.Title -match '(?i)^(feature update|upgrade) to |^(Microsoft )?Windows (10|11|Server,? (version )?\w+)(,? version \w+)?\s*(\(KB\d+\))?\s*$')
 }
+function Test-Restart { try { return [bool](New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired } catch { return $false } }
+# Installs one update. While another installation runs, Windows refuses with 0x80240016 or 0x80240009. Its own automatic updates
+# do that, for example right after Defender got a new version. So wait for them, except when only a restart helps.
+$script:patience = 600      # seconds that all this waiting may take together
+function Install-One($session, $updates) {
+    $waited = $false
+    while ($true) {
+        $r = $null; $why = $null
+        try {
+            $in = $session.CreateUpdateInstaller(); $in.Updates = $updates; try { $in.AllowSourcePrompts = $false } catch { }
+            $r = $in.Install(); if ($r.RebootRequired) { $script:restart = $true }
+            if ($r.ResultCode -in 2, 3) { return '' }
+            $code = '{0:X8}' -f $r.GetUpdateResult(0).HResult; $why = "the install failed (result $($r.ResultCode), error 0x$code)"
+        } catch { $code = '{0:X8}' -f $_.Exception.GetBaseException().HResult; $why = $_.Exception.Message }
+        if ($waited -and $code -eq '80240017') { return ', no longer needed: Windows installed it or a newer one itself' }
+        if ($code -notin '80240016', '80240009') { throw $why }
+        if (Test-Restart) { $script:restart = $true; throw "Windows wants a restart before it installs more (error 0x$code). Restart and run Update.ps1 again" }
+        if ($script:patience -le 0) { throw "another installation is still running, probably Windows' own updates (error 0x$code). Wait until Settings, Windows Update shows nothing in progress and run Update.ps1 again" }
+        if (-not $waited) { Say "    another installation is running, waiting up to $([math]::Ceiling($script:patience / 60)) minutes for it..." 'DarkGray' }
+        $waited = $true; $script:patience -= 15; Start-Sleep -Seconds 15
+    }
+}
 if (-not $SkipWindows) {
     Step 'WINDOWS UPDATES, straight from Microsoft'
     $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
@@ -185,7 +207,7 @@ if (-not $SkipWindows) {
     if ($blocked) { Say "  [!] $blocked" 'Yellow'; if ($Apply) { $script:failed++ } }
     else {
         try {
-            if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) { $script:restart = $true; Say '  [?] Windows is waiting for a restart. Restart first: until then it may refuse updates.' 'Yellow' }
+            if (Test-Restart) { $script:restart = $true; Say '  [?] Windows is waiting for a restart. Restart first: until then it may refuse updates.' 'Yellow' }
             $session = New-Object -ComObject Microsoft.Update.Session; $session.ClientApplicationID = 'CP-Update'
             $finder = $session.CreateUpdateSearcher(); $finder.ServerSelection = 2      # 2 = Microsoft, whatever a policy says
             Say '    asking Microsoft (this can take 10 minutes on an old image)...' 'DarkGray'
@@ -209,10 +231,8 @@ if (-not $SkipWindows) {
                             $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($x.Update)
                             $dl = $session.CreateUpdateDownloader(); $dl.Updates = $one; $r = $dl.Download()
                             if (-not $x.Update.IsDownloaded) { throw ('the download failed (result {0}, error 0x{1:X8})' -f $r.ResultCode, $r.HResult) }
-                            $in = $session.CreateUpdateInstaller(); $in.Updates = $one; try { $in.AllowSourcePrompts = $false } catch { }
-                            $r = $in.Install(); if ($r.RebootRequired) { $script:restart = $true }
-                            if ($r.ResultCode -in 2, 3) { Done-It "$($x.Title)   ($([math]::Round(((Get-Date) - $t0).TotalMinutes, 1)) min)" }
-                            else { throw ('the install failed (result {0}, error 0x{1:X8})' -f $r.ResultCode, $r.GetUpdateResult(0).HResult) }
+                            $note = Install-One $session $one
+                            Done-It "$($x.Title)   ($([math]::Round(((Get-Date) - $t0).TotalMinutes, 1)) min$note)"
                         } catch { Failed-It "$($x.Title): $($_.Exception.Message)" }
                     }
                 }
